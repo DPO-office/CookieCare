@@ -21,6 +21,10 @@ const PrepareUploadSchema = z.strictObject({
 
 export type PrepareUpload = z.infer<typeof PrepareUploadSchema>;
 
+function stagingKeyFor(intentId: string): string {
+  return `kb/staging/${intentId}/original.pdf`;
+}
+
 type IntentRow = {
   id: string; source_id: string; source_version_id: string; upload_revision: number;
   staging_key: string; object_key: string; checksum: string; original_file_name: string;
@@ -79,7 +83,7 @@ export class KbUploadService {
     const intentId = randomUUID();
     const versionId = randomUUID();
     const expiresAt = new Date(Date.now() + 15 * 60_000);
-    const stagingKey = `kb/staging/${intentId}/original.pdf`;
+    const stagingKey = stagingKeyFor(intentId);
     const objectKey = `kb/sources/${input.sourceId}/versions/${versionId}/original.pdf`;
     const revision = await inTransaction(this.pool, async client => {
       const user = await approvedUser(client, actorId);
@@ -179,6 +183,24 @@ export class KbUploadService {
     return result;
   }
 
+  /**
+   * Server-side upload for files the API produced itself (e.g. a DOCX converted to PDF): the same
+   * intent → staging → verified completion path as a browser upload, without a signed URL.
+   */
+  async ingestPdfBytes(actorId: string, input: Omit<PrepareUpload, "checksum" | "byteSize">,
+    bytes: Uint8Array, conversion?: { originalFileName: string; originalChecksum: string; converter: string }) {
+    const checksum = createHash("sha256").update(bytes).digest("hex");
+    const intent = await this.prepare(actorId, { ...input, checksum, byteSize: bytes.length });
+    await this.objects.putImmutable(stagingKeyFor(intent.intentId), bytes, checksum);
+    const completed = await this.complete(actorId, intent.intentId);
+    if (conversion) {
+      await this.pool.query(`INSERT INTO kb_audit_events (actor_user_id, event_type, entity_id, details)
+        VALUES ($1,'source_converted_to_pdf',$2,$3)`, [actorId, completed.sourceVersionId,
+        JSON.stringify({ ...conversion, pdfChecksum: checksum })]);
+    }
+    return completed;
+  }
+
   private async committedResult(versionId: string) {
     const result = await this.pool.query<{ id: string; original_page_count: number | null; support_status: SourceVersion["supportStatus"] }>(`
       SELECT j.id, v.original_page_count, v.support_status
@@ -203,6 +225,22 @@ export class KbUploadService {
     });
     if (!await this.objects.exists(key)) throw new Error("Original PDF is missing from object storage");
     return this.objects.signRead(key);
+  }
+
+  async readOriginalPdf(actorId: string, sourceId: string, versionId: string): Promise<{ bytes: Uint8Array; contentType: string }> {
+    const key = await inTransaction(this.pool, async client => {
+      const user = await approvedUser(client, actorId);
+      const result = await client.query<SourceRow & { object_key: string }>(`
+        SELECT s.*, v.object_key FROM kb_sources s JOIN kb_source_versions v ON v.source_id = s.id
+        WHERE s.id = $1 AND v.id = $2`, [sourceId, versionId]);
+      const row = result.rows[0];
+      if (!row) throw new KbAccessDeniedError();
+      await requireSourcePermission(client, actorId, row, "read", user);
+      return row.object_key;
+    });
+    const stored = await this.objects.read(key);
+    if (!stored) throw new Error("Original PDF is missing from object storage");
+    return { bytes: stored.bytes, contentType: stored.contentType || "application/pdf" };
   }
 
   private async cleanCommittedIntent(id: string, stagingKey: string): Promise<void> {

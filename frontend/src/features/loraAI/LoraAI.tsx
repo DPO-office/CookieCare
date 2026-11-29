@@ -4,6 +4,7 @@ import { useState, useCallback, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAppContext } from "../../contexts/AppContext";
 import { PAGE_STYLES, PAGE_STYLES_SUBTLE } from "./styles/pageStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { SubtleBackground } from "./components/SubtleBackground";
 
 // ── Background variant ────────────────────────────────────────────────────────
@@ -224,10 +225,13 @@ export default function LORAAI({
   };
 
   const isSubtle = BG_VARIANT === "subtle";
+  useStyleSheet(
+    isSubtle ? "lora-ai-styles-subtle" : "lora-ai-styles",
+    isSubtle ? PAGE_STYLES_SUBTLE : PAGE_STYLES
+  );
 
   return (
     <>
-      <style>{isSubtle ? PAGE_STYLES_SUBTLE : PAGE_STYLES}</style>
       <div
         className="rt flex-1 flex flex-col min-w-0 overflow-hidden relative"
         style={{ background: isCompareMode ? "#FFFFFF" : "#F7F8FA", height: "100%" }}

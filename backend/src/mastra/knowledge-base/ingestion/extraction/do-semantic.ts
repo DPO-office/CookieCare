@@ -4,7 +4,8 @@ import { SEMANTIC_PROMPT_VERSION, type SemanticDecisionClient } from "./semantic
 const discoverySchema = { type: "object", additionalProperties: false,
   required: ["links", "issues"], properties: {
     links: { type: "array", items: { type: "object", additionalProperties: false,
-      required: ["exactMention", "targetCitation", "kind", "role", "condition", "typeProposal", "evidenceQuote"],
+      required: ["exactMention", "targetCitation", "kind", "role", "condition", "typeProposal", "evidenceQuote", "effectQuote",
+        "limitedRule", "limitedFor"],
       properties: { exactMention: { type: "string", maxLength: 300 },
         targetCitation: { type: "string", maxLength: 180 },
         kind: { type: "string", enum: ["refers_to", "defines", "exempts_from", "exception_to",
@@ -15,19 +16,34 @@ const discoverySchema = { type: "object", additionalProperties: false,
           required: ["name", "definition"], properties: { name: { type: "string", maxLength: 80 },
             definition: { type: "string", maxLength: 300 } } },
         evidenceQuote: { type: "string", maxLength: 500 },
+        effectQuote: { type: ["string", "null"], maxLength: 500 },
+        limitedRule: { type: ["string", "null"], maxLength: 500 },
+        limitedFor: { type: ["string", "null"], maxLength: 500 },
       } } }, issues: { type: "array", items: { type: "string" } },
   } } as const;
 
 const responseSchema = { type: "object", additionalProperties: false,
   required: ["links", "issues"], properties: {
     links: { type: "array", items: { type: "object", additionalProperties: false,
-      required: ["relationId", "kind", "role", "evidenceQuote", "condition"], properties: {
+      required: ["relationId", "kind", "role", "evidenceQuote", "effectQuote", "condition", "limitedRule", "limitedFor"], properties: {
         relationId: { type: "string" }, kind: { type: "string", enum: ["refers_to", "defines",
           "exempts_from", "exception_to", "depends_on", "alternative_to", "interprets", "penalty_for", "defined_term"] },
         role: { type: "string", maxLength: 500 }, evidenceQuote: { type: "string", maxLength: 500 },
+        effectQuote: { type: ["string", "null"], maxLength: 500 },
         condition: { type: ["string", "null"], maxLength: 2000 },
+        limitedRule: { type: ["string", "null"], maxLength: 500 },
+        limitedFor: { type: ["string", "null"], maxLength: 500 },
       } } }, issues: { type: "array", items: { type: "string" } },
   } } as const;
+
+/** Direction is where carve-outs go wrong: the model names the limited rule, and code checks it against the target. */
+const EFFECT_DIRECTION = `For exempts_from and exception_to, copy into limitedRule the words in sourceText naming the rule whose reach
+is limited, and into limitedFor the words saying for whom or in which case (null when it is limited generally):
+- exempts_from: the source makes the target stop applying. limitedRule names the target, e.g. "The provisions of Chapter II".
+- exception_to: the target is carved out of a rule the source states or limits, so the target still applies or is the
+  exception. limitedRule names that rule: "This subdivision" in "This subdivision shall not apply to Section 1798.150",
+  or the source's own duty in "Except as provided in section 7, a fiduciary shall ...".
+For every other kind set limitedRule and limitedFor to null.`;
 
 export class DigitalOceanSemanticClient implements SemanticDecisionClient {
   constructor(readonly model: string, private readonly inference = new DigitalOceanInferenceClient()) {}
@@ -50,6 +66,9 @@ Examples: "sub-sections (1) and (3)" under Section 9 means separate links to Sec
 A Schedule breach row and its penalty basis may have different targets and roles.
 A defined term used in an obligation points to its definition with kind defined_term.
 If the target is external or absent, return its best citation as targetCitation; it will remain unresolved.
+For any kind other than refers_to or defined_term, copy into effectQuote the operative words in sourceText that
+create the effect (for example "shall not apply" or "except as provided in"), beyond the citation itself; otherwise null.
+${EFFECT_DIRECTION}
 If the meaning cannot be grounded, put it in issues.
 Do not claim a notification has been issued merely because the Act permits one.`,
       prompt: JSON.stringify(input) });
@@ -64,10 +83,18 @@ Do not claim a notification has been issued merely because the Act permits one.`
     const result = await this.inference.chat({ model: this.model, temperature: 0,
       maxCompletionTokens, reasoningEffort: "low", retryOnTimeout: false,
       systemInstruction: `Version ${SEMANTIC_PROMPT_VERSION}. Classify only explicit legal relations in the supplied source.
+A reference such as "See section X" supports refers_to, not exempts_from.
+exempts_from requires operative wording that removes applicability; preserve its conditions.
+depends_on requires wording making the source depend on the target. penalty_for identifies the duty
+whose breach attracts a penalty. defines links definition wording to what it defines. Mere shared
+words or the existence of a citation do not prove any of these meanings.
 Use only the supplied relation IDs, targets and ontology kinds. Keep role a short label, not a sentence.
 Quote an exact, contiguous passage
 from sourceText that includes the cited mention. Copy controlling conditions from sourceText or parentContext
 into condition (null if none); put uncertainty in issues. Do not discard an inherited condition.
+For any kind other than refers_to or defined_term, copy into effectQuote the operative words in sourceText that
+create the effect, beyond the citation itself; a heading, note or bare citation is never operative. Otherwise null.
+${EFFECT_DIRECTION}
 Return no link when the role is not supported. Do not make a legal conclusion or invent amounts.`,
       prompt: JSON.stringify(input), responseSchema });
     if (result.finishReason?.toLowerCase() === "length") {

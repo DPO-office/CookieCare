@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { X, Clock, ChevronRight, AlertCircle, FileSearch, Trash2 } from "lucide-react";
 import { ANALYZE_STYLES } from "../styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { LibraryModalOverlay } from "./LibraryModalColumns";
 import type { AnalysisHistoryItem } from "../hooks/useAnalysisHistory";
 
@@ -73,6 +74,7 @@ export function AnalysisHistoryPanel({
   onSelectSession,
   onDeleteEntry,
 }: AnalysisHistoryPanelProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   // Close on Escape
@@ -84,7 +86,6 @@ export function AnalysisHistoryPanel({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Analysis History" onClose={onClose} placement="right">
         <div
           className="flex h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[24px] bg-white font-sans"

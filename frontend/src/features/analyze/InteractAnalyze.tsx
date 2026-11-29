@@ -18,9 +18,11 @@ import type { AnswerStyle, AnalysisDepth, SidePanelType } from "./types";
 import { createAnalyzeFolder } from "./api/analyzeApi";
 import { toPromptLibraryId } from "./api/analysisJobs";
 import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLandingStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { ensureAnalyzeStyles } from "./ensureAnalyzeStyles";
 
 export default function InteractAnalyze() {
+  useStyleSheet("premium-chat-landing", PREMIUM_CHAT_LANDING_STYLES);
   const { authToken: ctxToken, fetchDocuments } = useAppContext();
   const authToken = ctxToken ?? "";
   const onRefresh = fetchDocuments;
@@ -224,8 +226,6 @@ export default function InteractAnalyze() {
 
   return (
     <>
-      <style>{PREMIUM_CHAT_LANDING_STYLES}</style>
-
       <div className="dpa-results-bg analyze-landing flex-1 flex flex-col min-h-0 overflow-y-auto relative font-sans">
 
         {/* History button — top-right of the landing page */}

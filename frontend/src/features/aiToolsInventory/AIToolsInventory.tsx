@@ -1,6 +1,7 @@
 import { Download, Plus, Search } from "lucide-react";
 import { DASHBOARD_STYLES } from "../dashboard/styles/dashboardStyles";
 import { VAULT_STYLES } from "../vault/styles/vaultStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { InventoryMetrics } from "./components/InventoryMetrics";
 import { InventoryTable } from "./components/InventoryTable";
 import { ToolFormModal } from "./components/ToolFormModal";
@@ -15,14 +16,14 @@ interface AIToolsInventoryProps {
 }
 
 export default function AIToolsInventory(_props: AIToolsInventoryProps = {}) {
+  useStyleSheet("dashboard-styles", DASHBOARD_STYLES);
+  useStyleSheet("vault-styles", VAULT_STYLES);
   const { authToken: ctxToken } = useAppContext();
   const authToken = ctxToken ?? "";
   const inv = useAiToolsInventory(authToken);
 
   return (
     <>
-      <style>{DASHBOARD_STYLES}</style>
-      <style>{VAULT_STYLES}</style>
       <div className="vlt dpa-results-bg flex-1 overflow-y-auto min-h-0 font-sans">
         <div className="mx-auto w-full max-w-7xl px-6 py-8 sm:px-10">
           <div className="flex flex-col gap-5">

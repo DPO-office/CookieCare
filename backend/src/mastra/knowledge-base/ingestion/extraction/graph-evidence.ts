@@ -24,6 +24,7 @@ export function groundedQuote(text: string, quote: string): { start: number; end
 
 /** Introductory and trailing wording owned by a parent, without repeating its children. */
 export function ownSourceRanges(provision: DraftProvision, provisions: DraftProvision[]) {
+  if (provision.ownRanges) return provision.ownRanges.map(r => ({ start: r.start, end: r.end }));
   const children = provisions.filter(p => p.parentId === provision.id && p.id !== provision.id &&
     p.start >= provision.start && p.end <= provision.end).sort((a, b) => a.start - b.start);
   let cursor = provision.start;

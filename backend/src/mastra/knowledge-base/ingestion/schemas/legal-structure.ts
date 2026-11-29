@@ -87,9 +87,10 @@ export const LegalRelationRevisionSchema = RevisionMetadataSchema.extend({
   source: RevisionRefSchema, target: RevisionRefSchema.nullable(),
   referenceOccurrence: RevisionRefSchema.nullable(),
   kind: z.enum(["refers_to", "defines", "exempts_from", "exception_to", "depends_on",
-    "alternative_to", "interprets", "penalty_for"]),
+    "alternative_to", "interprets", "penalty_for", "defined_term"]),
   basis: z.enum(["explicit", "inferred"]), supportingPassages: z.array(LegalSupportSchema).min(1),
-  role: IdSchema.optional(), ontologyVersion: IdSchema.optional(),
+  condition: z.string().nullable().optional(),
+  role: z.string().min(1).max(500).optional(), ontologyVersion: IdSchema.optional(),
 });
 
 export type BooleanExpression =

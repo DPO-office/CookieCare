@@ -8,6 +8,7 @@ import { TABS_CONFIG } from "./constants";
 import { useLibrary } from "./hooks/useLibrary";
 import { useLibraryUI } from "./hooks/useLibraryUI";
 import { VAULT_STYLES } from "./styles/vaultStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { useAppContext } from "../../contexts/AppContext";
 import { LibraryItemSource } from "./types";
 
@@ -30,6 +31,7 @@ interface LibraryProps {
 }
 
 export default function LibraryManager(_props: LibraryProps = {}) {
+  useStyleSheet("vault-styles", VAULT_STYLES);
   const { authToken: ctxToken, fetchDocuments, setOpenDraftId } = useAppContext();
   const authToken = ctxToken ?? "";
   const onRefresh = fetchDocuments;
@@ -262,7 +264,6 @@ export default function LibraryManager(_props: LibraryProps = {}) {
 
   return (
     <>
-      <style>{VAULT_STYLES}</style>
       <div className="vlt dpa-results-bg flex h-full min-h-0 flex-1 flex-col overflow-hidden font-sans">
         <div className="scrollbar-hide flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-10 sm:py-8">
           <div className="mx-auto w-full max-w-5xl">

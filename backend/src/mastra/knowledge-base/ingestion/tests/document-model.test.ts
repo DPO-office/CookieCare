@@ -5,8 +5,9 @@ import { buildDocumentModel } from "../extraction/document-model.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { reconstructSource } from "../extraction/reconstruct.js";
 import type { SourceMap } from "../extraction/source-map.js";
-import { sourceLocations, type CandidateStructure } from "../extraction/structure-provider.js";
+import { sourceLocations } from "../extraction/structure-provider.js";
 import { validateReconstruction } from "../extraction/validate-reconstruction.js";
+import { ownedCandidate, ownedSegment } from "./owned-candidate.js";
 
 function range(text: string, quote: string, occurrence = 0) {
   let start = -1, from = 0;
@@ -14,15 +15,16 @@ function range(text: string, quote: string, occurrence = 0) {
   if (start < 0) throw new Error(`Missing fixture quote: ${quote}`);
   return { start, end: start + quote.length };
 }
+const parts = (...ranges: Array<{ start: number; end: number }>) => ranges.map(r => [r.start, r.end] as [number, number]);
 
-test("document model preserves all nine structural risk categories across chunk reconstruction", () => {
+test("document model preserves all nine structural risk categories", () => {
   const text = [
     "CHAPTER I", "Rule 8 refers to Third Schedule and Act 2020.",
     "(1) A covered controller must keep records.", "Third Schedule", "controller", "Meaning", "person",
     "Recital covered controller records safeguards", "Custom explanatory material",
   ].join("\n");
   const chapter = range(text, "CHAPTER I"), rule = range(text, "Rule 8 refers to Third Schedule and Act 2020."),
-    child = range(text, "(1) A covered controller must keep records."), schedule = range(text, "Third Schedule"),
+    child = range(text, "(1) A covered controller must keep records."), schedule = range(text, "Third Schedule", 1),
     controller = range(text, "controller", 1), meaning = range(text, "Meaning"), person = range(text, "person"),
     recital = range(text, "Recital covered controller records safeguards"), unknown = range(text, "Custom explanatory material");
   const baseSpan = (span: { start: number; end: number }, itemRef: string, page: number) => ({ ...span,
@@ -45,38 +47,36 @@ test("document model preserves all nine structural risk categories across chunk 
       { physicalPage: 3, printedPageLabel: null, width: 1, height: 1, itemCount: 3, status: "mapped" },
       { physicalPage: 4, printedPageLabel: null, width: 1, height: 1, itemCount: 0, status: "missing" }],
     warnings: ["No mapped text on physical page 4"], status: "needs_review" };
-  const segment = (id: string, type: string, span: { start: number; end: number }, parent: string | null,
-    extras: Partial<CandidateStructure["segments"][number]> = {}) => ({ id, kind: "unit", type,
-      category: "main", parent, children: [], span, code: null, title: span,
-      sourceSpans: sourceLocations(map, span), ...extras });
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash, provider: "llm", model: "test",
-    promptVersion: "test", processingStrategy: "chunks", segments: [
-      segment("chapter", "chapter", { start: chapter.start, end: child.end }, null),
-      segment("rule", "rule", rule, "chapter"),
-      segment("child", "paragraph", child, "rule", { startsBeforeChunk: true }),
-      segment("schedule", "schedule", { start: schedule.start, end: person.end }, null),
-      segment("definition", "definition", person, "schedule"),
-      segment("recital", "recital", recital, null), segment("unknown", "regulatory_note", unknown, null),
-    ], references: [
-      { ...range(text, "Third Schedule", 0), exactMention: "Third Schedule", targetSegmentIds: ["schedule"],
-        targetHint: "Third Schedule", resolutionStatus: "resolved", sourceSpans: sourceLocations(map, range(text, "Third Schedule", 0)) },
-      { ...controller, exactMention: "controller", targetSegmentIds: ["definition"], targetHint: "controller",
-        resolutionStatus: "resolved", sourceSpans: sourceLocations(map, controller) },
-    ], unresolvedItems: [], warnings: [] };
+  const candidate = ownedCandidate(map, [
+    ownedSegment(map, "chapter", ["Chapter I"], "chapter", parts(chapter)),
+    ownedSegment(map, "rule", ["Chapter I", "Rule 8"], "rule", parts(rule)),
+    ownedSegment(map, "child", ["Chapter I", "Rule 8", "(1)"], "paragraph", parts(child)),
+    ownedSegment(map, "schedule", ["Third Schedule"], "schedule", parts(schedule, controller, meaning)),
+    ownedSegment(map, "definition", ["Third Schedule", "Definition"], "definition", parts(person)),
+    ownedSegment(map, "recital", ["Recital"], "recital", parts(recital)),
+    ownedSegment(map, "unknown", ["Custom explanatory material"], "unknown", parts(unknown)),
+  ], [
+    { ...range(text, "Third Schedule", 0), exactMention: "Third Schedule", targetSegmentIds: ["schedule"],
+      targetHint: "Third Schedule", resolutionStatus: "resolved", sourceSpans: sourceLocations(map, range(text, "Third Schedule", 0)) },
+    { ...controller, exactMention: "controller", targetSegmentIds: ["definition"], targetHint: "controller",
+      resolutionStatus: "resolved", sourceSpans: sourceLocations(map, controller) },
+  ]);
   const draft = reconstructSource(map, candidate, detectReferences(map, "gdpr-v1"));
   const document = buildDocumentModel(map, draft, 10_000);
   assert.ok(draft.provisions.some(provision => provision.kind === "unknown" && provision.status === "needs_review"));
-  assert.equal(draft.provisions.find(provision => provision.candidateSegmentId === "child")?.boundaryStatus, "cross_chunk");
   assert.ok(draft.provisions.find(provision => provision.candidateSegmentId === "child")!.inheritedParentIds.length >= 2);
-  assert.ok(document.relationships.some(relation => relation.exactMention === "Third Schedule" &&
-    relation.detectedBy.includes("model") && relation.detectedBy.includes("source_detector") && relation.status === "proposed"));
+  // The model resolved this mention, so the pattern detector does not add a second, overlapping relation.
+  assert.deepEqual(document.relationships.filter(relation => relation.start === range(text, "Third Schedule", 0).start)
+    .map(relation => [relation.detectedBy, relation.status]), [[["model"], "proposed"]]);
   const ruleId = draft.provisions.find(provision => provision.candidateSegmentId === "rule")!.id;
   const definitionId = draft.provisions.find(provision => provision.candidateSegmentId === "definition")!.id;
   assert.ok(document.contextManifests.find(manifest => manifest.targetProvisionId === ruleId)!
     .includedProvisionIds.includes(definitionId));
   assert.deepEqual(document.tables[0]?.headerCells.map(cell => cell.text), ["controller", "Meaning"]);
   assert.equal(document.tables[0]?.continuationStatus, "continued");
-  assert.equal(document.definitionScopes[0]?.scopeStatus, "structural_parent");
+  // No sentence says where the table definition applies: its schedule is assumed, and a reviewer must confirm it.
+  assert.deepEqual([document.definitionScopes[0]?.basis, document.definitionScopes[0]?.scopeProvisionIds],
+    ["unclaimed", [draft.provisions.find(provision => provision.candidateSegmentId === "schedule")!.id]]);
   assert.equal(document.definitionScopes[0]?.reviewStatus, "needs_review");
   assert.ok(document.inferredLinkCandidates.length > 0);
   assert.ok(document.relationships.some(relation => relation.status === "external_unavailable" &&
@@ -100,16 +100,12 @@ test("document directory resolves relative and ranged references without collaps
       kind: "text", blockType: "paragraph", extractionWarnings: [] }],
     pages: [{ physicalPage: 1, printedPageLabel: null, width: 1, height: 1, itemCount: 1, status: "mapped" }],
     warnings: [], status: "mapped" };
-  const segment = (id: string, type: string, span: { start: number; end: number }, title: { start: number; end: number },
-    parent: string | null) => ({ id, kind: "unit", type, category: "main", parent, children: [], span,
-      code: title, title, sourceSpans: sourceLocations(map, span) });
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash, provider: "llm", model: "test",
-    promptVersion: "test", processingStrategy: "chunks", segments: [
-      segment("a12", "article", { start: article12Label.start, end: paragraph2.end }, article12Label, null),
-      segment("p1", "paragraph", paragraph1, { start: paragraph1.start, end: paragraph1.start + 3 }, "a12"),
-      segment("p2", "paragraph", paragraph2, { start: paragraph2.start, end: paragraph2.start + 3 }, "a12"),
-      segment("a13", "article", { start: article13Label.start, end: text.length }, article13Label, null),
-    ], references: [], unresolvedItems: [], warnings: [] };
+  const candidate = ownedCandidate(map, [
+    ownedSegment(map, "a12", ["Article 12"], "article", parts(article12Label)),
+    ownedSegment(map, "p1", ["Article 12", "(1)"], "paragraph", parts(paragraph1)),
+    ownedSegment(map, "p2", ["Article 12", "(2)"], "paragraph", parts(paragraph2)),
+    ownedSegment(map, "a13", ["Article 13"], "article", parts({ start: article13Label.start, end: text.length })),
+  ]);
   const draft = reconstructSource(map, candidate, detectReferences(map, "version"));
   const p2 = draft.provisions.find(provision => provision.candidateSegmentId === "p2")!;
   const relative = draft.relationships.find(relation => relation.exactMention.startsWith("paragraph 2"))!;
@@ -131,14 +127,8 @@ test("citation resolution uses exact provision numbers and keeps incomplete rang
     warnings: [], status: "mapped" };
   const labels = ["Rule 1", "Rule 8", "Rule 80", "Article 4", "Article 6"];
   const types = ["rule", "rule", "rule", "article", "article"];
-  const segments = starts.map((start, index) => {
-    const end = starts[index + 1] ?? text.length;
-    return { id: `s${index}`, kind: "unit", type: types[index]!, category: "main", parent: null,
-      children: [], span: { start, end }, code: { start, end: start + labels[index]!.length },
-      title: null, sourceSpans: sourceLocations(map, { start, end }) };
-  });
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash, provider: "llm", model: "test",
-    promptVersion: "test", processingStrategy: "chunks", segments, references: [], unresolvedItems: [], warnings: [] };
+  const candidate = ownedCandidate(map, starts.map((start, index) => ownedSegment(map, `s${index}`, [labels[index]!],
+    types[index]!, parts({ start, end: (starts[index + 1] ?? text.length) - 1 }))));
   const draft = reconstructSource(map, candidate, detectReferences(map, "version"));
   const rule8 = draft.provisions.find(provision => provision.label === "Rule 8")!;
   const rule80 = draft.provisions.find(provision => provision.label === "Rule 80")!;
@@ -161,10 +151,7 @@ test("separate Docling table items remain separate under one schedule", () => {
       blockType: "heading", extractionWarnings: [] }, tableSpan(period, "table-a"), tableSpan(category, "table-b")],
     pages: [{ physicalPage: 1, printedPageLabel: null, width: 1, height: 1, itemCount: 3, status: "mapped" }],
     warnings: [], status: "mapped" };
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash, provider: "llm", model: "test",
-    promptVersion: "test", processingStrategy: "chunks", segments: [{ id: "schedule", kind: "unit", type: "schedule",
-      category: "main", parent: null, children: [], span: { start: 0, end: text.length }, code: schedule, title: null,
-      sourceSpans: sourceLocations(map, { start: 0, end: text.length }) }], references: [], unresolvedItems: [], warnings: [] };
+  const candidate = ownedCandidate(map, [ownedSegment(map, "schedule", ["Schedule 1"], "schedule", parts(schedule, period, category))]);
   const document = buildDocumentModel(map, reconstructSource(map, candidate, detectReferences(map, "version")));
   assert.equal(document.tables.length, 2);
   assert.deepEqual(document.tables.map(table => table.sourceItemRefs), [["table-a"], ["table-b"]]);

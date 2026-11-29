@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { X, Clock, ChevronRight, AlertCircle, FileText, Trash2 } from "lucide-react";
 import { LibraryModalOverlay } from "../../analyze/components/LibraryModalColumns";
 import { ANALYZE_STYLES } from "../../analyze/styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import type { DraftHistoryItem } from "../hooks/useDraftHistory";
 
 interface DraftHistoryPanelProps {
@@ -62,6 +63,7 @@ export function DraftHistoryPanel({
   onSelectEntry,
   onDeleteEntry,
 }: DraftHistoryPanelProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
@@ -76,7 +78,6 @@ export function DraftHistoryPanel({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Draft History" onClose={onClose} placement="right">
         <div
           className="flex h-full w-full max-w-[400px] flex-col overflow-hidden rounded-[24px] bg-white font-sans"

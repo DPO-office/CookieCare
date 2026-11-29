@@ -78,7 +78,7 @@ export function extractProvenanceBox(
 }
 
 /** Normalize Docling TOPLEFT or BOTTOMLEFT coordinates into top-origin [0..width] x [0..height] space. */
-export function normalizeSpanBox(
+function normalizeSpanBox(
   span: Pick<SourceSpan, "bbox" | "provenance" | "page">,
   pageSize?: { width: number | null; height: number | null } | null,
 ): NormalizedBox | null {
@@ -148,7 +148,7 @@ export function assignLayoutZones(
     if (box) boxBySpan.set(span, box);
   }
 
-  // 1. Explicit furniture labels and publisher masthead markers.
+  // 1. Furniture Docling labelled itself. Publisher text is found by repetition below, never by its wording.
   for (const span of spans) {
     const raw = fullText.slice(span.start, span.end).trim();
     if (span.blockType === "page_header") {
@@ -166,12 +166,6 @@ export function assignLayoutZones(
         ? "running_footer"
         : "running_header";
       continue;
-    }
-    if (/^xxxGID[HE]xxx\b/iu.test(raw) ||
-        /Separate paging is given to this Part in order that it may be filed as a separate compilation/iu.test(raw) ||
-        /California Law\s+Publications\s+Other Resources/iu.test(raw) ||
-        /^\s*Code:\s+Select Code\s+Section:\s+Search\s*$/iu.test(raw)) {
-      span.layoutZone = "running_header";
     }
   }
 
@@ -337,107 +331,4 @@ export function isRangePurelyNonSubstantive(map: SourceMap, start: number, end: 
   const overlapping = map.spans.filter(span => span.end > start && span.start < end);
   if (!overlapping.length) return !map.text.slice(start, end).trim();
   return overlapping.every(span => !isSubstantiveZone(span.layoutZone));
-}
-
-/**
- * Trim leading and trailing non-substantive spans (margin notes, headers, footers, line numbers)
- * from a segment range so provisions end cleanly at actual body text. Returns null if no main-zone
- * span remains inside [start, end).
- */
-export function trimRangeToSubstantiveSpans(
-  map: SourceMap,
-  range: { start: number; end: number },
-): { start: number; end: number } | null {
-  const overlapping = map.spans.filter(span => span.end > range.start && span.start < range.end);
-  if (!overlapping.length) return map.text.slice(range.start, range.end).trim() ? range : null;
-  const mainSpans = overlapping.filter(span => isSubstantiveZone(span.layoutZone));
-  if (!mainSpans.length) return null;
-
-  const firstMain = mainSpans[0]!;
-  const lastMain = mainSpans[mainSpans.length - 1]!;
-  let start = range.start;
-  let end = range.end;
-  let trimmedStart = false;
-  let trimmedEnd = false;
-
-  if (firstMain.start > start &&
-      overlapping.filter(s => s.start < firstMain.start).every(s => s === firstMain || !isSubstantiveZone(s.layoutZone))) {
-    start = firstMain.start;
-    trimmedStart = true;
-  }
-  if (lastMain.end < end &&
-      overlapping.filter(s => s.end > lastMain.end).every(s => s === lastMain || !isSubstantiveZone(s.layoutZone))) {
-    end = lastMain.end;
-    trimmedEnd = true;
-  }
-
-  if (trimmedStart) {
-    while (start < end && /\s/u.test(map.text[start]!)) start++;
-  }
-  if (trimmedEnd) {
-    while (end > start && /\s/u.test(map.text[end - 1]!)) end--;
-  }
-  return end > start ? { start, end } : null;
-}
-
-/** Attach outer-margin side notes as optional metadata onto the nearest top-level provision on the same page. */
-export function attachMarginalNotes<
-  T extends {
-    id: string;
-    kind: string;
-    start: number;
-    end: number;
-    sourceSpans: Array<{ itemRef: string; physicalPage: number | null; start: number; end: number }>;
-    marginalNotes?: string[];
-  },
->(map: SourceMap, provisions: T[]): void {
-  const marginSpans = map.spans.filter(span => span.layoutZone === "margin_note" && span.page !== null);
-  if (!marginSpans.length || !provisions.length) return;
-
-  const pageByNo = new Map(map.pages.map(page => [page.physicalPage, page]));
-  const spanByRef = new Map<string, SourceSpan>();
-  for (const span of map.spans) {
-    if (!spanByRef.has(span.itemRef)) spanByRef.set(span.itemRef, span);
-  }
-
-  const topLevel = provisions.filter(p => ["section", "article", "rule"].includes(p.kind));
-  const candidates = topLevel.length ? topLevel : provisions;
-
-  for (const marginSpan of marginSpans) {
-    const noteText = map.text.slice(marginSpan.start, marginSpan.end).replace(/\s+/gu, " ").trim();
-    if (!noteText) continue;
-    const pageNo = marginSpan.page!;
-    const pageInfo = pageByNo.get(pageNo);
-    const marginBox = normalizeSpanBox(marginSpan, pageInfo);
-    const marginMidY = marginBox ? (marginBox.top + marginBox.bottom) / 2 : null;
-
-    const onPage = candidates.filter(prov => prov.sourceSpans.some(loc => loc.physicalPage === pageNo));
-    if (!onPage.length) continue;
-
-    let best: T | null = null;
-    let bestDistance = Infinity;
-
-    for (const prov of onPage) {
-      const firstLocOnPage = prov.sourceSpans.find(loc => loc.physicalPage === pageNo);
-      const anchorSpan = firstLocOnPage ? spanByRef.get(firstLocOnPage.itemRef) : undefined;
-      const anchorBox = anchorSpan ? normalizeSpanBox(anchorSpan, pageInfo) : null;
-      if (marginMidY !== null && anchorBox) {
-        const anchorMidY = (anchorBox.top + anchorBox.bottom) / 2;
-        const dist = Math.abs(marginMidY - anchorMidY);
-        if (dist < bestDistance) {
-          bestDistance = dist;
-          best = prov;
-        }
-      } else if (!best) {
-        best = prov;
-      }
-    }
-
-    if (best) {
-      const existing = best.marginalNotes ?? [];
-      if (!existing.includes(noteText)) {
-        best.marginalNotes = [...existing, noteText];
-      }
-    }
-  }
 }

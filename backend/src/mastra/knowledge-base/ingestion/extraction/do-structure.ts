@@ -1,5 +1,5 @@
 import { DigitalOceanInferenceClient } from "../../../../llm/provider/digitalocean-client.js";
-import { type LlmStructureClient, type LlmStructureCompletion, StructureMalformedOutputError } from "./llm-structure.js";
+import { StructureMalformedOutputError, type LlmStructureClient, type LlmStructureCompletion } from "./outline-structure.js";
 
 function parseJsonOutput(text: string): unknown {
   const trimmed = text.trim();
@@ -28,7 +28,7 @@ export class DigitalOceanStructureClient implements LlmStructureClient {
       (input.model.startsWith("glm-5.3") ? "low" : undefined);
     const timeoutMs = process.env.DO_INFERENCE_TIMEOUT_MS ? Number(process.env.DO_INFERENCE_TIMEOUT_MS) : 600_000;
     const response = await this.client.chat({ ...input, temperature: 0,
-      maxCompletionTokens: 16_384,
+      maxCompletionTokens: 32_768,
       timeoutMs,
       retryOnTimeout: false,
       ...(reasoningEffort ? { reasoningEffort } : {}) });
@@ -36,7 +36,13 @@ export class DigitalOceanStructureClient implements LlmStructureClient {
       return { output: null, rawResponse: response.rawResponse, usage: response.usage,
         finishReason: response.finishReason };
     }
-    const output = parseJsonOutput(response.text);
+    let output: unknown;
+    try { output = parseJsonOutput(response.text); }
+    catch (error) {
+      if (!(error instanceof StructureMalformedOutputError)) throw error;
+      // The schema checker will reject a string and account for this paid response.
+      output = response.text;
+    }
     return { output, rawResponse: response.rawResponse, usage: response.usage,
       finishReason: response.finishReason };
   }

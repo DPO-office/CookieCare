@@ -78,9 +78,7 @@ export const DRAFT_WORKSPACE_STYLES = `
   padding: 7px 14px 7px 11px;
   border-radius: 9999px;
   border: 1px solid rgba(16,24,40,0.08);
-  background: rgba(255,255,255,0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(255,255,255,0.94);
   color: #667085;
   font-size: 12.5px;
   font-weight: 500;

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { Check, Loader2, AlertTriangle, RefreshCw, X } from "lucide-react";
 import { BrandLogo } from "../BrandLogo";
+import { useStyleSheet } from "../../styles/ensureStyleSheet";
 
 // ─── Palette (premium ink) ────────────────────────────────────────────────────
 
@@ -230,6 +231,7 @@ export function ProcessingOverlay({
   illustration = "ring",
   className = "",
 }: ProcessingOverlayProps) {
+  useStyleSheet("processing-overlay-keyframes", RT_KEYFRAMES);
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     if (!visible) {
@@ -518,8 +520,6 @@ export function ProcessingOverlay({
           </div>
         )}
       </div>
-
-      <style>{RT_KEYFRAMES}</style>
     </div>
   );
 

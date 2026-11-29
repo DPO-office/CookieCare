@@ -1,5 +1,6 @@
 import { CompareDropZone } from "./CompareDropZone";
 import { COMPARE_PAGE_STYLES } from "../styles/comparePageStyles";
+import { useStyleSheet } from "../../../../shared/styles/ensureStyleSheet";
 import type { CompareFile, AgreementSlot } from "../types";
 import { GitCompare } from "lucide-react";
 
@@ -24,9 +25,9 @@ export function CompareLandingPage({
   onReplace,
   onCompare,
 }: CompareLandingPageProps) {
+  useStyleSheet("compare-page-styles", COMPARE_PAGE_STYLES);
   return (
     <>
-      <style>{COMPARE_PAGE_STYLES}</style>
       <div className="compare-page dpa-results-bg flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-6 py-10 sm:px-10">
           <div className="mb-8 max-w-2xl">

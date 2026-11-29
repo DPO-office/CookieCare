@@ -12,6 +12,7 @@ import {
 import { CustomFolder, SavedDraft } from "../types";
 import { isPlaceholderVaultDocument } from "../utils/vaultDocumentFilters";
 import { ANALYZE_STYLES } from "../styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { SYSTEM_FOLDER_NAME } from "../constants";
 import { LibraryModalOverlay } from "./LibraryModalColumns";
 
@@ -67,6 +68,7 @@ export function VaultPickerSheet({
   onClose,
   description = "Browse and select documents for this analysis.",
 }: VaultPickerSheetProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const [searchQuery, setSearchQuery] = useState("");
 
   const cleanFolders = useMemo(() => sanitizeFolders(folders), [folders]);
@@ -100,7 +102,6 @@ export function VaultPickerSheet({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Add from Vault" onClose={onClose} placement="right">
         <div
           className="flex h-full w-full max-w-[420px] flex-col overflow-hidden rounded-[24px] bg-white font-sans"

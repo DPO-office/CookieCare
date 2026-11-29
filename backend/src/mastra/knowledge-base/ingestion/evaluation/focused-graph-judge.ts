@@ -21,6 +21,8 @@ export interface FocusedGraphJudgeOptions {
   maxAttempts?: number;
   previousCalls?: FocusedJudgeCall[];
   onProgress?: (calls: readonly FocusedJudgeCall[]) => void | Promise<void>;
+  /** Decide only what code can decide; everything else stays needs_review and no model is called. */
+  freeOnly?: boolean;
 }
 
 const words = (value: unknown) => String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -60,11 +62,14 @@ export function deterministicGraphCheck(input: JudgeInput, field: string, expect
   const nodesAll = graphNodes(graph);
   if (completeGraph && ["act_section_count", "chapter_count"].includes(field) && typeof expected === "number") {
     const found = new Set(nodesAll.filter(p => field === "chapter_count" ? p.kind === "chapter" :
-      ["section", "article", "rule"].includes(p.kind) && /^(Section|Article|Rule)\s+\w+$/u.test(p.canonicalCitation ?? ""))
+      ["section", "article", "rule"].includes(p.kind) && /^(Section|Article|Rule)\s+[\w.]+$/u.test(p.canonicalCitation ?? ""))
       .map(p => identity(p.canonicalCitation ?? p.label))).size;
     return { field, verdict: found === expected ? "pass" as const : "fail" as const,
       reason: `Complete graph contains ${found} distinct units; expected ${expected}.` };
   }
+  // A node absent from the complete graph fails without asking a model.
+  if (completeGraph && field.startsWith("node:") && !nodesAll.some(p => matchesIdentity(p, field.slice(5))))
+    return { field, verdict: "fail" as const, reason: `No provision cited as ${field.slice(5)} exists in the complete graph.` };
   if (!expected || typeof expected !== "object") return null;
   if (completeGraph && Array.isArray(expected) && field === "lettered_points") {
     const missing = expected.filter(label => !nodesAll.some(p => matchesIdentity(p, label)));
@@ -176,6 +181,7 @@ export function deterministicGraphCheck(input: JudgeInput, field: string, expect
 
 function score(provision: RecordValue, value: unknown): number {
   if (value === null || value === undefined) return 0;
+  if (Array.isArray(value)) return Math.max(0, ...value.map(item => score(provision, item)));
   const expected = typeof value === "object" ? value as RecordValue : { text_hint: String(value) };
   const exact = expected.exact_source_text ?? expected.first_line_exact_text ?? expected.breach_exact_text ?? expected.text_hint ?? "";
   const expectedTokens = tokens(exact);
@@ -231,6 +237,13 @@ export function focusGraphJudgeInput(input: JudgeInput, field: string, expected:
   if (!named.length && !structuralOverview) {
     for (const key of Object.keys(input.expected)) if (/^node:(?:Section|Article|Rule)\s+\w+$/u.test(key)) named.push(key.slice(5));
   }
+  // Source references identify the subject, but expected source wording is never credited as output.
+  if (!named.length && !structuralOverview) {
+    for (const source of input.source) {
+      const match = /(?:section|article|rule)[:\s]+(\d+(?:\.\d+)*(?:\([^)]+\))*)/iu.exec(source.ref);
+      if (match) named.push(match[0].replace(":", " "));
+    }
+  }
   const exact = provisions.filter(provision => named.some((label: string) => matchesIdentity(provision, label)));
   const ancestorNodes = exact.flatMap(node => {
     const ancestors: RecordValue[] = [], seen = new Set<string>();
@@ -244,7 +257,7 @@ export function focusGraphJudgeInput(input: JudgeInput, field: string, expected:
   let detailed = [...new Map([...exact, ...ancestorNodes, ...ranked.filter(row => row.rank > 0)
     .slice(0, structuralOverview ? 1 : 3).map(row => row.provision)]
     .map(provision => [provision.id, provision])).values()].slice(0, 5);
-  if (!detailed.length && provisions.length) detailed = provisions.slice(0, 3);
+  // Never substitute unrelated first records when selection fails.
   const nearIds = new Set(detailed.map(provision => provision.id));
   for (const provision of detailed) if (provision.parentId) nearIds.add(provision.parentId);
   for (const provision of provisions) if (provision.parentId && nearIds.has(provision.parentId))
@@ -347,13 +360,59 @@ export function focusGraphJudgeInput(input: JudgeInput, field: string, expected:
   return focused;
 }
 
-/** Each graph fact gets a bounded prompt and its own verdict. Failed calls remain review-required. */
+const unionBy = <T>(lists: T[][], key: (value: T) => string) =>
+  [...new Map(lists.flat().map(value => [key(value), value])).values()];
+
+/**
+ * One packet for several checks: the union of what each check's focused selection chose, so every check
+ * still sees its own evidence while shared provisions and source text are sent once.
+ */
+export function mergeFocusedInputs(input: JudgeInput, parts: JudgeInput[], expected: Record<string, unknown>,
+  forbidden: string[]): JudgeInput {
+  const values = parts.map(part => part.evidence[0]!.value as RecordValue);
+  const first = values[0]!;
+  const tables = new Map<string, RecordValue>();
+  for (const table of values.flatMap(value => value.tables as RecordValue[])) {
+    const seen = tables.get(String(table.id));
+    tables.set(String(table.id), seen ? { ...seen, cells: unionBy([seen.cells ?? [], table.cells ?? []],
+      (cell: RecordValue) => JSON.stringify([cell.row, cell.column, cell.text])) } : table);
+  }
+  const evidence = { ...first,
+    graphFacts: { ...first.graphFacts,
+      requestedNodes: unionBy(values.map(value => value.graphFacts.requestedNodes), (node: RecordValue) => node.label),
+      omittedRelevantRelationships: Math.max(...values.map(value => value.graphFacts.omittedRelevantRelationships)) },
+    inventory: unionBy(values.map(value => value.inventory), (p: RecordValue) => String(p.id)),
+    // The same provision can arrive budget-truncated from one check and complete from another: keep the fullest copy.
+    detailedProvisions: unionBy(values.map(value => [...value.detailedProvisions]
+      .sort((a: RecordValue, b: RecordValue) => String(a.text ?? "").length - String(b.text ?? "").length)),
+    (p: RecordValue) => String(p.id)),
+    relationships: unionBy(values.map(value => value.relationships),
+      (r: RecordValue) => JSON.stringify([r.sourceId, r.targetIds, r.exactMention])),
+    contextPaths: unionBy(values.map(value => value.contextPaths), (path: RecordValue) => JSON.stringify(path)),
+    tables: [...tables.values()],
+  };
+  return { ...input, expected, forbidden, source: unionBy(parts.map(part => part.source), item => item.ref),
+    evidence: [{ ref: input.evidence[0]!.ref, value: evidence }] };
+}
+
+const JUDGE_BATCH_SIZE = 8;
+const MAX_BATCH_CHARACTERS = 110_000;
+type Check = { field: string; expected?: unknown; claim?: string };
+type Verdict = { verdict: "pass" | "fail" | "needs_review"; reason: string; found?: boolean; attempts: number; size: number };
+const checkKey = (value: string) =>
+  value.replace(/^(node|edge|path|chapter|section-start|schedule-row|inherited-condition|forbidden):\s*/i, "").trim().toLowerCase();
+
+/**
+ * Checks that code can decide never reach a model. The rest are judged in batches that share one evidence
+ * packet, each check keeping its own verdict. A failed batch is split so one bad check cannot sink the others.
+ */
 export class FocusedGraphJudge implements EvaluationJudge {
   readonly model: string;
   readonly calls: FocusedJudgeCall[];
   private completedCalls = 0;
   private readonly maxAttempts: number;
   private readonly onProgress?: FocusedGraphJudgeOptions["onProgress"];
+  private readonly freeOnly: boolean;
   private inputHash = "";
 
   constructor(private readonly delegate: EvaluationJudge, options: FocusedGraphJudgeOptions = {}) {
@@ -361,6 +420,7 @@ export class FocusedGraphJudge implements EvaluationJudge {
     this.maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 1));
     this.calls = [...(options.previousCalls ?? [])];
     this.onProgress = options.onProgress;
+    this.freeOnly = options.freeOnly ?? false;
   }
 
   private reusable(caseId: string, field: string) {
@@ -376,24 +436,22 @@ export class FocusedGraphJudge implements EvaluationJudge {
 
   private async callJudge(input: JudgeInput, field: string, focused: JudgeInput):
     Promise<{ decision: JudgeDecision; attempts: number }> {
-    const total = Object.keys(input.expected).length + input.forbidden.length;
     const number = ++this.completedCalls;
     const size = JSON.stringify(focused).length;
     let lastError: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       const started = Date.now();
-      process.stdout.write(`[judge ${number}/${total}] ${input.caseId} · ${field} · ${size.toLocaleString()} chars · attempt ${attempt}/${this.maxAttempts} · sending...\n`);
+      process.stdout.write(`[judge ${input.caseId} #${number}] ${field} · ${size.toLocaleString()} chars · attempt ${attempt}/${this.maxAttempts} · sending...\n`);
       const timer = setInterval(() => {
-        process.stdout.write(`[judge ${number}/${total}] ${field} · attempt ${attempt}/${this.maxAttempts} · still waiting · ${Math.round((Date.now() - started) / 1000)}s\n`);
+        process.stdout.write(`[judge ${input.caseId} #${number}] attempt ${attempt}/${this.maxAttempts} · still waiting · ${Math.round((Date.now() - started) / 1000)}s\n`);
       }, 15_000);
       try {
         const decision = await this.delegate.judge(focused);
-        process.stdout.write(`[judge ${number}/${total}] ${field} · response received in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
+        process.stdout.write(`[judge ${input.caseId} #${number}] response received in ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
         return { decision, attempts: attempt };
       } catch (error) {
         lastError = error;
-        process.stdout.write(`[judge ${number}/${total}] ${field} · attempt ${attempt}/${this.maxAttempts} failed after ${((Date.now() - started) / 1000).toFixed(1)}s: ${error instanceof Error ? error.message : String(error)}\n`);
-        if (attempt < this.maxAttempts) process.stdout.write(`[judge ${number}/${total}] retrying only this check; completed checks are kept.\n`);
+        process.stdout.write(`[judge ${input.caseId} #${number}] attempt ${attempt}/${this.maxAttempts} failed after ${((Date.now() - started) / 1000).toFixed(1)}s: ${error instanceof Error ? error.message : String(error)}\n`);
       } finally { clearInterval(timer); }
     }
     throw lastError;
@@ -402,88 +460,99 @@ export class FocusedGraphJudge implements EvaluationJudge {
   async judge(input: JudgeInput): Promise<JudgeDecision> {
     this.inputHash = hashRevision({ evaluator: "focused-graph-v7", model: this.model, input });
     this.completedCalls = 0;
-    const fields: JudgeDecision["fields"] = [];
-    const total = Object.keys(input.expected).length + input.forbidden.length;
-    process.stdout.write(`Scoring ${input.caseId}: ${total} focused checks (${Object.keys(input.expected).length} expected facts, ${input.forbidden.length} forbidden claims). Each failed response gets ${this.maxAttempts} attempt(s).\n`);
+    const results = new Map<string, Verdict>();
+    const pending: Check[] = [];
     for (const [field, expected] of Object.entries(input.expected)) {
-      const deterministic = deterministicGraphCheck(input, field, expected);
-      if (deterministic) {
-        fields.push(deterministic);
-        await this.save({ caseId: input.caseId, field, kind: "expected", inputCharacters: 0,
-          verdict: deterministic.verdict, reason: deterministic.reason, attempts: 0 });
-        continue;
+      const decided = deterministicGraphCheck(input, field, expected);
+      if (!decided) { pending.push({ field, expected }); continue; }
+      results.set(field, { ...decided, attempts: 0, size: 0 });
+      await this.save({ caseId: input.caseId, field, kind: "expected", inputCharacters: 0,
+        verdict: decided.verdict, reason: decided.reason, attempts: 0 });
+    }
+    pending.push(...input.forbidden.map(claim => ({ field: `forbidden:${claim}`, claim })));
+    const toJudge = pending.filter(check => {
+      const cached = this.reusable(input.caseId, check.field);
+      if (cached) results.set(check.field, { verdict: cached.verdict, reason: cached.reason,
+        found: cached.found ?? (check.claim ? cached.verdict === "fail" : undefined), attempts: 0, size: 0 });
+      return !cached;
+    });
+    process.stdout.write(`Scoring ${input.caseId}: ${results.size} checks decided without a model, ` +
+      (this.freeOnly ? `${toJudge.length} left for review (free-only).\n` :
+        `${toJudge.length} judged in batches of up to ${JUDGE_BATCH_SIZE}.\n`));
+    if (this.freeOnly) for (const check of toJudge)
+      results.set(check.field, { verdict: "needs_review", reason: "not judged: free-only scoring", attempts: 0, size: 0 });
+    for (let i = 0; !this.freeOnly && i < toJudge.length; i += JUDGE_BATCH_SIZE)
+      for (const [field, verdict] of await this.judgeBatch(input, toJudge.slice(i, i + JUDGE_BATCH_SIZE))) {
+        results.set(field, verdict);
+        const check = toJudge.find(item => item.field === field)!;
+        await this.save({ caseId: input.caseId, field, kind: check.claim ? "forbidden" : "expected",
+          inputCharacters: verdict.size, verdict: verdict.verdict, reason: verdict.reason,
+          ...(check.claim ? { found: verdict.found ?? false } : {}), attempts: verdict.attempts,
+          ...(verdict.verdict === "needs_review" && !verdict.attempts ? { failureCategory: failureCategory(verdict.reason) } : {}) });
       }
-      const cached = this.reusable(input.caseId, field);
-      if (cached) {
-        fields.push({ field, verdict: cached.verdict, reason: cached.reason });
-        process.stdout.write(`[judge checkpoint] ${input.caseId} · ${field} · reusing ${cached.verdict}\n`);
-        continue;
-      }
-      let size = 0;
+    return {
+      fields: Object.keys(input.expected).map(field => ({ field, verdict: results.get(field)!.verdict, reason: results.get(field)!.reason })),
+      forbidden: input.forbidden.map(claim => {
+        const verdict = results.get(`forbidden:${claim}`)!;
+        return { claim, found: verdict.found ?? false, verdict: verdict.verdict, reason: verdict.reason };
+      }),
+    };
+  }
+
+  private async judgeBatch(input: JudgeInput, checks: Check[]): Promise<Map<string, Verdict>> {
+    const results = new Map<string, Verdict>();
+    const parts: Array<{ check: Check; focused: JudgeInput }> = [];
+    for (const check of checks) {
       try {
-        const focused = focusGraphJudgeInput(input, field, expected);
-        size = JSON.stringify(focused).length;
-        const { decision, attempts } = await this.callJudge(input, field, focused);
-        let found = decision.fields.find(item => item.field === field);
-        if (!found) {
-          const normalize = (s: string) => s.replace(/^(node|edge|path|chapter|section-start|schedule-row|inherited-condition):/i, "").trim().toLowerCase();
-          found = decision.fields.find(item => normalize(item.field) === normalize(field));
-        }
-        if (!found && decision.fields.length === 1 && Object.keys(focused.expected).length === 1) {
-          found = decision.fields[0];
-        }
-        if (!found) throw new Error(`Judge omitted or renamed the requested field: expected "${field}", got ${decision.fields.map(f => `"${f.field}"`).join(", ")}`);
-        const resolvedField = { ...found, field };
-        fields.push(resolvedField);
-        await this.save({ caseId: input.caseId, field, kind: "expected", inputCharacters: size,
-          verdict: resolvedField.verdict, reason: resolvedField.reason, attempts });
+        parts.push({ check, focused: check.claim
+          ? focusGraphJudgeInput(input, "", { text_hint: check.claim }, [check.claim])
+          : focusGraphJudgeInput(input, check.field, check.expected) });
       } catch (error) {
-        const category = failureCategory(error);
-        const reason = short(`${category}: ${error instanceof Error ? error.message : String(error)}`);
-        fields.push({ field, verdict: "needs_review", reason });
-        await this.save({ caseId: input.caseId, field, kind: "expected", inputCharacters: size,
-          verdict: "needs_review", reason, attempts: size ? this.maxAttempts : 0,
-          failureCategory: category });
+        results.set(check.field, { verdict: "needs_review", attempts: 0, size: 0,
+          reason: short(`${failureCategory(error)}: ${error instanceof Error ? error.message : String(error)}`) });
       }
     }
-    const forbidden: JudgeDecision["forbidden"] = [];
-    for (const claim of input.forbidden) {
-      const field = `forbidden:${claim}`;
-      const cached = this.reusable(input.caseId, field);
-      if (cached) {
-        const found = cached.found ?? cached.verdict === "fail";
-        forbidden.push({ claim, found, verdict: cached.verdict, reason: cached.reason });
-        process.stdout.write(`[judge checkpoint] ${input.caseId} · ${field} · reusing ${cached.verdict}\n`);
-        continue;
+    if (!parts.length) return results;
+    const merged = mergeFocusedInputs(input,
+      parts.map(part => part.focused),
+      Object.fromEntries(parts.filter(part => !part.check.claim).map(part => [part.check.field, part.check.expected])),
+      parts.flatMap(part => part.check.claim ? [part.check.claim] : []));
+    const size = JSON.stringify(merged).length;
+    const split = async () => {
+      const half = Math.ceil(parts.length / 2);
+      for (const group of [parts.slice(0, half), parts.slice(half)])
+        for (const [field, verdict] of await this.judgeBatch(input, group.map(part => part.check))) results.set(field, verdict);
+      return results;
+    };
+    if (size > MAX_BATCH_CHARACTERS && parts.length > 1) return split();
+    try {
+      const { decision, attempts } = await this.callJudge(input, `${parts.length} check(s)`, merged);
+      const omitted: Check[] = [];
+      for (const { check } of parts) {
+        const single = parts.length === 1;
+        const answer = check.claim
+          ? decision.forbidden.find(item => checkKey(item.claim) === checkKey(check.claim!)) ??
+            (single && decision.forbidden.length === 1 ? decision.forbidden[0] : undefined)
+          : decision.fields.find(item => checkKey(item.field) === checkKey(check.field)) ??
+            (single && decision.fields.length === 1 ? decision.fields[0] : undefined);
+        if (!answer) { omitted.push(check); continue; }
+        const found = "found" in answer ? Boolean(answer.found) : undefined;
+        results.set(check.field, { verdict: found ? "fail" : answer.verdict ?? "needs_review", reason: answer.reason, found, attempts, size });
       }
-      let size = 0;
-      try {
-        const focused = focusGraphJudgeInput(input, "", { text_hint: claim }, [claim]);
-        size = JSON.stringify(focused).length;
-        const { decision, attempts } = await this.callJudge(input, field, focused);
-        let found = decision.forbidden.find(item => item.claim === claim);
-        if (!found) {
-          const normalize = (s: string) => s.replace(/^forbidden:\s*/i, "").trim().toLowerCase();
-          found = decision.forbidden.find(item => normalize(item.claim) === normalize(claim));
-        }
-        if (!found && decision.forbidden.length === 1 && focused.forbidden.length === 1) {
-          found = decision.forbidden[0];
-        }
-        if (!found) throw new Error(`Judge omitted or renamed the forbidden claim: expected "${claim}", got ${decision.forbidden.map(c => `"${c.claim}"`).join(", ")}`);
-        const verdict = found.found ? "fail" : found.verdict ?? "pass";
-        const resolvedClaim = { ...found, claim, verdict };
-        forbidden.push(resolvedClaim);
-        await this.save({ caseId: input.caseId, field, kind: "forbidden", inputCharacters: size,
-          verdict, found: found.found, reason: found.reason, attempts });
-      } catch (error) {
-        const category = failureCategory(error);
-        const reason = short(`${category}: ${error instanceof Error ? error.message : String(error)}`);
-        forbidden.push({ claim, found: false, verdict: "needs_review", reason });
-        await this.save({ caseId: input.caseId, field, kind: "forbidden", inputCharacters: size,
-          verdict: "needs_review", found: false, reason, attempts: size ? this.maxAttempts : 0,
-          failureCategory: category });
-      }
+      // A judge that skips or renames checks in a batch gets those checks again on their own.
+      if (omitted.length && parts.length > 1) {
+        // Re-asked in halves of the original batch at most, so retries always shrink and terminate.
+        const half = Math.ceil(parts.length / 2);
+        for (const group of [omitted.slice(0, half), omitted.slice(half)]) if (group.length)
+          for (const [field, verdict] of await this.judgeBatch(input, group)) results.set(field, verdict);
+      } else for (const check of omitted) results.set(check.field, { verdict: "needs_review", attempts, size,
+        reason: `invalid_judge_response: Judge omitted or renamed "${check.field}"` });
+      return results;
+    } catch (error) {
+      if (parts.length > 1) return split();
+      results.set(parts[0]!.check.field, { verdict: "needs_review", attempts: this.maxAttempts, size,
+        reason: short(`${failureCategory(error)}: ${error instanceof Error ? error.message : String(error)}`) });
+      return results;
     }
-    return { fields, forbidden };
   }
 }

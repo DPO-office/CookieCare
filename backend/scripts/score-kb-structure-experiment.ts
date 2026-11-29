@@ -13,7 +13,7 @@ config({ path: ".env", quiet: true });
 config({ path: "../.env", quiet: true });
 const { values } = parseArgs({ options: { run: { type: "string" }, source: { type: "string" },
   fixture: { type: "string" }, "judge-model": { type: "string" }, "fast-judge-model": { type: "string" },
-  "prepare-only": { type: "boolean" }, "case": { type: "string" },
+  "prepare-only": { type: "boolean" }, "free-only": { type: "boolean" }, "case": { type: "string" },
   stage: { type: "string" } }, strict: true });
 if (!values.run || !values.source || !values.fixture) throw new Error("--run --source --fixture are required");
 const read = async (base: string, file: string) => JSON.parse(await readFile(path.join(base, file), "utf8"));
@@ -136,7 +136,7 @@ const preview = selectedCases.map((row: any) => {
 });
 await writeFile(path.join(values.run, "evaluation-focus-preview.json"), JSON.stringify(preview, null, 2));
 const judgeModel = values["judge-model"] ?? (process.env.DO_LLM_REASONING_MODEL || "glm-5.3");
-const fastJudgeModel = values["fast-judge-model"] ?? (process.env.DO_LLM_FAST_MODEL || "deepseek-4-flash");
+const fastJudgeModel = values["fast-judge-model"] ?? (process.env.DO_LLM_FAST_MODEL || "deepseek-v4-flash-0731");
 const evidenceHash = hashRevision({ datasetId: dataset.dataset_id, selectedCases,
   artifacts: serializedArtifacts, sourcePackHash: hashRevision(pack), judgeModel, fastJudgeModel, evaluatorVersion: "focused-graph-v8" });
 if (values["prepare-only"]) {
@@ -146,10 +146,12 @@ if (values["prepare-only"]) {
     previewFile: path.join(values.run, "evaluation-focus-preview.json") }));
   process.exit(0);
 }
-const focusedCallCount = preview.reduce((sum, row) => sum + row.fieldCount + row.forbiddenCount, 0);
-process.stdout.write(`Prepared ${selectedCases.length} case(s), ${focusedCallCount} focused judge calls (Reasoning: ${judgeModel}, Fast: ${fastJudgeModel}). Starting judge requests...\n`);
+const checkCount = preview.reduce((sum, row) => sum + row.fieldCount + row.forbiddenCount, 0);
+process.stdout.write(values["free-only"]
+  ? `Prepared ${selectedCases.length} case(s), ${checkCount} checks. Free-only: no model is called; checks code cannot decide are left for review.\n`
+  : `Prepared ${selectedCases.length} case(s), ${checkCount} checks (Reasoning: ${judgeModel}, Fast: ${fastJudgeModel}). Checks code cannot decide are judged in batches...\n`);
 const stageLabel = targetStage === "ALL" || !targetStage ? (values.case ?? "all-cases") : (values.case ?? targetStage);
-const suffix = `${stageLabel}.${judgeModel}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+const suffix = `${stageLabel}.${values["free-only"] ? "free-only" : judgeModel}`.replace(/[^a-zA-Z0-9._-]/g, "_");
 const checkpointPath = path.join(values.run, `evaluation-judge-checkpoint.${suffix}.json`);
 const rawAttemptsPath = path.join(values.run, `evaluation-judge-raw.${suffix}.jsonl`);
 let previousCalls: any[] = [];
@@ -166,7 +168,7 @@ if (!previousCalls.length) await writeFile(rawAttemptsPath, "");
 const baseJudge = new DigitalOceanEvaluationJudge(judgeModel, undefined, async attempt => {
   await appendFile(rawAttemptsPath, `${JSON.stringify(attempt)}\n`);
 }, fastJudgeModel);
-const judge = new FocusedGraphJudge(baseJudge, { previousCalls, maxAttempts: 2,
+const judge = new FocusedGraphJudge(baseJudge, { previousCalls, maxAttempts: 2, freeOnly: values["free-only"],
   onProgress: async calls => {
     await writeFile(checkpointPath, JSON.stringify({ schemaVersion: "focused-graph-checkpoint/3.0",
       runId: run.run_id, caseId: values.case ?? null, judgeModel, evidenceHash,

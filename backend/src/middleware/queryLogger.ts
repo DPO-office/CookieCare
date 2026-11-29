@@ -15,8 +15,11 @@ export const initQueryLogger = () => {
 
     return originalQuery(...args).then((result) => {
       const duration = Date.now() - start;
-      // Log query but avoid heavy logging in production if needed
-      if (process.env.NODE_ENV !== 'production' || duration > 100) {
+      // Background workers poll constantly, so development logs only slow queries
+      // unless QUERY_LOG=all. Production keeps its 100 ms threshold.
+      const logAll = process.env.QUERY_LOG === 'all';
+      const threshold = process.env.NODE_ENV === 'production' ? 100 : 500;
+      if (logAll || duration > threshold) {
         console.log(`[QueryLogger] ${duration}ms | ${query.substring(0, 200)}${query.length > 200 ? '...' : ''}`);
       }
       return result;

@@ -2,6 +2,7 @@ import { useRef, useEffect } from "react";
 import { Paperclip, CornerDownLeft, Loader2, X, Archive } from "lucide-react";
 import { useAutoResize } from "../../loraAI/hooks/useAutoResize";
 import { DRAFT_PAGE_STYLES } from "../styles/draftPageStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 
 export interface DraftComposerDoc {
   id: string;
@@ -49,6 +50,7 @@ export function DraftComposer({
   placeholder = "Describe the agreement you want to draft…",
   variant = "landing",
 }: DraftComposerProps) {
+  useStyleSheet("draft-page-styles", DRAFT_PAGE_STYLES);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isChat = variant === "chat";
   const minH = isChat ? 24 : 72;
@@ -76,7 +78,6 @@ export function DraftComposer({
 
   return (
     <>
-      <style>{DRAFT_PAGE_STYLES}</style>
     <div
       className={`relative w-full ${isChat ? "" : "mx-auto max-w-[720px]"}`}
       onDragOver={onDragOver}

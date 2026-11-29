@@ -18,11 +18,11 @@ export function classifySource(inputData: typeof SourceIntakeInputSchema._output
   if (readability === "unknown") {
     return { ...identity, status: "review_required", reason: "unverified_readability" };
   }
-  if (source.instrumentId !== PILOT_SCOPE.instrumentId) {
-    return { ...identity, status: "review_required", reason: "outside_pilot_instrument" };
-  }
   if (version.language !== "en") {
     return { ...identity, status: "review_required", reason: "outside_pilot_language" };
+  }
+  if (source.instrumentId !== PILOT_SCOPE.instrumentId) {
+    return { ...identity, status: "review_required", reason: "outside_pilot_instrument" };
   }
   if (source.authorityStatus !== "verified") {
     return { ...identity, status: "review_required", reason: "unverified_authority" };

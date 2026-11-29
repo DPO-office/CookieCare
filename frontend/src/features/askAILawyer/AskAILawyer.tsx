@@ -1,4 +1,4 @@
-import React from "react";
+import React, { memo, useMemo } from "react";
 import { BookOpen, Scale, RotateCcw, Paperclip, X, Loader2, CheckCircle2 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { markdownToHtml } from "../../shared/utils/markdownToHtml";
@@ -13,6 +13,7 @@ import { QUICK_PROMPTS } from "./constants";
 import { AIResponseBlock } from "../../shared/components/chat";
 import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLandingStyles";
 import { ASK_LAWYER_STYLES } from "./styles/askLawyerStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 
 /** Pill shown below the composer for each uploaded file */
 function FilePill({
@@ -59,8 +60,26 @@ function QuickChip({ label, icon: Icon, onClick }: {
   );
 }
 
+/** Memoized assistant turn so typing in the composer never re-parses the entire chat via markdownToHtml. */
+const AssistantTurn = memo(function AssistantTurn({ text }: { text: string }) {
+  const htmlContent = useMemo(() => markdownToHtml(text), [text]);
+  return (
+    <AIResponseBlock
+      htmlContent={htmlContent}
+      isStreaming={false}
+      statusMessage=""
+      label="AI Lawyer"
+      subLabel={undefined}
+      isCopied={false}
+      onCopy={() => navigator.clipboard.writeText(text)}
+    />
+  );
+});
+
 /** @deprecated props now read from AppContext */
 export default function AskAILawyer(_props: Partial<AskAILawyerProps> = {}) {
+  useStyleSheet("premium-chat-landing", PREMIUM_CHAT_LANDING_STYLES);
+  useStyleSheet("ask-lawyer-styles", ASK_LAWYER_STYLES);
   const { authToken: ctxToken } = useAppContext();
   const authToken = ctxToken ?? "";
   const {
@@ -128,9 +147,6 @@ export default function AskAILawyer(_props: Partial<AskAILawyerProps> = {}) {
 
   return (
     <>
-      <style>{PREMIUM_CHAT_LANDING_STYLES}</style>
-      <style>{ASK_LAWYER_STYLES}</style>
-
       <div className="dpa-results-bg ask-lawyer-landing pcl-page flex-1 min-h-0 overflow-hidden flex relative font-sans">
         {!!lawyerError && (
           <AiProgressOverlay
@@ -280,16 +296,7 @@ export default function AskAILawyer(_props: Partial<AskAILawyerProps> = {}) {
                           </div>
                         </div>
                       ) : (
-                        <AIResponseBlock
-                          key={idx}
-                          htmlContent={markdownToHtml(msg.text)}
-                          isStreaming={false}
-                          statusMessage=""
-                          label="AI Lawyer"
-                          subLabel={undefined}
-                          isCopied={false}
-                          onCopy={() => navigator.clipboard.writeText(msg.text)}
-                        />
+                        <AssistantTurn key={idx} text={msg.text} />
                       )
                     )}
 

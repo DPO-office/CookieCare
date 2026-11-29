@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { vector } from "@electric-sql/pglite-pgvector";
 import type { Pool } from "pg";
 import { KB_SCHEMA_VERSION, hashRevision } from "../schemas/common.js";
-import { kanonProviderConfiguration } from "../extraction/kanon.js";
+import { resolveStructureProviderConfig } from "../extraction/structure-provider.js";
 import { KbJobStore } from "../storage/job-store.js";
 import { type ObjectStore, type StoredObject } from "../storage/object-store.js";
 import { inspectOriginalPdf } from "../storage/pdf-metadata.js";
@@ -59,7 +59,7 @@ async function fixture() {
   await db.exec("CREATE TABLE users (id VARCHAR(255) PRIMARY KEY, role VARCHAR(50), status VARCHAR(50))");
   await db.exec("INSERT INTO users VALUES ('alice','USER','APPROVED'), ('bob','USER','APPROVED')");
   const query = async (sql: string, params?: unknown[]) => {
-    if (sql.startsWith("-- Versioned KB schema") || sql.startsWith("CREATE TABLE kb_upload_intents") || sql.startsWith("-- Legal identity") || sql.startsWith("-- One durable queue") || (sql.startsWith("-- Additive relation vocabulary") || sql.startsWith("-- Keep the persisted relation vocabulary"))) {
+    if (sql.startsWith("-- Versioned KB schema") || sql.startsWith("CREATE TABLE kb_upload_intents") || sql.startsWith("-- Legal identity") || sql.startsWith("-- One durable queue") || (sql.startsWith("-- Additive relation vocabulary") || sql.startsWith("-- Keep the persisted relation vocabulary") || sql.startsWith("-- Review candidate sets") || sql.startsWith("-- Baseline locks") || sql.startsWith("-- Provision kinds") || sql.startsWith("-- Review flags per review set"))) {
       await db.exec(sql);
       return { rows: [], rowCount: 0 };
     }
@@ -88,6 +88,22 @@ async function fixture() {
   };
   return { db, objects, uploads, jobs, worker, bytes, input, checksum };
 }
+
+test("any readable English law is queued for extraction, not only the first pilot instrument", async () => {
+  const f = await fixture();
+  try {
+    // As the upload screen creates it: a new instrument, unverified authority.
+    const input = { ...f.input, sourceId: "dpdpa-2023", source: { ...f.input.source, id: "dpdpa-2023",
+      instrumentId: "dpdpa-2023-act", title: "DPDPA 2023 Act", authorityStatus: "unverified" as const } };
+    const intent = await f.uploads.prepare("alice", input);
+    f.objects.stage(intent.url, f.bytes);
+    const upload = await f.uploads.complete("alice", intent.intentId);
+    assert.equal(await f.worker.runOnce(), true);
+    const prepare = await f.db.query<{ status: string }>(
+      "SELECT status FROM kb_ingestion_jobs WHERE source_version_id = $1 AND job_type = 'prepare_source'", [upload.sourceVersionId]);
+    assert.deepEqual(prepare.rows.map(row => row.status), ["queued"]);
+  } finally { await f.db.close(); }
+});
 
 test("signed upload is verified before an atomic version and job commit", async () => {
   const f = await fixture();
@@ -147,7 +163,7 @@ test("expired lease resumes in the Mastra workflow without duplicate checkpoints
     assert.equal(prepare.rows.length, 1);
     assert.equal(prepare.rows[0]?.status, "queued");
     assert.equal(prepare.rows[0]?.input_descriptor.structureProvider?.configurationHash,
-      kanonProviderConfiguration().configurationHash);
+      resolveStructureProviderConfig().configurationHash);
     assert.equal(Number((await f.db.query<{ count: string }>(
       "SELECT count(*) FROM kb_job_dependencies WHERE job_id = $1 AND required_job_id = $2",
       [prepare.rows[0]?.id, upload.jobId])).rows[0]?.count), 1);

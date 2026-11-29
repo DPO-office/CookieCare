@@ -71,28 +71,29 @@ const AnimatedGradientBackground: React.FC<AnimatedGradientBackgroundProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    const stops = gradientStops
+      .map((stop, i) => `${gradientColors[i]} ${stop}%`)
+      .join(", ");
+
+    if (!Breathing) {
+      if (containerRef.current) {
+        containerRef.current.style.background = `radial-gradient(${startingGap}% ${startingGap + topOffset}% at 50% 20%, ${stops})`;
+      }
+      return;
+    }
+
     let animationFrame: number;
     let width = startingGap;
     let directionWidth = 1;
 
     const animate = () => {
-      if (Breathing) {
-        if (width >= startingGap + breathingRange) directionWidth = -1;
-        if (width <= startingGap - breathingRange) directionWidth = 1;
-      } else {
-        directionWidth = 0;
-      }
+      if (width >= startingGap + breathingRange) directionWidth = -1;
+      if (width <= startingGap - breathingRange) directionWidth = 1;
 
       width += directionWidth * animationSpeed;
 
-      const stops = gradientStops
-        .map((stop, i) => `${gradientColors[i]} ${stop}%`)
-        .join(", ");
-
-      const gradient = `radial-gradient(${width}% ${width + topOffset}% at 50% 20%, ${stops})`;
-
       if (containerRef.current) {
-        containerRef.current.style.background = gradient;
+        containerRef.current.style.background = `radial-gradient(${width}% ${width + topOffset}% at 50% 20%, ${stops})`;
       }
 
       animationFrame = requestAnimationFrame(animate);

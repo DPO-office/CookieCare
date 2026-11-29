@@ -144,9 +144,7 @@ export const ANALYZE_STYLES = `
   padding: 7px 14px 7px 11px;
   border-radius: 9999px;
   border: 1px solid rgba(16,24,40,0.08);
-  background: rgba(255,255,255,0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(255,255,255,0.94);
   color: #667085;
   font-size: 12.5px;
   font-weight: 500;
@@ -167,12 +165,10 @@ export const ANALYZE_STYLES = `
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: rgba(255,255,255,0.72);
+  background: rgba(255,255,255,0.94);
   border: 1px solid rgba(16,24,40,0.08);
   border-radius: 9999px;
   padding: 3px;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   box-shadow: 0 1px 2px rgba(16,24,40,0.04);
 }
 
@@ -228,9 +224,7 @@ export const ANALYZE_STYLES = `
   padding: 5px 9px 5px 10px;
   border-radius: 9999px;
   border: 1px solid rgba(16,24,40,0.10);
-  background: rgba(255,255,255,0.80);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(255,255,255,0.94);
   color: #344054;
   font-size: 12px;
   font-weight: 500;
@@ -728,7 +722,7 @@ export const ANALYZE_STYLES = `
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  overscroll-behavior-y: none;
+  overscroll-behavior-y: auto;
   scrollbar-width: thin;
   scrollbar-color: #C4C9D2 #F3F4F6;
   transition: -webkit-mask-image 120ms ease, mask-image 120ms ease;
@@ -951,7 +945,7 @@ export const ANALYZE_STYLES = `
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  overscroll-behavior-y: none;
+  overscroll-behavior-y: auto;
   margin-top: 0.75rem;
   margin-bottom: 1.5rem;
   /* No card fill — the table sits directly on the page's gradient background,
@@ -1248,7 +1242,6 @@ export const ANALYZE_STYLES = `
   touch-action: pan-y;
   scroll-behavior: auto;
   overflow-anchor: auto;
-  transform: translateZ(0);
 }
 
 @media (pointer: coarse) {
@@ -1285,7 +1278,7 @@ export const ANALYZE_STYLES = `
 }
 
 .analyze-composer-fade {
-  background: linear-gradient(to top, #eaf2ff 55%, rgba(234, 242, 255, 0));
+  background: linear-gradient(to top, #EEF3FC 55%, rgba(238, 243, 252, 0));
 }
 
 .lib-modal-overlay {
@@ -1296,9 +1289,7 @@ export const ANALYZE_STYLES = `
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(16, 24, 40, 0.28);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(16, 24, 40, 0.34);
   font-family: var(--font-sans);
 }
 

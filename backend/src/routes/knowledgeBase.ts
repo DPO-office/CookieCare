@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { Router, type Request, type Response } from "express";
+import multer from "multer";
 import { z, ZodError } from "zod";
 import { pool } from "../config/database.js";
-import { authenticateToken } from "../middleware/auth.js";
+import { authenticateToken, isAdmin } from "../middleware/auth.js";
 import { KbAccessDeniedError } from "../mastra/knowledge-base/ingestion/storage/source-store.js";
 import { KbJobStore } from "../mastra/knowledge-base/ingestion/storage/job-store.js";
 import { KbArtifactStore, S3ArtifactObjectStore, type ArtifactReference } from "../mastra/knowledge-base/ingestion/storage/artifact-store.js";
@@ -10,6 +12,9 @@ import { KbUploadService } from "../mastra/knowledge-base/ingestion/storage/uplo
 import { KbReviewService } from "../mastra/knowledge-base/ingestion/storage/review-service.js";
 import { KbProvisionCorrectionService } from "../mastra/knowledge-base/ingestion/storage/provision-corrections.js";
 import { KbSourceStore } from "../mastra/knowledge-base/ingestion/storage/source-store.js";
+import { KbReviewQueries, type PlannedSection } from "../mastra/knowledge-base/ingestion/storage/review-queries.js";
+import { KbBaselineLockService, KbVersionLockedError } from "../mastra/knowledge-base/ingestion/storage/baseline-lock.js";
+import { docxToPdf } from "../utils/docxToPdf.js";
 import { DOCLING_CONFIG, DOCLING_VERSION } from "../mastra/knowledge-base/ingestion/extraction/docling-pdf.js";
 import { resolveStructureProviderConfig } from "../mastra/knowledge-base/ingestion/extraction/structure-provider.js";
 import { hashRevision } from "../mastra/knowledge-base/ingestion/schemas/common.js";
@@ -27,7 +32,27 @@ const jobs = new KbJobStore(pool);
 const reviews = new KbReviewService(pool);
 const corrections = new KbProvisionCorrectionService(pool);
 const sources = new KbSourceStore(pool);
+const reviewQueries = new KbReviewQueries(pool);
+const locks = new KbBaselineLockService(pool);
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const fileUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
 let artifacts: KbArtifactStore | undefined;
+/** Structure plans are immutable artifacts, so their size is safe to cache across progress polls. */
+const sectionPlans = new Map<string, PlannedSection[] | null>();
+
+/** The sections the outline planned to read, in order; plans are immutable artifacts, so they are cached. */
+async function plannedSections(_jobId: string, checkpoint: unknown): Promise<PlannedSection[] | null> {
+  const reference = checkpoint as ArtifactReference | null;
+  if (!reference?.id || !reference.objectKey) return null;
+  if (sectionPlans.has(reference.id)) return sectionPlans.get(reference.id) ?? null;
+  const plan = await artifactService().readVerified(reference) as { sections?: Array<{ step?: unknown; address?: unknown }> };
+  const sections = Array.isArray(plan.sections) ? plan.sections.flatMap(section =>
+    typeof section.step === "string" && Array.isArray(section.address)
+      ? [{ step: section.step, address: section.address.map(String) }] : []) : null;
+  if (sectionPlans.size > 500) sectionPlans.clear();
+  sectionPlans.set(reference.id, sections);
+  return sections;
+}
 
 function uploadService(): KbUploadService {
   uploads ??= new KbUploadService(pool, S3ObjectStore.fromEnvironment());
@@ -47,6 +72,10 @@ function userId(req: Request): string {
 function respondError(res: Response, error: unknown): void {
   if (error instanceof ZodError) { res.status(400).json({ error: "Invalid request details", issues: error.issues }); return; }
   if (error instanceof KbAccessDeniedError) { res.status(403).json({ error: error.message }); return; }
+  if (error instanceof KbVersionLockedError) { res.status(409).json({ error: error.message }); return; }
+  if (error instanceof Error && /stale|must be approved|no extracted provisions|must change|cannot be empty/i.test(error.message)) {
+    res.status(409).json({ error: error.message }); return;
+  }
   if ((error as { code?: string })?.code === "23505") { res.status(409).json({ error: "Knowledge-base record already exists" }); return; }
   if ((error as { code?: string })?.code === "23503") { res.status(400).json({ error: "Related knowledge-base record does not exist" }); return; }
   if (error instanceof Error && /missing|expired|checksum|mismatch|not a PDF|page limit|size limit/i.test(error.message)) {
@@ -61,6 +90,61 @@ router.post("/uploads", authenticateToken, async (req, res) => {
   catch (error) { respondError(res, error); }
 });
 
+const DocxPayload = z.strictObject({
+  sourceId: z.string().min(1), source: z.unknown().optional(), language: z.string().nullable(),
+  enactedOn: z.string().nullable(), effectiveFrom: z.string().nullable(), effectiveUntil: z.string().nullable(),
+});
+
+/** DOCX is converted to PDF here, then follows the same verified intake as a PDF upload. */
+router.post("/uploads/docx", authenticateToken, isAdmin, fileUpload.single("file"), async (req, res) => {
+  try {
+    const file = req.file;
+    if (!file || !(file.mimetype === DOCX_MIME || /\.docx$/i.test(file.originalname))) {
+      res.status(400).json({ error: "Attach a .docx file" }); return;
+    }
+    const payload = DocxPayload.parse(JSON.parse(String(req.body?.payload ?? "{}")));
+    const pdf = await docxToPdf(file.buffer, file.originalname);
+    const baseName = file.originalname.replace(/[\\/]/g, "_").replace(/\.docx$/i, "");
+    const result = await uploadService().ingestPdfBytes(userId(req), {
+      ...payload, source: payload.source as never, originalFileName: `${baseName}.pdf`,
+    }, new Uint8Array(pdf), { originalFileName: file.originalname, converter: "mammoth+playwright",
+      originalChecksum: createHash("sha256").update(file.buffer).digest("hex") });
+    res.status(201).json(result);
+  } catch (error) {
+    if (error instanceof SyntaxError) { res.status(400).json({ error: "Upload details are not valid JSON" }); return; }
+    if (error instanceof Error && error.message.startsWith("[docxToPdf]")) {
+      res.status(422).json({ error: "The Word document could not be converted to PDF" }); return;
+    }
+    respondError(res, error);
+  }
+});
+
+const PdfPayload = DocxPayload.extend({ checksum: z.string().regex(/^[0-9a-f]{64}$/u) });
+
+/**
+ * A PDF sent through the API, for when the browser cannot write to document storage directly (e.g. the bucket
+ * has no CORS rule). The browser's own checksum must match the bytes received, so nothing changes in transit.
+ */
+router.post("/uploads/pdf", authenticateToken, isAdmin, fileUpload.single("file"), async (req, res) => {
+  try {
+    const file = req.file;
+    if (!file || file.buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+      res.status(400).json({ error: "Attach a PDF file" }); return;
+    }
+    const { checksum, ...payload } = PdfPayload.parse(JSON.parse(String(req.body?.payload ?? "{}")));
+    if (createHash("sha256").update(file.buffer).digest("hex") !== checksum) {
+      res.status(400).json({ error: "The file changed in transit; upload it again" }); return;
+    }
+    const result = await uploadService().ingestPdfBytes(userId(req), {
+      ...payload, source: payload.source as never, originalFileName: file.originalname.replace(/[\\/]/g, "_"),
+    }, new Uint8Array(file.buffer));
+    res.status(201).json(result);
+  } catch (error) {
+    if (error instanceof SyntaxError) { res.status(400).json({ error: "Upload details are not valid JSON" }); return; }
+    respondError(res, error);
+  }
+});
+
 router.post("/uploads/:intentId/complete", authenticateToken, async (req, res) => {
   try { res.status(201).json(await uploadService().complete(userId(req), req.params.intentId)); }
   catch (error) { respondError(res, error); }
@@ -71,11 +155,37 @@ router.get("/sources/:sourceId/versions/:versionId/read-url", authenticateToken,
   catch (error) { respondError(res, error); }
 });
 
+router.get("/sources/:sourceId/versions/:versionId/pdf", authenticateToken, async (req, res) => {
+  try {
+    const { bytes, contentType } = await uploadService().readOriginalPdf(userId(req), req.params.sourceId, req.params.versionId);
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.send(Buffer.from(bytes));
+  } catch (error) {
+    respondError(res, error);
+  }
+});
+
+router.get("/sources", authenticateToken, async (req, res) => {
+  try { res.json({ sources: await reviewQueries.listSources(userId(req)) }); }
+  catch (error) { respondError(res, error); }
+});
+
+router.get("/sources/:sourceId/versions/:versionId/progress", authenticateToken, async (req, res) => {
+  try {
+    res.json(await reviewQueries.progress(userId(req), req.params.sourceId, req.params.versionId,
+      plannedSections));
+  } catch (error) { respondError(res, error); }
+});
+
 router.get("/sources/:sourceId/versions/:versionId/review-bundle", authenticateToken, async (req, res) => {
   try {
-    const pdfUrl = await uploadService().signedReadUrl(userId(req), req.params.sourceId, req.params.versionId);
-    const provisions = await pool.query(`
-      SELECT p.id, p.revision, p.kind, p.original_label, p.text, p.citation,
+    const actor = userId(req);
+    const pdfUrl = await uploadService().signedReadUrl(actor, req.params.sourceId, req.params.versionId);
+    const reviewState = await reviewQueries.reviewSet(actor, req.params.sourceId, req.params.versionId);
+    // Versions prepared before review sets existed still show any provisions saved directly.
+    const provisions = reviewState.reviewSet ? reviewState.provisions : (await pool.query(`
+      SELECT p.id, p.revision, p.kind, p.original_label, p.text, p.citation, p.parent_id,
         p.reconstruction_status, p.content_hash,
         (SELECT json_build_object('id', r.id, 'decision', r.decision, 'reason', r.reason,
           'reviewedAt', r.reviewed_at) FROM kb_reviews r
@@ -83,7 +193,7 @@ router.get("/sources/:sourceId/versions/:versionId/review-bundle", authenticateT
           ORDER BY r.reviewed_at DESC, r.id DESC LIMIT 1) AS latest_review
       FROM kb_provisions p WHERE p.source_version_id = $1
         AND p.revision = (SELECT max(revision) FROM kb_provisions WHERE id = p.id)
-      ORDER BY p.id`, [req.params.versionId]);
+      ORDER BY p.id`, [req.params.versionId])).rows;
     const preparation = await pool.query<{ id: string; status: string; result: unknown }>(`
       SELECT id, status, result FROM kb_ingestion_jobs
       WHERE source_version_id = $1 AND job_type = 'prepare_source'
@@ -97,48 +207,42 @@ router.get("/sources/:sourceId/versions/:versionId/review-bundle", authenticateT
       ORDER BY created_at DESC`, [req.params.versionId]);
     res.json({ sourceVersionId: req.params.versionId, pdfUrl,
       preparation: preparation.rows[0] ?? null, structureRuns: structureRuns.rows,
-      provisions: provisions.rows });
+      reviewSet: reviewState.reviewSet, lock: reviewState.lock, counts: reviewState.counts, provisions });
   } catch (error) { respondError(res, error); }
 });
 
-router.post("/sources/:sourceId/versions/:versionId/reprepare", authenticateToken, async (req, res) => {
+async function rejectIfLocked(res: Response, versionId: string): Promise<boolean> {
+  const locked = await pool.query("SELECT 1 FROM kb_baseline_locks WHERE source_version_id = $1", [versionId]);
+  if (!locked.rows.length) return false;
+  res.status(409).json({ error: new KbVersionLockedError().message });
+  return true;
+}
+
+/** Manual retry after the worker exhausted its automatic attempts: same input, new job. */
+router.post("/sources/:sourceId/versions/:versionId/retry", authenticateToken, isAdmin, async (req, res) => {
   try {
     await sources.assertSourcePermission(userId(req), req.params.sourceId, "upload");
-    const version = await pool.query<{ checksum: string }>(`
-      SELECT checksum FROM kb_source_versions WHERE id = $1 AND source_id = $2`,
-    [req.params.versionId, req.params.sourceId]);
-    if (!version.rows[0]) { res.status(404).json({ error: "Source version not found" }); return; }
-    const structureProvider = resolveStructureProviderConfig();
-    const current = await pool.query<{ id: string; status: string; preparation_status: string | null }>(`
-      SELECT id, status, result->>'preparationStatus' AS preparation_status FROM kb_ingestion_jobs
-      WHERE source_version_id = $1 AND job_type = 'prepare_source'
-        AND input_descriptor->'structureProvider'->>'configurationHash' = $2
-      ORDER BY created_at DESC LIMIT 1`, [req.params.versionId, structureProvider.configurationHash]);
-    if (current.rows[0] && !["failed", "cancelled"].includes(current.rows[0].status) &&
-        current.rows[0].preparation_status !== "awaiting_kanon") {
-      res.json({ jobId: current.rows[0].id, status: current.rows[0].status }); return;
+    if (await rejectIfLocked(res, req.params.versionId)) return;
+    const latest = await pool.query<{ id: string; status: string; input_descriptor: Record<string, unknown> }>(`
+      SELECT j.id, j.status, j.input_descriptor FROM kb_ingestion_jobs j
+      JOIN kb_source_versions v ON v.id = j.source_version_id
+      WHERE j.source_version_id = $1 AND v.source_id = $2 AND j.job_type = 'prepare_source'
+      ORDER BY j.created_at DESC, j.id DESC LIMIT 1`, [req.params.versionId, req.params.sourceId]);
+    const failed = latest.rows[0];
+    if (!failed) { res.status(409).json({ error: "This version has no preparation run to retry" }); return; }
+    if (!["failed", "cancelled"].includes(failed.status)) {
+      res.status(409).json({ error: "The latest preparation run has not failed" }); return;
     }
-    const older = await pool.query<{ id: string }>(`
-      SELECT id FROM kb_ingestion_jobs
-      WHERE source_version_id = $1 AND job_type = 'prepare_source' AND status = 'completed'
-        AND result->>'preparationStatus' = 'awaiting_kanon'
-      ORDER BY created_at DESC LIMIT 1`, [req.params.versionId]);
-    if (!older.rows[0]) {
-      res.status(409).json({ error: "No completed preparation is awaiting Kanon" }); return;
-    }
+    // A retry runs the current structure configuration; saved Docling output is reused by stage hash.
+    const { retryOf: _previous, ...descriptor } = failed.input_descriptor;
     const job = await jobs.enqueue({ type: "prepare_source", sourceVersionIds: [req.params.versionId],
-      inputDescriptor: { sourceVersionId: req.params.versionId, checksum: version.rows[0].checksum,
-        parser: "docling.rs", parserVersion: DOCLING_VERSION,
-        configurationHash: hashRevision(DOCLING_CONFIG), structureProvider,
-        reason: "reprepare_structure_provider",
-        retryOf: current.rows[0]?.id ?? null } });
+      inputDescriptor: { ...descriptor, structureProvider: resolveStructureProviderConfig(), retryOf: failed.id } });
     res.status(202).json({ jobId: job.id, status: job.status });
   } catch (error) { respondError(res, error); }
 });
 
 const ReplayInput = z.strictObject({
   fromJobId: z.string().min(1).optional(),
-  provider: z.enum(["kanon", "llm"]).default("kanon"),
   model: z.string().trim().min(1).optional(),
 });
 
@@ -146,8 +250,9 @@ router.post("/sources/:sourceId/versions/:versionId/structure-runs/replay",
   authenticateToken, async (req, res) => {
     try {
       await sources.assertSourcePermission(userId(req), req.params.sourceId, "upload");
+      if (await rejectIfLocked(res, req.params.versionId)) return;
       const input = ReplayInput.parse(req.body ?? {});
-      if (input.provider === "llm" && !process.env.DO_MODEL_ACCESS_KEY?.trim()) {
+      if (!process.env.DO_MODEL_ACCESS_KEY?.trim()) {
         res.status(409).json({ error:
           "DO_MODEL_ACCESS_KEY is required for DigitalOcean structure extraction" });
         return;
@@ -172,9 +277,7 @@ router.post("/sources/:sourceId/versions/:versionId/structure-runs/replay",
       if (!result.rawArtifact || !result.mapArtifact || !result.extractionRunId || !result.textHash) {
         res.status(409).json({ error: "The selected job does not contain replayable source artifacts" }); return;
       }
-      const structureProvider = resolveStructureProviderConfig({ ...process.env,
-        KB_STRUCTURE_PROVIDER: input.provider,
-        ...(input.model ? { KB_STRUCTURE_LLM_MODEL: input.model } : {}) });
+      const structureProvider = resolveStructureProviderConfig(process.env, input.model);
       const job = await jobs.enqueue({ type: "prepare_source", sourceVersionIds: [req.params.versionId],
         inputDescriptor: { sourceVersionId: req.params.versionId, checksum: sourceVersion.checksum,
           parser: "docling.rs", parserVersion: DOCLING_VERSION,
@@ -183,7 +286,7 @@ router.post("/sources/:sourceId/versions/:versionId/structure-runs/replay",
             extractionRunId: result.extractionRunId, rawArtifact: result.rawArtifact,
             mapArtifact: result.mapArtifact, textHash: result.textHash } } });
       res.status(202).json({ jobId: job.id, status: job.status,
-        provider: structureProvider.provider, replayedFromJobId: prior.id });
+        model: structureProvider.model, replayedFromJobId: prior.id });
     } catch (error) { respondError(res, error); }
   });
 
@@ -231,6 +334,33 @@ router.post("/jobs/:jobId/cancel", authenticateToken, async (req, res) => {
 router.post("/reviews", authenticateToken, async (req, res) => {
   try { res.status(201).json(await reviews.submit(userId(req), req.body)); }
   catch (error) { respondError(res, error); }
+});
+
+router.post("/reviews/bulk", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(201).json(await reviews.submitProvisions(userId(req), req.body)); }
+  catch (error) { respondError(res, error); }
+});
+
+router.post("/provisions/:provisionId/revise", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(201).json(await corrections.revise(userId(req),
+    { ...req.body, provisionId: req.params.provisionId })); }
+  catch (error) { respondError(res, error); }
+});
+
+router.post("/sources/:sourceId/versions/:versionId/lock", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(201).json(await locks.lock(userId(req), req.params.sourceId, req.params.versionId, req.body)); }
+  catch (error) { respondError(res, error); }
+});
+
+router.get("/sources/:sourceId/versions/:versionId/lock", authenticateToken, async (req, res) => {
+  try {
+    const actor = userId(req);
+    const state = await reviewQueries.reviewSet(actor, req.params.sourceId, req.params.versionId);
+    if (!state.lock) { res.status(404).json({ error: "This version is not locked" }); return; }
+    const manifest = await pool.query<{ manifest: unknown }>(
+      "SELECT manifest FROM kb_baseline_locks WHERE id = $1", [state.lock.id]);
+    res.json({ ...state.lock, sourceVersionId: req.params.versionId, manifest: manifest.rows[0]?.manifest ?? [] });
+  } catch (error) { respondError(res, error); }
 });
 
 router.post("/provisions/:provisionId/correct-kind", authenticateToken, async (req, res) => {

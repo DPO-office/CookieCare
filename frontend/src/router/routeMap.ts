@@ -26,6 +26,7 @@ export const TAB_TO_PATH: Record<string, string> = {
   "ai-ethics":           "/ai-ethics",
   "ai-tools-inventory":  "/ai-tools-inventory",
   "admin-panel":         "/admin",
+  "admin-kb-ingestion":  "/knowledge-base",
   settings:              "/settings",
 };
 

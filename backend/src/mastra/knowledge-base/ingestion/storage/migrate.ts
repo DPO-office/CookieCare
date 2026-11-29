@@ -1,17 +1,40 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Pool } from "pg";
 
 const migrationFiles = ["001_foundation.sql", "002_durable_uploads.sql", "003_legal_structure.sql",
   "004_workflow_jobs.sql", "005_structure_provider_runs.sql", "006_semantic_relations.sql",
-  "007_relation_conditions.sql"] as const;
+  "007_relation_conditions.sql", "008_review_sets.sql", "009_baseline_locks.sql", "010_source_assembly.sql",
+  "011_provision_kinds.sql", "012_review_flags.sql", "013_review_set_flags.sql"] as const;
 
 export interface MigrationClient {
   query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
 }
 
+const MIGRATIONS_SUBPATH = path.join("src", "mastra", "knowledge-base", "ingestion", "storage", "migrations");
+
+/**
+ * Next to this module when run from source (tsx, tests). When esbuild bundles the server into
+ * backend/server.js, import.meta.url points at the bundle, so also look in the source tree.
+ */
+function migrationsDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(here, "migrations"),
+    path.join(here, MIGRATIONS_SUBPATH),
+    path.resolve(process.cwd(), "backend", MIGRATIONS_SUBPATH),
+    path.resolve(process.cwd(), MIGRATIONS_SUBPATH),
+  ];
+  const found = candidates.find(dir => existsSync(path.join(dir, migrationFiles[0])));
+  if (!found) throw new Error(`KB migration files not found; looked in: ${candidates.join(", ")}`);
+  return found;
+}
+
 async function migrationSql(file: string): Promise<string> {
-  return readFile(new URL(`./migrations/${file}`, import.meta.url), "utf8");
+  return readFile(path.join(migrationsDir(), file), "utf8");
 }
 
 /** A failed or edited migration fails startup. No best-effort schema changes. */

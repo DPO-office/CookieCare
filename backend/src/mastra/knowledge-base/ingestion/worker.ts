@@ -34,7 +34,14 @@ export class KbIngestionWorker {
     try {
       const run = await workflow.createRun();
       const result = await run.start({ inputData: { jobId: job.id, leaseOwner } });
-      if (result.status !== "success") throw new Error("Mastra ingestion workflow did not complete");
+      if (result.status !== "success") {
+        const failed = Object.entries((result as { steps?: Record<string, { status?: string; error?: unknown }> }).steps ?? {})
+          .find(([, step]) => step?.status === "failed");
+        const cause = (result as { error?: unknown }).error ?? failed?.[1]?.error;
+        const message = cause instanceof Error ? cause.message : typeof cause === "object" && cause && "message" in cause
+          ? String((cause as { message: unknown }).message) : cause ? String(cause) : "no error reported";
+        throw new Error(`Ingestion ${failed ? `step ${failed[0]} ` : ""}failed: ${message}`);
+      }
       await this.jobs.complete(job.id, leaseOwner, result.result);
     } catch (error) {
       await this.jobs.fail(job.id, leaseOwner, error);

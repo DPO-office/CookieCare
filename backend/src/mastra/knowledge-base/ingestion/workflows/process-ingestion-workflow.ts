@@ -106,7 +106,7 @@ export function createProcessIngestionWorkflow(services: ResolveServices) {
           async client => {
             await client.query("UPDATE kb_source_versions SET support_status = $2 WHERE id = $1",
               [inputData.intake.version.id, outcome.status]);
-            if (outcome.reason === "unverified_authority" || outcome.reason === "pilot_requires_review") {
+            if (outcome.status === "review_required" && outcome.reason !== "outside_pilot_language") {
               await jobs.enqueuePreparation(client, inputData.jobId, inputData.intake.version.id,
                 inputData.intake.version.checksum, DOCLING_VERSION, hashRevision(DOCLING_CONFIG),
                 resolveStructureProviderConfig());

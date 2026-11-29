@@ -5,6 +5,7 @@ import { AgentMarkup } from "../types";
 import { LegalDocument, RedlineProposal } from "../../../shared/types";
 import { buildRenderedDocumentHtml } from "../utils";
 import { NEGOTIATE_WORKSPACE_STYLES } from "../styles/negotiateWorkspaceStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { fetchDocumentRenderHtml } from "../api/negotiateApi";
 import { patchRichHtmlOnAccept } from "./htmlPatch";
 
@@ -94,6 +95,7 @@ export default function DocumentViewer({
   onAcceptDbRedline,
   onRejectDbRedline,
 }: DocumentViewerProps) {
+  useStyleSheet("negotiate-workspace-styles", NEGOTIATE_WORKSPACE_STYLES);
   // Fetch rich mammoth HTML for DOCX documents on initial load. Falls back to
   // null on any error so the plain-text rendering path still works for all other types.
   const [richHtml, setRichHtml] = useState<string | null>(null);
@@ -483,7 +485,6 @@ export default function DocumentViewer({
 
   return (
     <>
-      <style>{NEGOTIATE_WORKSPACE_STYLES}</style>
       <div
         className="negotiate-scroll scrollbar-hide min-h-0 min-w-0 flex-1 overflow-y-auto bg-transparent"
       >

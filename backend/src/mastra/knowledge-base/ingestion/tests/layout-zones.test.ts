@@ -4,7 +4,7 @@ import { buildSourceMap } from "../extraction/source-map.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { reconstructSource } from "../extraction/reconstruct.js";
 import { validateReconstruction } from "../extraction/validate-reconstruction.js";
-import { sourceLocations, type CandidateStructure } from "../extraction/structure-provider.js";
+import { ownedCandidate, ownedSegment } from "./owned-candidate.js";
 
 test("Layer 1: 1-column mirrored odd/even margin notes, line numbers, and centered headings are zoned accurately", () => {
   const raw = {
@@ -73,46 +73,18 @@ test("Layer 1: 1-column mirrored odd/even margin notes, line numbers, and center
   assert.equal(map.spans[10]?.layoutZone, "margin_note", "marginal act year note detected");
   assert.equal(map.spans[11]?.layoutZone, "running_footer", "bottom page number detected");
 
-  // Simulate an upstream model that mistakenly created bogus segments from margin notes and included trailing margin notes
-  const sec17Span = { start: map.spans[2]!.start, end: map.spans[5]!.end };
-  const bogusMarginSeg = { start: map.spans[4]!.start, end: map.spans[4]!.end };
-  const sec18Span = { start: map.spans[7]!.start, end: map.spans[10]!.end };
-  const chapSpan = { start: map.spans[1]!.start, end: map.spans[10]!.end };
-
-  const candidate: CandidateStructure = {
-    schemaVersion: 1,
-    textHash: map.textHash,
-    provider: "llm",
-    model: "glm-5.3",
-    promptVersion: "test",
-    processingStrategy: "chunked",
-    segments: [
-      { id: "chap3", kind: "container", type: "chapter", category: null, parent: null, children: [],
-        span: chapSpan, code: { start: chapSpan.start, end: map.spans[1]!.end }, title: null,
-        sourceSpans: sourceLocations(map, chapSpan) },
-      { id: "sec17", kind: "container", type: "section", category: null, parent: "chap3", children: [],
-        span: sec17Span, code: null, title: null, sourceSpans: sourceLocations(map, sec17Span) },
-      { id: "bogus_exemptions", kind: "container", type: "section", category: null, parent: "chap3", children: [],
-        span: bogusMarginSeg, code: null, title: bogusMarginSeg, sourceSpans: sourceLocations(map, bogusMarginSeg) },
-      { id: "sec18", kind: "container", type: "section", category: null, parent: "chap3", children: [],
-        span: sec18Span, code: null, title: null, sourceSpans: sourceLocations(map, sec18Span) },
-    ],
-    references: [],
-    unresolvedItems: [],
-    warnings: [],
-  };
-
+  // Margin notes are attachments of the section they describe, never body wording.
+  const candidate = ownedCandidate(map, [ownedSegment(map, "chap3", ["Chapter III"], "chapter", [1]),
+    ownedSegment(map, "sec17", ["Chapter III", "Section 17"], "section", [2, 3], [{ kind: "margin_note", parts: [4] }]),
+    ownedSegment(map, "sec18", ["Chapter III", "Section 18"], "section", [7, 8], [{ kind: "margin_note", parts: [9, 10] }])]);
   const draft = reconstructSource(map, candidate, detectReferences(map, "v1"));
-  assert.equal(draft.provisions.some(p => p.text === "Exemptions."), false, "bogus margin-note provision is dropped");
   assert.equal(draft.unresolvedText.length, 0, "margin notes and headers do not trigger unresolvedText");
-
-  const sec17 = draft.provisions.find(p => p.canonicalCitation === "Section 17");
-  const sec18 = draft.provisions.find(p => p.canonicalCitation === "Section 18");
-  assert.ok(sec17);
-  assert.ok(sec18);
-  assert.equal(sec17.text.includes("Exemptions."), false, "trailing margin note trimmed off Section 17");
-  assert.deepEqual(sec17.marginalNotes, ["Exemptions."]);
-  assert.deepEqual(sec18.marginalNotes, ["Establishment of Board.", "31 of 2016."]);
+  const sec17 = draft.provisions.find(p => p.candidateSegmentId === "sec17")!;
+  const sec18 = draft.provisions.find(p => p.candidateSegmentId === "sec18")!;
+  const notes = (provision: typeof sec17) => provision.attachments!.flatMap(a => a.ranges.map(r => map.text.slice(r.start, r.end)));
+  assert.equal(sec17.text.includes("Exemptions."), false);
+  assert.deepEqual(notes(sec17), ["Exemptions."]);
+  assert.deepEqual(notes(sec18), ["Establishment of Board.", "31 of 2016."]);
 
   const validation = validateReconstruction("v1", map, draft);
   assert.equal(validation.issues.filter(i => i.code === "unclassified_text").length, 0);

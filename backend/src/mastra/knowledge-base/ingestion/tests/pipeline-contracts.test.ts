@@ -1,57 +1,46 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildSourceMap } from "../extraction/source-map.js";
-import { sourceLocations, type CandidateStructure } from "../extraction/structure-provider.js";
-import { structureSourceUnits, materialize, structureChunkPrompt } from "../extraction/structure-chunk-plan.js";
-import { reconstructSource, citationPaths } from "../extraction/reconstruct.js";
+import { outlineView } from "../extraction/outline.js";
+import { reconstructSource } from "../extraction/reconstruct.js";
+import { parseCitation } from "../extraction/citation-grammar.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { enrichSemanticRelationships } from "../extraction/semantic-relationships.js";
 import { groundedQuote } from "../extraction/graph-evidence.js";
 import { buildDocumentModel } from "../extraction/document-model.js";
 import { deterministicGraphCheck, FocusedGraphJudge } from "../evaluation/focused-graph-judge.js";
 import type { JudgeInput } from "../evaluation/review-dataset.js";
+import { doclingTexts, ownedCandidate, ownedSegment, rangeOf, type Part } from "./owned-candidate.js";
 
-function fixture(items: Array<{ text: string; type: string; marker?: string; parent?: number; title?: string }>) {
-  const raw = { body: { self_ref: "#/body", children: items.map((_, i) => ({ $ref: `#/texts/${i}` })) },
-    pages: { "1": {} }, texts: items.map((item, i) => ({ self_ref: `#/texts/${i}`, text: item.text,
-      label: item.marker ? "list_item" : "text", marker: item.marker, enumerated: Boolean(item.marker), prov: [{ page_no: 1 }] })) };
-  const map = buildSourceMap(raw, 1);
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash, provider: "llm", model: "mock",
-    promptVersion: "mock", processingStrategy: "mock", references: [], warnings: [], unresolvedItems: [],
-    segments: items.map((item, i) => {
-      const span = map.spans[i]!;
-      const titleStart = item.title ? span.start + item.text.indexOf(item.title) : null;
-      return { id: `s${i}`, kind: "unit", type: item.type, category: null, parent: item.parent === undefined ? null : `s${item.parent}`,
-        children: [], span: { start: span.start, end: span.end }, code: null,
-        title: titleStart === null ? null : { start: titleStart, end: titleStart + item.title!.length },
-        sourceSpans: sourceLocations(map, span) };
-    }) };
-  return { raw, map, candidate, draft: () => reconstructSource(map, candidate, detectReferences(map, "test-source")) };
+function fixture(texts: string[], structure: Array<[string[], string, Part[]?]>) {
+  const map = buildSourceMap(doclingTexts(texts), 1);
+  const candidate = ownedCandidate(map, structure.map(([address, kind, parts], i) =>
+    ownedSegment(map, `s${i}`, address, kind, parts ?? [i])));
+  return { map, candidate, draft: () => reconstructSource(map, candidate, detectReferences(map, "test-source")) };
 }
 
-test("Docling marker stays separate from immutable text and reaches the chunk prompt", () => {
-  const f = fixture([{ text: "(1) A duty.", marker: "18.", type: "subsection" }]);
-  assert.equal(f.map.text, "(1) A duty.");
-  const units = structureSourceUnits(f.map);
-  const chunk = materialize(f.map, "one", units, [], [], 0);
-  const prompt = JSON.parse(structureChunkPrompt(f.map, chunk));
-  assert.equal(prompt.chunk.sourcePages[0].marker, "18.");
-  assert.equal(prompt.sourceUnits[0][2], f.map.text);
+const twoSections = () => fixture(["Section 1. Subject to section 2, comply with all applicable duties.",
+  "Section 2. Keep a complete record of every transaction."], [[["Section 1"], "section"], [["Section 2"], "section"]]);
+
+test("Docling markers stay separate from immutable text and reach the outline request", () => {
+  const raw = doclingTexts(["(1) A duty."]);
+  Object.assign(raw.texts[0]!, { label: "list_item", marker: "18.", enumerated: true });
+  const map = buildSourceMap(raw, 1);
+  assert.equal(map.text, "(1) A duty.");
+  assert.equal(outlineView(map), '[src:0 p1 m="18."] (1) A duty.');
 });
 
-test("missing section container and sentence labels resolve both relative-list targets", () => {
-  const f = fixture([
-    { text: "7. Other duties.", type: "section" }, { text: "8. Other duties.", type: "section" },
-    { text: "9. (1) A first duty.", type: "subsection", title: "A first duty." },
-    { text: "(2) A second duty.", type: "subsection", title: "A second duty." },
-    { text: "(3) A third duty.", type: "subsection", title: "A third duty." },
-    { text: "(4) The provisions of sub-sections (1) and (3) do not apply.", type: "subsection" },
-    { text: "(5) Subject to notification, sub-sections (1) and (3) do not apply.", type: "subsection" },
-    { text: "10. Next duties.", type: "section" },
-  ]);
+test("relative sub-section lists resolve to siblings in their own section", () => {
+  const texts = ["7. Other duties.", "8. Other duties.", "9. (1) A first duty.", "(2) A second duty.", "(3) A third duty.",
+    "(4) The provisions of sub-sections (1) and (3) do not apply.", "(5) Subject to notification, sub-sections (1) and (3) do not apply.",
+    "10. Next duties."];
+  const map = buildSourceMap(doclingTexts(texts), 1);
+  const s9 = ["Section 9"];
+  const f = fixture(texts, [[["Section 7"], "section"], [["Section 8"], "section"], [s9, "section", [rangeOf(map, "9.")]],
+    [[...s9, "(1)"], "subsection", [rangeOf(map, "(1) A first duty.")]], [[...s9, "(2)"], "subsection", [3]],
+    [[...s9, "(3)"], "subsection", [4]], [[...s9, "(4)"], "subsection", [5]], [[...s9, "(5)"], "subsection", [6]],
+    [["Section 10"], "section", [7]]]);
   const d = f.draft(), byId = new Map(d.provisions.map(p => [p.id, p]));
-  assert.equal(d.provisions.filter(p => p.canonicalCitation === "Section 9").length, 1);
-  assert.ok(!d.provisions.some(p => p.canonicalCitation === "Section 9(a)"));
   for (const number of [4, 5]) {
     const source = d.provisions.find(p => p.canonicalCitation === `Section 9(${number})`)!;
     const targets = d.relationships.filter(r => r.sourceProvisionId === source.id && r.status === "proposed")
@@ -60,49 +49,25 @@ test("missing section container and sentence labels resolve both relative-list t
   }
 });
 
-test("source markers recover sections and descriptive chapter aliases normalize", () => {
-  const f = fixture([{ text: "1. Start.", type: "section" }, { text: "2. Duties.", type: "section" },
-    { text: "3. Duties.", type: "section" }, { text: "CHAPTER IV", type: "chapterheading" },
-    { text: "(1) Establish a Board.", marker: "18.", type: "subsection" },
-    { text: "(1) Appoint members.", marker: "19.", type: "subsection" }]);
-  const d = f.draft();
-  assert.ok(d.provisions.some(p => p.kind === "chapter" && p.text.startsWith("CHAPTER IV")));
-  assert.ok(d.provisions.some(p => p.canonicalCitation === "Section 18(1)"));
-  assert.ok(d.provisions.some(p => p.canonicalCitation === "Section 19"));
-});
-
 test("explicit lists and nested clauses preserve every address level", () => {
-  assert.deepEqual(citationPaths("sections 10 and 11").map(p => p.number), ["10", "11"]);
-  assert.deepEqual(citationPaths("clause (a) of sub-section (7) of section 8"),
-    [{ kind: "section", number: "8", subpoints: ["7", "a"] }]);
-  assert.deepEqual(citationPaths("paragraphs (2) and (4) of article 6").map(p => p.kind), ["article", "article"]);
+  const read = (mention: string) => parseCitation(mention)!.targets.map(({ anchor, path }) => ({ anchor, path }));
+  assert.deepEqual(read("sections 10 and 11"), [{ anchor: { kind: "section", number: "10" }, path: [] },
+    { anchor: { kind: "section", number: "11" }, path: [] }]);
+  assert.deepEqual(read("clause (a) of sub-section (7) of section 8"), [{ anchor: { kind: "section", number: "8" }, path: ["7", "a"] }]);
+  assert.deepEqual(read("paragraphs (2) and (4) of article 6"), [{ anchor: { kind: "article", number: "6" }, path: ["2"] },
+    { anchor: { kind: "article", number: "6" }, path: ["4"] }]);
 });
 
 test("external instrument qualifier prevents a local section collision", () => {
-  const f = fixture([{ text: "Section 16. Local transfer provision.", type: "section" },
-    { text: "Section 29. Without prejudice to section 14A and section 16 of the Telecom Regulatory Authority of India Act, 1997, proceed.", type: "section" }]);
-  const d = f.draft();
+  const d = fixture(["Section 16. Local transfer provision.",
+    "Section 29. Without prejudice to section 14A and section 16 of the Telecom Regulatory Authority of India Act, 1997, proceed."],
+  [[["Section 16"], "section"], [["Section 29"], "section"]]).draft();
   for (const mention of ["section 14A", "section 16"]) {
     const relation = d.relationships.find(r => r.exactMention === mention)!;
     assert.equal(relation.status, "external_unavailable");
     assert.deepEqual(relation.targetProvisionIds, []);
     assert.match(relation.externalTarget!.instrumentHint, /Telecom/);
   }
-});
-
-test("definition opening fragments cannot claim the complete definition", () => {
-  const f = fixture([{ text: 'Section 2. In this Act, "record" means a complete audit entry.', type: "section" },
-    { text: "Section 3. Keep a record.", type: "section" }]);
-  const start = f.map.text.indexOf('"record"'), end = f.map.text.indexOf(".", start) + 1;
-  const base = f.candidate.segments[0]!;
-  f.candidate.segments.push({ ...base, id: "definition", type: "definition", parent: "s0", span: { start, end },
-    sourceSpans: sourceLocations(f.map, { start, end }) });
-  const fragmentEnd = start + '"record" means'.length;
-  f.candidate.segments.push({ ...base, id: "fragment", type: "point", parent: "definition", span: { start, end: fragmentEnd },
-    sourceSpans: sourceLocations(f.map, { start, end: fragmentEnd }) });
-  const d = f.draft();
-  const relation = d.relationships.find(r => r.relationType === "defined_term")!;
-  assert.ok(d.provisions.find(p => p.id === relation.targetProvisionId)!.text.endsWith("audit entry."));
 });
 
 test("whitespace grounding maps to source and rejects ambiguous occurrences", () => {
@@ -112,22 +77,24 @@ test("whitespace grounding maps to source and rejects ambiguous occurrences", ()
   assert.equal(groundedQuote("must comply", "may comply"), null);
 });
 
-test("generic discovery cannot erase a specific semantic interpretation", async () => {
-  const f = fixture([{ text: "Section 1. Subject to section 2, comply with all applicable duties.", type: "section" },
-    { text: "Section 2. Keep a complete record of every transaction.", type: "section" }]);
-  const d = f.draft();
-  const result = await enrichSemanticRelationships(f.map, d, { model: "mock",
+const operative = "Subject to section 2";
+
+test("competing interpretations retain the reference and request review", async () => {
+  const f = twoSections();
+  const result = await enrichSemanticRelationships(f.map, f.draft(), { model: "mock",
     async decide(input) { return { links: input.references.map(r => ({ relationId: r.relationId,
-      kind: "depends_on", role: "controlling provision", evidenceQuote: input.sourceText })), issues: [] }; },
+      kind: "depends_on", role: "controlling provision", evidenceQuote: input.sourceText, effectQuote: operative })), issues: [] }; },
     async discover(input) { return { links: input.sourceText.includes("Subject to") ? [{
       exactMention: "section 2", targetCitation: "Section 2", kind: "refers_to", role: "reference",
-      evidenceQuote: input.sourceText, condition: null, typeProposal: null }] : [], issues: [] }; } });
-  assert.equal(result.draft.relationships.find(r => r.exactMention === "section 2")!.relationType, "depends_on");
+      evidenceQuote: input.sourceText, effectQuote: null, condition: null, typeProposal: null }] : [], issues: [] }; } });
+  const relation = result.draft.relationships.find(r => r.exactMention === "section 2")!;
+  assert.equal(relation.relationType, "explicit_reference");
+  assert.equal(relation.semanticStatus, "needs_review");
+  assert.equal(relation.status, "proposed");
 });
 
 test("ordinary reference cycles do not make retrieval incomplete", () => {
-  const f = fixture([{ text: "Section 1. See section 2.", type: "section" },
-    { text: "Section 2. See section 1.", type: "section" }]);
+  const f = fixture(["Section 1. See section 2.", "Section 2. See section 1."], [[["Section 1"], "section"], [["Section 2"], "section"]]);
   const model = buildDocumentModel(f.map, f.draft());
   assert.ok(model.contextManifests.every(m => m.complete));
   assert.ok(model.contextManifests.every(m => m.omitted.length === 0));
@@ -145,16 +112,15 @@ test("empty focused evidence is review-required and complete-graph absence is fa
   assert.equal(deterministicGraphCheck(full, "edge:a -> b", { from: "a", to: "b", relation: "explicit_reference" })?.verdict, "fail");
 });
 
-
 test("conflicting semantic meanings stay visible but cannot drive retrieval", async () => {
-  const f = fixture([{ text: "Section 1. Subject to section 2, comply with all applicable duties.", type: "section" },
-    { text: "Section 2. Keep a complete record of every transaction.", type: "section" }]);
+  const f = twoSections();
   const result = await enrichSemanticRelationships(f.map, f.draft(), { model: "mock",
     async decide(input) { return { links: input.references.map(r => ({ relationId: r.relationId,
-      kind: "depends_on", role: "controlling provision", evidenceQuote: input.sourceText.replace(/\s+/g, " ") })), issues: [] }; },
+      kind: "depends_on", role: "controlling provision", evidenceQuote: input.sourceText.replace(/\s+/g, " "),
+      effectQuote: operative })), issues: [] }; },
     async discover(input) { return { links: input.sourceText.includes("Subject to") ? [{
       exactMention: "section 2", targetCitation: "Section 2", kind: "exempts_from", role: "claimed exemption",
-      evidenceQuote: input.sourceText, condition: null, typeProposal: null }] : [], issues: [] }; } });
+      evidenceQuote: input.sourceText, effectQuote: operative, condition: null, typeProposal: null }] : [], issues: [] }; } });
   const relation = result.draft.relationships.find(r => r.exactMention === "section 2")!;
   assert.equal(relation.semanticStatus, "needs_review");
   assert.ok(relation.semanticIssues!.some(issue => /Conflicting/.test(issue)));
