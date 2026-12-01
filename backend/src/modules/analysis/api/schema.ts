@@ -1,11 +1,11 @@
 import { z } from "zod";
+import { mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
 
 export const AnalysisRequestSchema = z
   .object({
     instruction: z.string().min(1),
-    // A continued session recovers its original documents from the persisted
-    // state. Fresh runs must still supply at least one document.
-    documentIds: z.array(z.string().min(1)).min(1).optional(),
+    // Continued sessions recover documents from state; Mastra sessions can also answer pure law questions or pasted text without an upload.
+    documentIds: z.array(z.string().min(1)).optional(),
     /** Path A - library category or prompt id when user picks from prompt library. */
     promptLibraryId: z.string().optional(),
     organizationId: z.string().nullable().optional(),
@@ -16,7 +16,7 @@ export const AnalysisRequestSchema = z
     thinkingMode: z.enum(["lite", "deep"]).optional(),
   })
   .superRefine((value, ctx) => {
-    if (!value.sessionId && !value.documentIds?.length) {
+    if (!value.sessionId && !value.documentIds?.length && !mastraAnalysisEnabled()) {
       ctx.addIssue({
         code: "custom",
         path: ["documentIds"],

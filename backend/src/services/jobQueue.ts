@@ -229,6 +229,19 @@ class BackgroundJobRegistry {
     }
   }
 
+  /**
+   * Push a structured, code-verified analysis work step to a user's SSE clients
+   * for the live Thinking / Work Steps timeline in the Analyze view.
+   */
+  public broadcastTraceStep(userId: string, jobId: string, step: unknown): void {
+    const payloadStr = JSON.stringify({ event: "analysis_step", jobId, step });
+    for (const client of this.clients) {
+      if (client.userId === userId) {
+        client.send(`data: ${payloadStr}\n\n`);
+      }
+    }
+  }
+
   public addClient(userId: string, res: any): string {
     const id = "client_" + crypto.randomUUID();
     res.write(`data: ${JSON.stringify({ event: "ping", timestamp: new Date().toISOString() })}\n\n`);

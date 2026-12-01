@@ -1,5 +1,6 @@
 import type { ReviewFlag } from "../extraction/review-flags.js";
 import type { Pool, PoolClient } from "pg";
+import { LEGAL_EFFECT_KINDS } from "./review-relations.js";
 import { approvedUser, KbAccessDeniedError, requireSourcePermission, type SourceRow } from "./source-store.js";
 import { deriveIngestionProgress, type IngestionPhase, type IngestionProgress,
   type ProgressJob, type ProgressStep, sectionStatuses, type PlannedSection } from "./ingestion-progress.js";
@@ -73,6 +74,57 @@ export const MEMBER_STATE_SQL = `
       AND ${REVIEW_STILL_STANDS}
     ORDER BY r.reviewed_at DESC, r.id DESC LIMIT 1) lr ON true`;
 
+export interface ReviewRelationRow {
+  id: string; revision: number; original_revision: number; ordinal: number; draft_relationship_id: string;
+  kind: string; reference_type: string | null; status: string;
+  source_provision_id: string; source_provision_revision: number; source_latest_revision: number;
+  target_provision_id: string | null; target_provision_revision: number | null;
+  exact_mention: string; detected_by: string[]; target_hint: string | null; external_target: unknown;
+  semantic_effect: unknown; condition_text: string | null; role: string | null; supporting_passages: unknown;
+  content_hash: string; review_flags: ReviewFlag[]; has_blocking_flag: boolean;
+  latest_review: { id: string; decision: string; reason: string; reviewedAt: string; reviewerUserId: string } | null;
+}
+
+/** Same rule as provisions: a review stands unless this run found a blocking problem nobody had seen then. */
+const RELATION_REVIEW_STANDS = `(r.revision > sr.relation_revision OR NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(sr.review_flags) flag WHERE flag->>'severity' = 'blocking' AND NOT EXISTS (
+      SELECT 1 FROM kb_review_set_relations seen JOIN kb_review_sets seen_set ON seen_set.id = seen.review_set_id,
+        jsonb_array_elements(seen.review_flags) shown
+      WHERE seen.relation_id = sr.relation_id AND seen_set.created_at <= rv.reviewed_at
+        AND shown->>'severity' = 'blocking' AND shown->>'code' = flag->>'code')))`;
+
+/** Latest revision + latest standing review for every edge one review set proposed. */
+export const RELATION_STATE_SQL = `
+  SELECT sr.ordinal, sr.draft_relationship_id, sr.relation_revision AS original_revision, sr.review_flags,
+    sr.has_blocking_flag, r.id, r.revision, r.kind, r.reference_type, r.status, r.source_provision_id,
+    r.source_provision_revision, r.target_provision_id, r.target_provision_revision, r.exact_mention,
+    r.detected_by, r.target_hint, r.external_target, r.semantic_effect, r.condition_text, r.role,
+    r.supporting_passages, r.content_hash,
+    (SELECT max(revision) FROM kb_provisions WHERE id = r.source_provision_id) AS source_latest_revision,
+    lr.review AS latest_review
+  FROM kb_review_set_relations sr
+  JOIN LATERAL (SELECT * FROM kb_legal_relation_revisions WHERE id = sr.relation_id
+    ORDER BY revision DESC LIMIT 1) r ON true
+  LEFT JOIN LATERAL (SELECT json_build_object('id', rv.id, 'decision', rv.decision, 'reason', rv.reason,
+      'reviewedAt', rv.reviewed_at, 'reviewerUserId', rv.reviewer_user_id) AS review
+    FROM kb_relation_reviews rv WHERE rv.relation_id = r.id AND rv.relation_revision = r.revision
+      AND ${RELATION_REVIEW_STANDS}
+    ORDER BY rv.reviewed_at DESC, rv.id DESC LIMIT 1) lr ON true`;
+
+/**
+ * Why an edge needs a person's decision before lock, or null when its source article's approval covers it.
+ * Rejected edges are left out of the baseline; request_changes still has to be resolved.
+ */
+export function relationDecisionReason(row: Pick<ReviewRelationRow, "kind" | "has_blocking_flag" | "revision" |
+  "original_revision" | "source_latest_revision" | "source_provision_revision">):
+  "flagged" | "legal_effect" | "corrected" | "source_edited" | null {
+  if (Number(row.revision) > Number(row.original_revision)) return "corrected";
+  if (row.has_blocking_flag) return "flagged";
+  if (LEGAL_EFFECT_KINDS.has(row.kind)) return "legal_effect";
+  if (Number(row.source_latest_revision) > Number(row.source_provision_revision)) return "source_edited";
+  return null;
+}
+
 export function countReviews(rows: Array<Pick<ReviewProvisionRow, "latest_review" | "reconstruction_status" |
   "revision" | "original_revision">>): ReviewCounts {
   const counts: ReviewCounts = { total: rows.length, approved: 0, rejected: 0, changesRequested: 0,
@@ -134,13 +186,14 @@ export class KbReviewQueries {
   private async lockFor(client: PoolClient, versionId: string) {
     const found = await client.query<{ id: string; manifest_hash: string; provision_count: number;
       note: string | null; locked_at: string; locked_by: string; locked_by_name: string | null;
-      review_set_id: string }>(`
-      SELECT l.id, l.manifest_hash, l.provision_count, l.note, l.locked_at, l.locked_by, l.review_set_id,
+      review_set_id: string; relation_count: number }>(`
+      SELECT l.id, l.manifest_hash, l.provision_count, l.relation_count, l.note, l.locked_at, l.locked_by, l.review_set_id,
         to_jsonb(u) ->> 'name' AS locked_by_name
       FROM kb_baseline_locks l LEFT JOIN users u ON u.id = l.locked_by
       WHERE l.source_version_id = $1`, [versionId]);
     const row = found.rows[0];
     return row ? { id: row.id, manifestHash: row.manifest_hash, provisionCount: Number(row.provision_count),
+      relationCount: Number(row.relation_count ?? 0),
       note: row.note, lockedAt: row.locked_at, lockedBy: row.locked_by_name ?? row.locked_by,
       reviewSetId: row.review_set_id } : null;
   }
@@ -255,18 +308,30 @@ export class KbReviewQueries {
 
   /** Latest review set for a version: each provision's latest revision beside its extracted text. */
   async reviewSet(actorId: string, sourceId: string, versionId: string) {
-    return this.withClient(async client => {
+    const header = await this.withClient(async client => {
       await this.requireVersion(client, actorId, sourceId, versionId);
-      const reviewSet = await this.latestReviewSet(client, versionId);
-      const lock = await this.lockFor(client, versionId);
-      if (!reviewSet) return { reviewSet: null, lock, provisions: [] as ReviewProvisionRow[], counts: countReviews([]) };
-      const provisions = (await client.query<ReviewProvisionRow>(
-        `${MEMBER_STATE_SQL} WHERE m.review_set_id = $1 ORDER BY m.ordinal`, [reviewSet.id])).rows;
-      return { reviewSet: { id: reviewSet.id, jobId: reviewSet.job_id,
-        reconstructionArtifactId: reviewSet.reconstruction_artifact_id,
-        validationArtifactId: reviewSet.validation_artifact_id,
-        provisionCount: Number(reviewSet.provision_count), skippedCount: Number(reviewSet.skipped_count),
-        createdAt: reviewSet.created_at }, lock, provisions, counts: countReviews(provisions) };
+      const [reviewSet, lock] = await Promise.all([
+        this.latestReviewSet(client, versionId),
+        this.lockFor(client, versionId),
+      ]);
+      return { reviewSet, lock };
     });
+    const { reviewSet, lock } = header;
+    if (!reviewSet) return { reviewSet: null, lock, provisions: [] as ReviewProvisionRow[],
+      relations: [] as Array<ReviewRelationRow & { decision_reason: string | null }>, counts: countReviews([]) };
+    // Run provision and relation queries concurrently across pool connections to cut review-bundle load latency.
+    const [provisionsResult, relationsResult] = await Promise.all([
+      this.pool.query<ReviewProvisionRow>(
+        `${MEMBER_STATE_SQL} WHERE m.review_set_id = $1 ORDER BY m.ordinal`, [reviewSet.id]),
+      this.pool.query<ReviewRelationRow>(
+        `${RELATION_STATE_SQL} WHERE sr.review_set_id = $1 ORDER BY sr.ordinal`, [reviewSet.id]),
+    ]);
+    const provisions = provisionsResult.rows;
+    const relations = relationsResult.rows.map(row => ({ ...row, decision_reason: relationDecisionReason(row) }));
+    return { reviewSet: { id: reviewSet.id, jobId: reviewSet.job_id,
+      reconstructionArtifactId: reviewSet.reconstruction_artifact_id,
+      validationArtifactId: reviewSet.validation_artifact_id,
+      provisionCount: Number(reviewSet.provision_count), skippedCount: Number(reviewSet.skipped_count),
+      createdAt: reviewSet.created_at }, lock, provisions, relations, counts: countReviews(provisions) };
   }
 }

@@ -71,7 +71,7 @@ async function database() {
   await db.exec("INSERT INTO users VALUES ('alice','ADMIN','APPROVED','Alice Admin'),('bob','USER','APPROVED','Bob')");
   const query = async (sql: string, params?: unknown[]) => {
     if (["-- Versioned KB schema", "CREATE TABLE kb_upload_intents", "-- Legal identity", "-- One durable queue",
-      "-- Additive relation vocabulary", "-- Keep the persisted relation vocabulary", "-- Review candidate sets", "-- Baseline locks", "-- Provision kinds", "-- Review flags"]
+      "-- Additive relation vocabulary", "-- Keep the persisted relation vocabulary", "-- Review candidate sets", "-- Baseline locks", "-- Provision kinds", "-- Review flags", "-- Persisted graph edges", "-- Search index metadata"]
       .some(prefix => sql.startsWith(prefix))) { await db.exec(sql); return { rows: [], rowCount: 0 }; }
     const result = await db.query(sql, params);
     return { ...result, rowCount: result.rows.length || result.affectedRows };

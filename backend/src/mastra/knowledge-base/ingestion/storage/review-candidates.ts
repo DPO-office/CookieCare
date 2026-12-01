@@ -5,6 +5,8 @@ import type { ReconstructionDraft, DraftProvision } from "../extraction/reconstr
 import type { SourceValidationReport } from "../extraction/validate-reconstruction.js";
 import { PROVISION_KINDS } from "../extraction/outline.js";
 import { validationFlag, type ReviewFlag } from "../extraction/review-flags.js";
+import { buildCandidateRelations, hasBlockingFlag, type CandidateOccurrence,
+  type CandidateRelation } from "./review-relations.js";
 
 /** Kinds the structure calls emit; kb_provisions also keeps "list_item" rows written before them. */
 export const PERSISTED_PROVISION_KINDS: ReadonlySet<string> = new Set(PROVISION_KINDS);
@@ -27,6 +29,9 @@ export interface ReviewCandidates {
   /** Parents always precede their children. */
   provisions: CandidateProvision[];
   skippedDraftIds: string[];
+  /** Mentions and the edges read from them, both pointing at kept provisions. */
+  occurrences: CandidateOccurrence[];
+  relations: CandidateRelation[];
 }
 
 function blockId(sourceVersionId: string, textHash: string, span: SourceSpan, index: number): string {
@@ -134,7 +139,17 @@ export function buildReviewCandidates(input: { sourceVersionId: string; instrume
     return { id, draftProvisionId: provision.id, parentId, kind, originalLabel: provision.label,
       citation, text: provision.text, reconstructionStatus, contentHash, reviewFlags, fragments, sourceAssembly };
   });
-  return { blocks, provisions, skippedDraftIds };
+  const keptFor = (draftId: string) => {
+    const own = byId.get(draftId);
+    if (!own) return null;
+    const keptId = kept.has(draftId) ? draftId : keptParent(own);
+    const keptDraft = keptId ? byId.get(keptId) : undefined;
+    const id = keptId ? dbIds.get(keptId) : undefined;
+    return keptDraft && id ? { id, text: keptDraft.text, start: keptDraft.start } : null;
+  };
+  const { occurrences, relations } = buildCandidateRelations({ sourceVersionId,
+    relationships: draft.relationships ?? [], validation, provisionFor: keptFor });
+  return { blocks, provisions, skippedDraftIds, occurrences, relations };
 }
 
 export function reviewSetIdFor(jobId: string, reconstructionArtifactId: string): string {
@@ -187,6 +202,29 @@ export async function persistReviewCandidates(client: PoolClient, input: { jobId
     VALUES ($1,$2,$3,$4,$5,$6,$7)`, [reviewSetId, input.sourceVersionId, input.jobId,
     input.reconstructionArtifactId, input.validationArtifactId, candidates.provisions.length,
     candidates.skippedDraftIds.length]);
+  for (const occurrence of candidates.occurrences) {
+    await client.query(`INSERT INTO kb_reference_occurrences
+      (id, revision, source_provision_id, source_provision_revision, exact_mention, start_offset, end_offset,
+       proposed_targets, resolution_status)
+      VALUES ($1,1,$2,1,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [occurrence.id, occurrence.sourceProvisionId,
+      occurrence.exactMention, occurrence.startOffset, occurrence.endOffset,
+      JSON.stringify(occurrence.proposedTargets), occurrence.resolutionStatus]);
+  }
+  for (const relation of candidates.relations) {
+    await client.query(`INSERT INTO kb_legal_relation_revisions
+      (id, revision, source_provision_id, source_provision_revision, target_provision_id, target_provision_revision,
+       reference_occurrence_id, reference_occurrence_revision, kind, basis, supporting_passages, content_hash,
+       role, condition_text, source_version_id, status, reference_type, exact_mention, detected_by, target_hint,
+       external_target, semantic_effect)
+      VALUES ($1,1,$2,1,$3,$4,$5,$6,$7,'explicit',$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+      ON CONFLICT DO NOTHING`, [relation.id, relation.sourceProvisionId, relation.targetProvisionId,
+      relation.targetProvisionId ? 1 : null, relation.occurrenceId, relation.occurrenceId ? 1 : null,
+      relation.kind, JSON.stringify(relation.supportingPassages), relation.contentHash, relation.role,
+      relation.conditionText, input.sourceVersionId, relation.status, relation.referenceType, relation.exactMention,
+      relation.detectedBy, relation.targetHint,
+      relation.externalTarget ? JSON.stringify(relation.externalTarget) : null,
+      relation.semanticEffect ? JSON.stringify(relation.semanticEffect) : null]);
+  }
   // The provision row may come from an earlier run with the same text; what this run found lives on its member.
   for (const [ordinal, provision] of candidates.provisions.entries()) {
     await client.query(`INSERT INTO kb_review_set_members
@@ -194,6 +232,13 @@ export async function persistReviewCandidates(client: PoolClient, input: { jobId
        review_flags, reconstruction_status)
       VALUES ($1,$2,$3,1,$4,$5,$6,$7)`, [reviewSetId, input.sourceVersionId, provision.id, ordinal,
       provision.draftProvisionId, JSON.stringify(provision.reviewFlags), provision.reconstructionStatus]);
+  }
+  for (const [ordinal, relation] of candidates.relations.entries()) {
+    await client.query(`INSERT INTO kb_review_set_relations
+      (review_set_id, source_version_id, relation_id, relation_revision, ordinal, draft_relationship_id,
+       review_flags, has_blocking_flag)
+      VALUES ($1,$2,$3,1,$4,$5,$6,$7)`, [reviewSetId, input.sourceVersionId, relation.id, ordinal,
+      relation.draftRelationshipId, JSON.stringify(relation.reviewFlags), hasBlockingFlag(relation.reviewFlags)]);
   }
   return { reviewSetId, provisionCount: candidates.provisions.length };
 }

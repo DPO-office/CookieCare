@@ -3,6 +3,9 @@ import { pool } from "../../../config/database.js";
 import { decryptData } from "../../../utils/crypto.js";
 import { withTransaction } from "../../../utils/dbUtils.js";
 import { jobRegistry, updateJobProgress } from "../../jobQueue.js";
+import { runAnalysisTurn } from "../../../mastra/analysis/app/analysis-turn.js";
+import { analysisServices, mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
+import { extractText } from "../../../utils/extractText.js";
 import type { AnalysisState } from "../../../modules/analysis/models/analysis-state.js";
 import { analysisEntry } from "../../../modules/analysis/entry/analysis-workflow.js";
 import { applyUserAnswers } from "../../../modules/analysis/memory/conversation-store.js";
@@ -33,6 +36,20 @@ export async function executeAnalysisPac(
 ): Promise<any> {
   if (payload.intent === "RESUME_ASK") {
     return handleResumeAsk(jobId, userId, payload);
+  }
+  // Feature flag: the Mastra lead agent answers the same screen (it asks its questions in the chat, never RESUME_ASK).
+  if (mastraAnalysisEnabled()) {
+    const services = await analysisServices({ extract: extractText });
+    return runAnalysisTurn(services, userId, {
+      instruction: String(payload.instruction || ""),
+      ...(Array.isArray(payload.documentIds) ? { documentIds: payload.documentIds.map(String) } : {}),
+      ...(payload.sessionId ? { sessionId: String(payload.sessionId) } : {}),
+      ...(payload.documentRoles && typeof payload.documentRoles === "object" ? { documentRoles: payload.documentRoles } : {}),
+    }, {
+      progress: (percent, message) => updateJobProgress(jobId, userId, percent, message),
+      onToken: delta => jobRegistry.broadcastToken(userId, jobId, delta),
+      onStep: step => jobRegistry.broadcastTraceStep(userId, jobId, step),
+    });
   }
   return handleCreate(jobId, userId, payload);
 }

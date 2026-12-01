@@ -1,13 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronDown, ExternalLink, Loader2, MessageSquareWarning, PanelRightOpen, Pencil, XCircle } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ExternalLink, Loader2, MessageSquareWarning, PanelRightOpen, Pencil, Plus, XCircle } from "lucide-react";
 import { DEFAULT_APPROVE_NOTE, PROVISION_KINDS } from "../constants";
 import { flagLabel, flagsOf, formatFlagMessage, isBlocking } from "../flags";
-import { isApproved, isEdited, provisionTitle } from "../hooks/useReviewWorkspace";
-import type { DraftRelationship, ProvisionChanges, ReviewDecision, ReviewFlag, ReviewProvision } from "../types";
+import { isApproved, isEdited, provisionTitle, type ReviewReference } from "../hooks/useReviewWorkspace";
+import type { ProvisionChanges, RelationCreateInput, RelationFixChanges, ReviewDecision, ReviewFlag, ReviewProvision } from "../types";
 import { formatRelative } from "../utils";
+import { AddLinkForm, LinkActions } from "./LinkActions";
 import { TextDiff } from "./TextDiff";
 
-type Reference = DraftRelationship & { targets: ReviewProvision[]; limitedRules: ReviewProvision[] };
+type Reference = ReviewReference;
 
 /** Human-readable label and subtle pill style for every graph relationship type. */
 const RELATION_LABELS: Record<string, string> = {
@@ -78,6 +79,9 @@ interface ArticleEditorProps {
   onSelect: (id: string) => void;
   onDecide: (decision: ReviewDecision, reason: string) => Promise<boolean>;
   onSave: (changes: ProvisionChanges, reason: string) => Promise<boolean>;
+  onDecideLink: (reference: Reference, decision: "approve" | "reject", reason: string) => Promise<boolean>;
+  onFixLink: (reference: Reference, change: RelationFixChanges, reason: string) => Promise<boolean>;
+  onAddLink: (input: RelationCreateInput) => Promise<boolean>;
 }
 
 function status(provision: ReviewProvision): { label: string; className: string } | null {
@@ -105,7 +109,7 @@ function Check_({ flag, provision, byDraftId }: { flag: ReviewFlag; provision: R
 }
 
 export const ArticleEditor = memo(function ArticleEditor({ provision, references, byDraftId, locked, busy, actionError, documentOpen, onShowPage, onSelect,
-  onDecide, onSave }: ArticleEditorProps) {
+  onDecide, onSave, onDecideLink, onFixLink, onAddLink }: ArticleEditorProps) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(provision.text);
   const [kind, setKind] = useState(provision.kind);
@@ -113,6 +117,8 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
   const [showChanges, setShowChanges] = useState(false);
   const [allChecks, setAllChecks] = useState(false);
   const [linksOpen, setLinksOpen] = useState(true);
+  const [addingLink, setAddingLink] = useState(false);
+  const [draftMention, setDraftMention] = useState("");
   /** A decision that needs a note before it is sent. */
   const [composing, setComposing] = useState<ReviewDecision | "save" | null>(null);
   const [note, setNote] = useState("");
@@ -120,7 +126,7 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
 
   useEffect(() => {
     setEditing(false); setText(provision.text); setKind(provision.kind); setLabel(provision.original_label ?? "");
-    setShowChanges(false); setAllChecks(false); setLinksOpen(true); setComposing(null); setNote("");
+    setShowChanges(false); setAllChecks(false); setLinksOpen(true); setAddingLink(false); setDraftMention(""); setComposing(null); setNote("");
   }, [provision.id, provision.revision, provision.text, provision.kind, provision.original_label]);
   useEffect(() => { if (composing) noteRef.current?.focus(); }, [composing]);
 
@@ -136,9 +142,11 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
   const blocking = flags.filter(isBlocking);
   // Link problems are shown with their link; any whose link is not in the saved draft stay with the article.
   const checks = flags.filter(flag => !flag.relationshipId || !references.some(r => r.id === flag.relationshipId));
-  const flaggedLinks = references.filter(r => (r.reviewFlags ?? []).length > 0).length;
-  const crossReferences = useMemo(() => references.filter(r => r.relationType !== "defined_term"), [references]);
-  const definedTerms = useMemo(() => references.filter(r => r.relationType === "defined_term"), [references]);
+  const flaggedLinks = references.filter(r => r.linkState === "needs_decision" ||
+    (r.linkState === "unstored" && (r.reviewFlags ?? []).length > 0)).length;
+  const targetChoices = useMemo(() => [...byDraftId.values()].filter(item => item.id !== provision.id), [byDraftId, provision.id]);
+  const crossReferences = useMemo(() => references.filter(r => r.displayType !== "defined_term"), [references]);
+  const definedTerms = useMemo(() => references.filter(r => r.displayType === "defined_term"), [references]);
   const path = provision.citation?.path?.filter(Boolean) ?? [];
   const badge = status(provision);
   const kindOptions = PROVISION_KINDS.includes(provision.kind as never) ? PROVISION_KINDS : [provision.kind, ...PROVISION_KINDS];
@@ -239,16 +247,50 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
           )}
         </div>
 
-        {references.length > 0 && (
+        {(!locked || references.length > 0) && (
           <div className="mt-7 border-t border-[rgba(16,24,40,0.06)] pt-4">
-            <button type="button" className="flex w-full items-center gap-2 text-left" onClick={() => setLinksOpen(value => !value)} aria-expanded={linksOpen}>
-              <ChevronDown className={`h-3.5 w-3.5 text-[#98A2B3] transition-transform ${linksOpen ? "" : "-rotate-90"}`} />
-              <span className="text-[12.5px] font-semibold text-[#1a1a1a]">Links to other provisions</span>
-              <span className="rounded-md bg-[#F2F4F7] px-1.5 py-px text-[11px] font-medium tabular-nums text-[#667085]">{references.length}</span>
-              {flaggedLinks > 0 && <span className="rounded-md bg-[#FEF2F2] px-1.5 py-px text-[11px] font-medium text-[#B54A45]">{flaggedLinks} to check</span>}
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setLinksOpen(value => !value)} aria-expanded={linksOpen}>
+                <ChevronDown className={`h-3.5 w-3.5 text-[#98A2B3] transition-transform ${linksOpen ? "" : "-rotate-90"}`} />
+                <span className="text-[12.5px] font-semibold text-[#1a1a1a]">Links to other provisions</span>
+                <span className="rounded-md bg-[#F2F4F7] px-1.5 py-px text-[11px] font-medium tabular-nums text-[#667085]">{references.length}</span>
+                {flaggedLinks > 0 && <span className="rounded-md bg-[#FEF2F2] px-1.5 py-px text-[11px] font-medium text-[#B54A45]">{flaggedLinks} to check</span>}
+              </button>
+              {!locked && !addingLink && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const selected = window.getSelection?.()?.toString().trim() ?? "";
+                    setDraftMention(selected.length > 0 && selected.length <= 200 ? selected : "");
+                    setLinksOpen(true);
+                    setAddingLink(true);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[rgba(79,91,217,0.22)] bg-[#F5F6FF] px-2 py-1 text-[11.5px] font-medium text-[#4F5BD9] transition-colors hover:bg-[#EEF2FF]"
+                  title="Add a relation that extraction missed (tip: highlight text in the article first to pre-fill)"
+                >
+                  <Plus className="h-3 w-3" /> Add link
+                </button>
+              )}
+            </div>
             {linksOpen && (
               <div className="mt-3 space-y-3.5">
+                {!locked && addingLink && (
+                  <AddLinkForm
+                    sourceProvisionId={provision.id}
+                    initialMention={draftMention}
+                    candidates={targetChoices}
+                    busy={busy}
+                    label={targetCitation}
+                    snippet={targetSnippet}
+                    kindLabel={relationLabel}
+                    onAdd={onAddLink}
+                    onCancel={() => { setAddingLink(false); setDraftMention(""); }}
+                  />
+                )}
+                {references.length === 0 && !addingLink && (
+                  <p className="text-[12px] text-[#98A2B3]">No links detected for this article.</p>
+                )}
                 {[
                   { key: "refs", heading: definedTerms.length > 0 ? "References" : null, items: crossReferences },
                   { key: "defs", heading: "Defined terms", items: definedTerms },
@@ -259,19 +301,20 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
                         {group.heading} · {group.items.length}
                       </p>
                     )}
-                    <ul className="divide-y divide-[rgba(16,24,40,0.06)] overflow-hidden rounded-lg border border-[rgba(16,24,40,0.08)] bg-[#FCFCFD]">
+                    <ul className="divide-y divide-[rgba(16,24,40,0.06)] overflow-visible rounded-lg border border-[rgba(16,24,40,0.08)] bg-[#FCFCFD]">
                       {group.items.map((reference, index) => {
                         const effect = reference.semanticEffect;
                         const linkFlags = reference.reviewFlags ?? [];
                         const preview = reference.targets.length === 1 ? targetSnippet(reference.targets[0]!) : "";
                         return (
-                          <li key={reference.id ?? index} className="px-3 py-2.5 text-[12.5px] transition-colors hover:bg-white">
+                          <li key={reference.id ?? index} className={`px-3 py-2.5 text-[12.5px] transition-colors hover:bg-white ${
+                            reference.linkState === "dismissed" ? "opacity-60" : ""}`}>
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                               <span className="font-medium text-[#1a1a1a]">“{reference.exactMention}”</span>
-                              <span className="inline-flex shrink-0 items-center gap-1" title={`Relation type: ${reference.relationType}`}>
+                              <span className="inline-flex shrink-0 items-center gap-1" title={`Relation type: ${reference.displayType}`}>
                                 <span className="h-px w-2.5 bg-[#D0D5DD]" />
-                                <span className={`rounded-md border px-1.5 py-px text-[10.5px] font-medium ${relationStyle(reference.relationType)}`}>
-                                  {relationLabel(reference.relationType)}
+                                <span className={`rounded-md border px-1.5 py-px text-[10.5px] font-medium ${relationStyle(reference.displayType)}`}>
+                                  {relationLabel(reference.displayType)}
                                 </span>
                                 <ArrowRight className="h-3 w-3 text-[#98A2B3]" />
                               </span>
@@ -285,9 +328,15 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
                                 )) : (
                                   <span className="inline-flex items-center rounded-md border border-[rgba(16,24,40,0.08)] bg-[#F4F5F8] px-2 py-0.5 text-[11.5px] text-[#667085]">
                                     {reference.status === "external_unavailable"
-                                      ? `External · ${reference.externalTarget?.instrumentHint ?? reference.targetHint ?? "other law"}`
+                                      ? `External · ${[reference.externalTarget?.instrumentHint ?? reference.targetHint ?? "other law", reference.externalTarget?.provisionHint].filter(Boolean).join(" · ")}`
                                       : "No target found"}
                                   </span>
+                                )}
+                                {reference.isManual && (
+                                  <span className="rounded bg-[#EEF2FF] px-1.5 py-px text-[10px] font-medium text-[#4F5BD9]">Manual</span>
+                                )}
+                                {!reference.isManual && reference.isCorrected && (
+                                  <span className="rounded bg-[#EEF2FF] px-1.5 py-px text-[10px] font-medium text-[#4F5BD9]">Edited</span>
                                 )}
                               </div>
                             </div>
@@ -307,6 +356,15 @@ export const ArticleEditor = memo(function ArticleEditor({ provision, references
                                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#D9534F]" />
                                 <span className="truncate">{[...new Set(linkFlags.map(flag => flagLabel(flag.code)))].join(" · ")}</span>
                               </p>
+                            )}
+                            {!locked && (
+                              <LinkActions key={`${reference.id}:${reference.edges.map(edge => `${edge.revision}:${edge.latest_review?.decision ?? ""}`).join(",")}`}
+                                sourceProvisionId={provision.id}
+                                reference={reference} candidates={targetChoices} busy={busy} label={targetCitation}
+                                snippet={targetSnippet} kindLabel={relationLabel}
+                                onDecide={(decision, reason) => onDecideLink(reference, decision, reason)}
+                                onFix={(change, reason) => onFixLink(reference, change, reason)}
+                                onCreate={onAddLink} />
                             )}
                           </li>
                         );

@@ -19,7 +19,7 @@ interface ReviewWorkspaceProps {
   onPhaseChange: () => void;
 }
 
-type Dialog = "clean" | "lock" | "rerun" | null;
+type Dialog = "clean" | "all" | "lock" | "rerun" | null;
 
 function isTyping(target: EventTarget | null): boolean {
   const element = target as HTMLElement | null;
@@ -38,6 +38,8 @@ export function ReviewWorkspace({ authToken, sourceId, versionId, onPhaseChange 
   const [page, setPage] = useState<number | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [lockNote, setLockNote] = useState("");
+  const [officialText, setOfficialText] = useState(false);
+  const [allNote, setAllNote] = useState("");
   const [showRuns, setShowRuns] = useState(false);
 
   // Follow the selected article in the original document synchronously (no network round-trip).
@@ -152,6 +154,9 @@ export function ReviewWorkspace({ authToken, sourceId, versionId, onPhaseChange 
             onSelect={select}
             onDecide={handleDecide}
             onSave={handleSave}
+            onDecideLink={ws.decideLink}
+            onFixLink={ws.fixLink}
+            onAddLink={ws.addLink}
           />
         ) : (
           <p className="px-6 py-16 text-center text-[13px] text-dark-200">Select an article to review it.</p>
@@ -169,10 +174,14 @@ export function ReviewWorkspace({ authToken, sourceId, versionId, onPhaseChange 
       </div>
 
       {bundle.lock ? (
-        <LockedBanner lock={bundle.lock} busy={ws.busy} onExport={() => void ws.exportBaseline()} />
+        <LockedBanner lock={bundle.lock} publication={bundle.publication ?? null} busy={ws.busy} error={ws.actionError}
+          onExport={() => void ws.exportBaseline()} onPublish={(confirm) => void ws.publish(confirm)} />
       ) : (
-        <ReviewBar counts={bundle.counts} cleanCount={ws.cleanCandidates.length} flagged={ws.filterCounts.flagged} busy={ws.busy}
-          onDetails={() => setShowRuns(true)} onApproveClean={() => setDialog("clean")} onLock={() => { setLockNote(""); setDialog("lock"); }} />
+        <ReviewBar counts={bundle.counts} cleanCount={ws.cleanCandidates.length} undecidedCount={ws.undecidedSummary.total}
+          flagged={ws.filterCounts.flagged} pendingLinks={ws.pendingLinks} busy={ws.busy}
+          onDetails={() => setShowRuns(true)} onApproveClean={() => setDialog("clean")}
+          onApproveAll={() => { setAllNote(""); ws.clearActionError(); setDialog("all"); }}
+          onLock={() => { setLockNote(""); setOfficialText(false); setDialog("lock"); }} />
       )}
 
       <RunDetails open={showRuns} bundle={bundle} profile={ws.profile} documentIssues={ws.documentIssues} byDraftId={ws.byDraftId} locked={ws.locked}
@@ -184,18 +193,56 @@ export function ReviewWorkspace({ authToken, sourceId, versionId, onPhaseChange 
         onConfirm={() => void ws.approveClean("Bulk approved: unedited, no problem flagged by any automatic check").then((ok) => ok && setDialog(null))}>
         These articles are unreviewed, unedited, and no automatic check flagged anything on them, not even a
         minor point. Each one is approved at its current revision with a note saying it was bulk-approved.
-        Articles with any problem are never bulk-approved. You can still change any of them before locking.
+        Flagged articles are not included here; use "Approve all" for those. You can still change any of them before
+        locking.
+      </ConfirmDialog>
+
+      <ConfirmDialog open={dialog === "all"} overline="Bulk approval, flagged included"
+        title={`Approve all ${ws.undecidedSummary.total} undecided articles?`}
+        confirmLabel="Approve all" busy={ws.busy} disabled={!allNote.trim()}
+        onClose={() => setDialog(null)}
+        onConfirm={() => void ws.approveAll(allNote).then((ok) => ok && setDialog(null))}>
+        <p>
+          This approves every article nobody has decided on yet, at its current revision
+          {ws.undecidedSummary.serious > 0 && <>, including <span className="font-semibold text-[#B54A45]">
+            {ws.undecidedSummary.serious} with serious problems</span></>}
+          {ws.undecidedSummary.otherFlagged > 0 && <>, {ws.undecidedSummary.otherFlagged} with other flags</>}
+          {ws.undecidedSummary.edited > 0 && <>, {ws.undecidedSummary.edited} you edited</>}
+          {ws.undecidedSummary.reopened > 0 && <> and {ws.undecidedSummary.reopened} reopened by the latest run</>}.
+          The flags stay on each article, so they remain visible and in the audit trail.
+        </p>
+        {ws.undecidedSummary.heldBack > 0 && (
+          <p className="mt-2">{ws.undecidedSummary.heldBack} article{ws.undecidedSummary.heldBack === 1 ? "" : "s"} you
+            rejected or sent back for changes {ws.undecidedSummary.heldBack === 1 ? "is" : "are"} left as they are.</p>
+        )}
+        {ws.pendingLinks > 0 && (
+          <p className="mt-2">Links are not included: {ws.pendingLinks} link{ws.pendingLinks === 1 ? "" : "s"} still
+            need their own decision before you can lock.</p>
+        )}
+        <textarea className="vlt-input mt-4 min-h-20" maxLength={3500}
+          placeholder="What did you check? Saved with every approval (required)"
+          value={allNote} onChange={(event) => setAllNote(event.target.value)} />
+        {ws.actionError && <p className="mt-2 text-[12px] text-[#B54A45]">{ws.actionError}</p>}
       </ConfirmDialog>
 
       <ConfirmDialog open={dialog === "lock"} overline="Final step" title="Lock this baseline?"
         confirmLabel="Lock baseline" busy={ws.busy}
         onClose={() => setDialog(null)}
-        onConfirm={() => void ws.lock(lockNote).then((ok) => ok && setDialog(null))}>
+        onConfirm={() => void ws.lock(lockNote, officialText).then((ok) => ok && setDialog(null))}>
         <p>
           All <span className="font-semibold text-[#1a1a1a]">{bundle.counts.total}</span> articles are approved
           {bundle.counts.edited ? `, ${bundle.counts.edited} with your corrections` : ""}. Locking freezes these exact
-          revisions as the approved baseline for this version. It can't be undone — later changes need a new version.
+          revisions and their approved links as the baseline for this version. It can't be undone — later changes
+          need a new version.
         </p>
+        <label className="mt-4 flex items-start gap-2.5 rounded-lg border border-[rgba(16,24,40,0.08)] px-3 py-2.5 text-[12.5px] text-[#344054]">
+          <input type="checkbox" className="mt-0.5" checked={officialText} onChange={(event) => setOfficialText(event.target.checked)} />
+          <span>
+            <span className="font-medium text-[#1a1a1a]">This PDF is the official published text.</span>{" "}
+            Needed to make it searchable for the analysis, drafting and Ask AI agents. Without it, the baseline is
+            locked but stays out of search until you confirm.
+          </span>
+        </label>
         <textarea className="vlt-input mt-4 min-h-[80px]" placeholder="Note for the audit trail (optional)"
           value={lockNote} onChange={(event) => setLockNote(event.target.value)} />
         {ws.actionError && <p className="mt-2 text-[12px] text-[#B54A45]">{ws.actionError}</p>}

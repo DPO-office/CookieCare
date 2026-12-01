@@ -42,6 +42,11 @@ export function externalInstrumentForMention(text: string, start: number, end: n
 
 function instrumentAfter(text: string, start: number, end: number): string | null {
   const mention = text.slice(start, end);
+  // Numbered international/EU instruments ("Directive 2002/58/EC", "Directive 95/46/EC", "Regulation (EC) No 45/2001",
+  // "Regulation (EU) 2016/679", "Act No. 21 of 2000"). Checked inside the mention and immediately after "of".
+  const numberedInstrument = /\b(?:(?:Regulation|Directive|Decision)\s+(?:\([A-Z]{2,6}\)\s+)?(?:No\.?\s*)?\d{1,4}\/\d{1,4}(?:\/[A-Z]{2,6})?|(?:Act|Statute|Law|Ordinance|Code)\s+(?:No\.?\s*)?\d+\s+of\s+\d{4})\b/u;
+  const numberedInMention = numberedInstrument.exec(mention);
+  if (numberedInMention) return numberedInMention[0].trim();
   const instrument = /\b(?:of\s+)?(?:the\s+)?([A-Z][A-Za-z]*(?:[\s-]+[A-Za-z]+){0,14}\s+(?:Act|Code|Regulation|Directive|Convention)(?:,?\s+\d{4}(?:\/\d+)?)?)/u;
   const inMention = instrument.exec(mention);
   if (inMention && !/^(?:this|the)\s+/iu.test(inMention[1]!)) return inMention[1]!.trim();
@@ -53,6 +58,8 @@ function instrumentAfter(text: string, start: number, end: number): string | nul
   const suffix = /^(?:\s*(?:,|and|or)\s*(?:(?:sections?|articles?|rules?)\s+)?\d+[a-z]?(?:\s*\(\s*[a-z0-9]+\s*\))*)*\s+of\s+(?:the\s+)?/iu.exec(tail);
   if (!suffix) return null;
   const after = tail.slice(suffix[0].length);
+  const numberedAfter = numberedInstrument.exec(after);
+  if (numberedAfter?.index === 0) return numberedAfter[0].trim();
   const named = /^([A-Z][\p{L}-]*(?:\s+(?:of\s+)?[A-Z][\p{L}-]*)*)/u.exec(after)?.[1];
   // Only the words right after "of the" name the instrument; a match further on is another sentence.
   const direct = instrument.exec(after);

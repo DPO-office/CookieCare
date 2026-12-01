@@ -8,7 +8,8 @@ import type { Pool } from "pg";
 const migrationFiles = ["001_foundation.sql", "002_durable_uploads.sql", "003_legal_structure.sql",
   "004_workflow_jobs.sql", "005_structure_provider_runs.sql", "006_semantic_relations.sql",
   "007_relation_conditions.sql", "008_review_sets.sql", "009_baseline_locks.sql", "010_source_assembly.sql",
-  "011_provision_kinds.sql", "012_review_flags.sql", "013_review_set_flags.sql"] as const;
+  "011_provision_kinds.sql", "012_review_flags.sql", "013_review_set_flags.sql",
+  "014_persisted_graph_edges.sql", "015_search_index_metadata.sql"] as const;
 
 export interface MigrationClient {
   query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;

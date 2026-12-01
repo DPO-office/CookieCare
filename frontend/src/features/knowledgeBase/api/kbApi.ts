@@ -1,5 +1,8 @@
 import { apiUrl } from "../../../config";
-import type { BaselineLock, IngestionProgress, KbSourceSummary, ProvisionChanges, ReviewBundle, ReviewDecision } from "../types";
+import type {
+  BaselineLock, IngestionProgress, KbSourceSummary, ProvisionChanges, RelationCreateInput, RelationFixChanges,
+  ReviewBundle, ReviewDecision, ReviewRelation,
+} from "../types";
 
 const BASE = "/api/knowledge-base";
 
@@ -101,11 +104,49 @@ export function submitProvisionReviews(authToken: string, body: {
   return request(authToken, "/reviews/bulk", { method: "POST", body: JSON.stringify(body) });
 }
 
-export function lockVersion(authToken: string, sourceId: string, versionId: string, note: string): Promise<{
-  id: string; manifestHash: string; provisionCount: number; lockedAt: string;
+export function lockVersion(authToken: string, sourceId: string, versionId: string, note: string,
+  confirmOfficialText: boolean): Promise<{
+  id: string; manifestHash: string; provisionCount: number; relationCount: number; lockedAt: string;
+  publicationError: string | null;
 }> {
   return request(authToken, `/sources/${enc(sourceId)}/versions/${enc(versionId)}/lock`, {
-    method: "POST", body: JSON.stringify(note.trim() ? { note: note.trim() } : {}),
+    method: "POST", body: JSON.stringify({ ...(note.trim() ? { note: note.trim() } : {}),
+      ...(confirmOfficialText ? { confirmOfficialText: true } : {}) }),
+  });
+}
+
+/** One decision for every stored edge read from one mention. */
+export function submitRelationReviews(authToken: string, body: {
+  decision: ReviewDecision; reason: string;
+  items: Array<{ targetId: string; revision: number; revisionHash: string }>;
+}): Promise<{ count: number; reviewedAt: string; reviews?: Array<{ id: string; targetId: string; reviewedAt: string }> }> {
+  return request(authToken, "/relations/reviews/bulk", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** Correct a link's type, target, mention, condition, or external hint; the extracted revision is kept. */
+export function reviseRelation(authToken: string, relationId: string, body: RelationFixChanges & {
+  revision: number; revisionHash: string; reason: string;
+}): Promise<{ id: string; revision: number; contentHash: string; relation?: ReviewRelation | null }> {
+  return request(authToken, `/relations/${enc(relationId)}/revise`, { method: "POST", body: JSON.stringify(body) });
+}
+
+/** Manually add one or more missing relations (grouped under one mention) to the version's active review set. */
+export function createRelation(authToken: string, sourceId: string, versionId: string,
+  body: RelationCreateInput): Promise<{
+  id: string; revision: number; contentHash: string;
+  created?: Array<{ id: string; revision: number; contentHash: string }>;
+  relations?: ReviewRelation[];
+}> {
+  return request(authToken, `/sources/${enc(sourceId)}/versions/${enc(versionId)}/relations`, {
+    method: "POST", body: JSON.stringify(body),
+  });
+}
+
+/** Index a locked version for search (again, after a failure); can confirm the official text at the same time. */
+export function publishVersion(authToken: string, sourceId: string, versionId: string,
+  confirmOfficialText: boolean): Promise<{ publicationId: string; jobId: string; state: string }> {
+  return request(authToken, `/sources/${enc(sourceId)}/versions/${enc(versionId)}/publish`, {
+    method: "POST", body: JSON.stringify(confirmOfficialText ? { confirmOfficialText: true } : {}),
   });
 }
 

@@ -3,6 +3,8 @@ import { addJobToQueue } from "../../../services/jobQueue.js";
 import { AnalysisRequestSchema, ResumeAskRequestSchema } from "./schema.js";
 import { withTransaction } from "../../../utils/dbUtils.js";
 import type { AnalysisState } from "../models/analysis-state.js";
+import { analysisSessionSnapshot } from "../../../mastra/analysis/app/analysis-turn.js";
+import { analysisServices } from "../../../mastra/analysis/app/services.js";
 
 export const analyzePacController = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -57,6 +59,17 @@ export const getSessionController = async (req: Request, res: Response): Promise
 
     const userId = req.user!.id;
     const userRole = req.user!.role ?? "USER";
+
+    // Sessions of the Mastra lead agent (ANALYSIS_ENGINE=mastra) live in its own store.
+    if (sessionId.startsWith("sess-")) {
+      const snapshot = await analysisSessionSnapshot((await analysisServices()).store, userId, sessionId);
+      if (!snapshot) {
+        res.status(404).json({ error: "No analysis session found" });
+        return;
+      }
+      res.json(snapshot);
+      return;
+    }
 
     // Enforce ownership: the session must belong to a job owned by this user.
     const rows = await withTransaction(userId, userRole, async (client) => {
@@ -121,21 +134,42 @@ export const getHistoryController = async (req: Request, res: Response): Promise
            AND j.status IN ('completed', 'failed')
          ORDER BY j.created_at DESC
          LIMIT $1`,
-        [limit]
+        [Math.min(limit * 4, 200)]
       );
       return rows;
     });
 
-    const history = rows.map((row: any) => ({
-      jobId: row.job_id,
-      sessionId: row.session_id ?? null,
-      title: row.instruction
+    // Collapse multi-turn follow-up jobs of the same session into one conversation entry
+    // (keeping the latest timestamp/output, and the opening prompt as the title).
+    const grouped = new Map<string, {
+      jobId: string;
+      sessionId: string | null;
+      title: string;
+      status: string;
+      createdAt: any;
+      renderedOutput: string | null;
+    }>();
+    for (const row of rows as any[]) {
+      const key = row.session_id ? String(row.session_id) : String(row.job_id);
+      const title = row.instruction
         ? String(row.instruction).replace(/\n[\s\S]*/g, "").slice(0, 120).trim()
-        : "Untitled analysis",
-      status: row.status,
-      createdAt: row.created_at,
-      renderedOutput: row.rendered_output ?? null,
-    }));
+        : "Untitled analysis";
+      const existing = grouped.get(key);
+      if (!existing) {
+        grouped.set(key, {
+          jobId: row.job_id,
+          sessionId: row.session_id ?? null,
+          title,
+          status: row.status,
+          createdAt: row.created_at,
+          renderedOutput: row.rendered_output ?? null,
+        });
+      } else if (title && title !== "Untitled analysis") {
+        // Older rows arrive later (ORDER BY created_at DESC), so updating title preserves the opening prompt.
+        existing.title = title;
+      }
+    }
+    const history = [...grouped.values()].slice(0, limit);
 
     res.json({ success: true, history });
   } catch (err: any) {

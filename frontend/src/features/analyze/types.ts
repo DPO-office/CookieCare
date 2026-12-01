@@ -23,12 +23,27 @@ export interface SavedDraft {
   draft_status?: string;
 }
 
+export type AnalysisTraceStepStatus = "running" | "done" | "warn";
+export type AnalysisTraceStepStage = "documents" | "lead" | "compliance" | "verifier" | "writer";
+
+export interface AnalysisTraceStep {
+  id: string;
+  label: string;
+  detail?: string;
+  status: AnalysisTraceStepStatus;
+  stage?: AnalysisTraceStepStage;
+  at: string;
+}
+
 export interface Message {
   sender: "user" | "gemini";
   text: string;
   sources?: Array<{ title: string; citation: string }>;
   loading?: boolean;
   streaming?: boolean;
+  traceSteps?: AnalysisTraceStep[];
+  durationMs?: number;
+  traceSummary?: string;
 }
 
 export interface InteractAnalyzeProps {
@@ -44,7 +59,8 @@ export interface InteractAnalyzeProps {
   onSelectDocument?: (doc: LegalDocument | null) => void;
 }
 
-export type AnswerStyle = "narrative" | "tabular";
+/** "auto": the answer's writer picks the format from the content; the other two are an explicit user choice. */
+export type AnswerStyle = "auto" | "narrative" | "tabular";
 export type AnalysisDepth = "deep" | "lite";
 
 /** Wire name for the API — same values as AnalysisDepth. */

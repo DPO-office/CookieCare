@@ -1,0 +1,197 @@
+import type { MastraModelConfig } from "@mastra/core/llm";
+import type { RuleCatalog } from "../catalog.js";
+import { runLeadAgent } from "../lead/run-lead-agent.js";
+import type { LeadResult } from "../lead/run-lead-agent.js";
+import type { LedgerEntry } from "../schemas/ledger.js";
+import type { TraceStep } from "../schemas/trace.js";
+import { makeTraceStep, upsertTraceStep } from "../schemas/trace.js";
+import type { AnalysisStore } from "../storage.js";
+import type { ModelCall } from "../utils/assess.js";
+import { buildDocument } from "../utils/build-document.js";
+
+/**
+ * The bridge between the existing Analyze screen and the lead agent. The screen keeps its request and result shapes
+ * (POST /api/analysis/run → job → { sessionId, renderedOutput, findings }); this turns one such request into one
+ * lead-agent turn. Selected only when ANALYSIS_ENGINE=mastra (see services/jobs/handlers/analysis-handler.ts).
+ */
+
+/** What the Analyze screen sends (modules/analysis/api/schema.ts). */
+export interface AnalysisTurnRequest {
+  instruction: string;
+  documentIds?: string[];
+  sessionId?: string;
+  documentRoles?: Record<string, "target" | "reference">;
+}
+
+/** One stored upload, as the files table holds it. */
+export interface StoredFile {
+  title: string;
+  mimeType: string | null;
+  /** The original upload, when kept. */
+  buffer: Buffer | null;
+  /** Text saved instead of a file (drafts, pasted text). */
+  text: string | null;
+}
+
+export interface AnalysisTurnServices {
+  store: AnalysisStore;
+  catalog: RuleCatalog;
+  leadModel: MastraModelConfig;
+  specialistModel: MastraModelConfig;
+  /** Presents every answer; omit to show the lead agent's own text. */
+  writerModel?: MastraModelConfig;
+  assessor: ModelCall;
+  /** Reads one upload the user may see; null when it does not exist or is not theirs. */
+  loadFile: (userId: string, fileId: string) => Promise<StoredFile | null>;
+  extract: (buffer: Buffer, mimeType: string) => Promise<{ text: string; pageBreaks?: number[];
+    links?: { url: string; page: number; anchorText: string }[] }>;
+}
+
+/** The job result the Analyze screen reads (frontend/src/features/analyze/api/analysisJobs.ts). */
+export interface AnalysisTurnResult {
+  status: "completed";
+  engine: "mastra";
+  sessionId: string;
+  renderedOutput: string;
+  findings: { findingId: string; kind: string; category: string; status: string; claim: string;
+    evidence: { quotedText: string }[] }[];
+  toolsCalled: string[];
+  runIds: string[];
+  check: LeadResult["check"];
+  writer: LeadResult["writer"];
+  traceSteps: TraceStep[];
+  durationMs: number;
+  traceSummary: string;
+}
+
+export interface AnalysisTurnHooks {
+  progress?: (percent: number, message: string) => void | Promise<void>;
+  /** Pieces of the answer while it is written (sent to the screen as live text). */
+  onToken?: (delta: string) => void;
+  /** Structured verified work steps shown in the live thinking timeline. */
+  onStep?: (step: TraceStep) => void;
+  abortSignal?: AbortSignal;
+}
+
+/** Progress lines shown under the chat while the agent works. */
+const TOOL_PROGRESS: Record<string, string> = {
+  documents_list: "Looking at the documents…", document_outline: "Reading the document outline…",
+  read_section: "Reading the document…", read_page: "Reading the document…", search_document: "Searching the document…",
+  find_phrases: "Searching the document…", read_definitions: "Reading the definitions…", follow_references: "Following cross-references…",
+  fetch_reference: "Fetching a linked document…", list_regimes: "Checking the knowledge base…", find_rules: "Searching the law…",
+  lookup_provision: "Reading the law…", verify_quote: "Checking quotes against the document…", ledger_query: "Reading earlier results…",
+  ledger_report: "Writing the report…", create_hypothetical: "Preparing the what-if version…", add_text_document: "Adding the pasted text…",
+  run_compliance_check: "Running the compliance check (this can take a few minutes)…",
+  continue_compliance_check: "Continuing the compliance check…",
+};
+
+export async function runAnalysisTurn(services: AnalysisTurnServices, userId: string, request: AnalysisTurnRequest,
+  hooks: AnalysisTurnHooks = {}): Promise<AnalysisTurnResult> {
+  const { store } = services;
+  const startedAt = Date.now();
+  const progress = hooks.progress ?? (() => {});
+  const abortSignal = hooks.abortSignal;
+  let preSteps: TraceStep[] = [];
+  const emitPreStep = (step: TraceStep) => {
+    preSteps = upsertTraceStep(preSteps, step);
+    hooks.onStep?.(step);
+  };
+  // A session id from the old engine, or one that is not this user's, starts a new conversation.
+  const sessionId = request.sessionId && await store.sessionOwner(request.sessionId) === userId
+    ? request.sessionId : await store.createSession(userId);
+
+  const existing = await store.listDocuments(sessionId);
+  const known = new Set(existing.map(d => d.id));
+  const newFileIds = (request.documentIds ?? []).filter(id => !known.has(id));
+  let order = existing.length;
+  if (newFileIds.length) {
+    await progress(15, "Reading documents…");
+    emitPreStep(makeTraceStep(
+      "docs-load",
+      newFileIds.length === 1 ? "Reading uploaded document" : `Reading ${newFileIds.length} uploaded documents`,
+      "running",
+      { stage: "documents", detail: "Extracting text, sections, pages, and links" },
+    ));
+    const loaded: { name: string; pages: number; links: number; warnings: string[] }[] = [];
+    for (const fileId of newFileIds) {
+      const file = await services.loadFile(userId, fileId);
+      if (!file) throw new Error(`Document not found: ${fileId}`);
+      const extracted = file.buffer && file.mimeType ? await services.extract(file.buffer, file.mimeType) : { text: file.text ?? "" };
+      const doc = buildDocument({ id: fileId, sessionId, name: file.title || fileId, order: ++order, text: extracted.text,
+        ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}) });
+      await store.saveDocument(doc);
+      known.add(fileId);
+      loaded.push({ name: doc.name, pages: doc.pageBreaks.length, links: (doc.links ?? []).length, warnings: doc.warnings });
+    }
+    const totalPages = loaded.reduce((n, d) => n + d.pages, 0);
+    const totalLinks = loaded.reduce((n, d) => n + d.links, 0);
+    const allWarnings = loaded.flatMap(d => d.warnings);
+    const detailParts = [
+      totalPages > 0 ? `${totalPages} ${totalPages === 1 ? "page" : "pages"}` : null,
+      totalLinks > 0 ? `${totalLinks} linked ${totalLinks === 1 ? "URL" : "URLs"} found` : null,
+      allWarnings.length ? allWarnings[0] : null,
+    ].filter((x): x is string => !!x);
+    emitPreStep(makeTraceStep(
+      "docs-load",
+      loaded.length === 1 ? `Read ${loaded[0]!.name}` : `Read ${loaded.length} documents`,
+      allWarnings.length ? "warn" : "done",
+      { stage: "documents", detail: detailParts.join(" · ") || "Indexed sections and clauses" },
+    ));
+  }
+
+  const names = new Map((await store.listDocuments(sessionId)).map(d => [d.id, d.name]));
+  const notes = Object.entries(request.documentRoles ?? {}).filter(([id, role]) => role === "reference" && names.has(id))
+    .map(([id]) => `${id} (${names.get(id)}) was marked by the user as a reference document (such as their playbook or template), ` +
+      "not a document to check.");
+
+  await progress(30, "Thinking…");
+  let lastMessage = "";
+  const result = await runLeadAgent({ store, catalog: services.catalog, leadModel: services.leadModel,
+    specialistModel: services.specialistModel, assessor: services.assessor,
+    startedAt,
+    initialTraceSteps: preSteps,
+    ...(hooks.onStep ? { onTrace: hooks.onStep } : {}),
+    onTool: tool => {
+      const message = TOOL_PROGRESS[tool];
+      if (message && message !== lastMessage) { lastMessage = message; void progress(50, message); }
+    },
+    ...(services.writerModel ? { writerModel: services.writerModel, onWriting: () => { void progress(85, "Writing the report…"); } } : {}),
+    ...(hooks.onToken ? { onToken: hooks.onToken } : {}),
+    ...(abortSignal ? { abortSignal } : {}) },
+  { actorId: userId, sessionId, message: request.instruction, notes });
+
+  const entries = result.runIds.length
+    ? (await store.listLedger(sessionId)).filter(e => result.runIds.includes(e.runId)) : [];
+  return { status: "completed", engine: "mastra", sessionId, renderedOutput: result.text, findings: entries.map(toFinding),
+    toolsCalled: result.toolsCalled, runIds: result.runIds, check: result.check, writer: result.writer,
+    traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary };
+}
+
+function toFinding(e: LedgerEntry): AnalysisTurnResult["findings"][number] {
+  return { findingId: e.id, kind: e.ruleSource, category: e.citationLabel, status: e.verdict, claim: e.reasoning,
+    evidence: e.elements.flatMap(el => el.quotes.map(q => ({ quotedText: q.text }))) };
+}
+
+/** The conversation of a session in the shape the screen restores from history (GET /api/analysis/session/:id). */
+export async function analysisSessionSnapshot(store: AnalysisStore, userId: string, sessionId: string) {
+  if (await store.sessionOwner(sessionId) !== userId) return null;
+  const messages = await store.listMessages(sessionId, 200);
+  const last = [...messages].reverse().find(m => m.role === "assistant");
+  return {
+    success: true,
+    sessionId,
+    findings: [],
+    renderedOutput: last?.text ?? "",
+    conversation: {
+      turns: messages.map(m => ({
+        role: m.role === "user" ? "user" as const : "model" as const,
+        text: m.text,
+        ...(m.meta ? {
+          traceSteps: m.meta.traceSteps,
+          durationMs: m.meta.durationMs,
+          traceSummary: m.meta.traceSummary,
+        } : {}),
+      })),
+    },
+  };
+}

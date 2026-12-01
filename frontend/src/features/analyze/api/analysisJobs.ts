@@ -1,4 +1,5 @@
 import { apiUrl } from "../../../config";
+import type { AnalysisTraceStep } from "../types";
 
 /** Mirrors backend UserQuestion from modules/analysis/pac/types. */
 export type AnalysisOpenQuestion = {
@@ -32,6 +33,9 @@ export type AnalysisJobResult = {
   openQuestions?: AnalysisOpenQuestion[];
   conversation?: unknown;
   critique?: unknown;
+  traceSteps?: AnalysisTraceStep[];
+  durationMs?: number;
+  traceSummary?: string;
 };
 
 export type AnalysisJobOutcome =
@@ -64,6 +68,7 @@ export type WaitForAnalysisJobOptions = {
   jobId: string;
   onProgress?: (message: string) => void;
   onToken?: (delta: string) => void;
+  onTraceStep?: (step: AnalysisTraceStep) => void;
 };
 
 export const ANALYSIS_MAX_DOCS = 10;
@@ -114,7 +119,7 @@ export function extractAnalysisReport(result: AnalysisJobResult | undefined): st
 export function waitForAnalysisJob(
   options: WaitForAnalysisJobOptions
 ): Promise<AnalysisJobOutcome> {
-  const { authToken, jobId, onProgress, onToken } = options;
+  const { authToken, jobId, onProgress, onToken, onTraceStep } = options;
 
   return new Promise((resolve) => {
     const eventSource = new EventSource(apiUrl(`/api/jobs/sse?token=${authToken}`));
@@ -138,6 +143,11 @@ export function waitForAnalysisJob(
       if (payload.event === "draft_token" && payload.jobId === jobId) {
         const delta = payload.delta || "";
         if (delta) onToken?.(delta);
+        return;
+      }
+
+      if (payload.event === "analysis_step" && payload.jobId === jobId && payload.step) {
+        onTraceStep?.(payload.step as AnalysisTraceStep);
         return;
       }
 

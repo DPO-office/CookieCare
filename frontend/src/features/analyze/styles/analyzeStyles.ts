@@ -1502,4 +1502,172 @@ export const ANALYZE_STYLES = `
   margin-left: 8px;
   flex-shrink: 0;
 }
+
+/* ── Collapsible Thinking / Work Steps disclosure ────────────────── */
+.analyze-thinking {
+  margin-bottom: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(16, 24, 40, 0.08);
+  background: #FAFBFD;
+  overflow: hidden;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+.analyze-thinking.is-running {
+  border-color: rgba(79, 91, 217, 0.22);
+  background: #F8FAFF;
+}
+.analyze-thinking:hover {
+  border-color: rgba(79, 91, 217, 0.24);
+}
+
+.analyze-thinking-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: #344054;
+  transition: background-color 140ms ease;
+}
+.analyze-thinking-trigger:disabled {
+  cursor: default;
+}
+.analyze-thinking-trigger:not(:disabled):hover {
+  background: rgba(79, 91, 217, 0.04);
+}
+
+.analyze-thinking-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.analyze-thinking-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #344054;
+  letter-spacing: -0.005em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analyze-thinking-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.analyze-thinking-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: #4F5BD9;
+  background: #EEF2FF;
+  border-radius: 9999px;
+  padding: 1px 8px;
+}
+
+.analyze-thinking-timer {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #667085;
+}
+
+.analyze-thinking-chevron {
+  width: 14px;
+  height: 14px;
+  color: #98A2B3;
+  transition: transform 170ms ease;
+}
+.analyze-thinking-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.analyze-thinking-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 14px 12px 14px;
+  border-top: 1px solid rgba(16, 24, 40, 0.06);
+  max-height: 260px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.analyze-thinking-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 6px 0;
+}
+.analyze-thinking-step:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 8.5px;
+  top: 23px;
+  bottom: -4px;
+  width: 1px;
+  background: rgba(16, 24, 40, 0.08);
+}
+
+.analyze-thinking-step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #FFFFFF;
+  border: 1px solid rgba(16, 24, 40, 0.08);
+  flex-shrink: 0;
+  margin-top: 1px;
+  position: relative;
+  z-index: 1;
+}
+.analyze-thinking-step.is-running .analyze-thinking-step-dot {
+  border-color: rgba(79, 91, 217, 0.3);
+  background: #EEF2FF;
+}
+.analyze-thinking-step.is-warn .analyze-thinking-step-dot {
+  border-color: rgba(217, 119, 6, 0.3);
+  background: #FFFBEB;
+}
+.analyze-thinking-step.is-done .analyze-thinking-step-dot {
+  border-color: rgba(22, 163, 74, 0.25);
+  background: #F0FDF4;
+}
+
+.analyze-thinking-step-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.analyze-thinking-step-label {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #1F2937;
+}
+.analyze-thinking-step.is-running .analyze-thinking-step-label {
+  color: #111827;
+}
+
+.analyze-thinking-step-detail {
+  margin: 2px 0 0 0;
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: #667085;
+}
+.analyze-thinking-step-detail.is-warn {
+  color: #92400E;
+}
 `;

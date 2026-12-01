@@ -28,19 +28,25 @@ export interface ReferenceDetection {
 const anyCase = (pattern: string) => pattern.replace(/[a-z]/gu, letter => `[${letter}${letter.toUpperCase()}]`);
 const UNIT_WORD = anyCase("(?:articles?|sections?|rules?|regulations?|chapters?|parts?|titles?|divisions?|schedules?|annex(?:es)?|appendix|appendices|recitals?)");
 const LEVEL_WORD = anyCase("(?:sub-?sections?|subdivisions?|paragraphs?|sub-?paragraphs?|clauses?|sub-?clauses?|points?|items?|indents?)");
-const UNIT_NUMBER = String.raw`(?:\d+(?:\.\d+)*[A-Za-z]{0,3}\b|[IVXLCDM]+\b)(?:\s*\(\s*[A-Za-z0-9]{1,6}\s*\))*`;
+const SUBPOINT_GROUP = String.raw`(?:\s*\(\s*[A-Za-z0-9]{1,6}\s*\))+`;
+const UNIT_BASE = String.raw`(?:\d+(?:\.\d+)*[A-Za-z]{0,3}\b|[IVXLCDM]+\b)`;
+const UNIT_NUMBER = String.raw`${UNIT_BASE}(?:\s*\(\s*[A-Za-z0-9]{1,6}\s*\))*`;
+const UNIT_WITH_SUB = String.raw`${UNIT_BASE}${SUBPOINT_GROUP}`;
 const LABEL = String.raw`(?:\(\s*[A-Za-z0-9]{1,6}\s*\)|\d+[A-Za-z]?\b)`;
 const SEPARATOR = String.raw`(?:\s*,\s*${anyCase("(?:and|or)")}\s+|\s*,\s*|\s+${anyCase("(?:and|or|to|through)")}\s+|\s*[-‐-―]\s*)`;
 const LEVEL_PART = String.raw`${LEVEL_WORD}\s+${LABEL}(?:${SEPARATOR}${LABEL})*`;
 const ORDINAL = anyCase("(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)");
+const ORDINAL_LEVEL = String.raw`(?:${anyCase("the")}\s+)?${ORDINAL}\s+${LEVEL_WORD}`;
 /**
- * Every citation shape the grammar reads, as one pattern: a chain of levels ("paragraph (2) of subdivision (m) of")
- * ending in a list or range of numbered units, "this <unit or level>", a bare list of levels, or a schedule by name.
+ * Every citation shape the grammar reads, as one pattern: a chain of levels ("paragraph (2) of subdivision (m) of",
+ * "the second subparagraph of") ending in a list or range of numbered units (including shared-anchor subpoint lists
+ * like "Article 22(1) and (4)"), "this <unit or level>", a bare list of levels, or a schedule by name.
  */
-const CITATION = new RegExp(String.raw`\b(?:${LEVEL_PART}\s+${anyCase("of")}\s+(?:${anyCase("the")}\s+)?)*(?:` +
-  String.raw`${UNIT_WORD}\s+${UNIT_NUMBER}(?:${SEPARATOR}${UNIT_NUMBER})*|${anyCase("this")}\s+(?:${UNIT_WORD}|${LEVEL_WORD})\b|` +
+const CITATION = new RegExp(String.raw`\b(?:(?:${LEVEL_PART}|${ORDINAL_LEVEL})\s+${anyCase("of")}\s+(?:${anyCase("the")}\s+)?)*(?:` +
+  String.raw`${UNIT_WORD}\s+(?:${UNIT_WITH_SUB}(?:${SEPARATOR}(?:${UNIT_NUMBER}|${SUBPOINT_GROUP}))*|${UNIT_NUMBER}(?:${SEPARATOR}${UNIT_NUMBER})*)|` +
+  String.raw`${anyCase("this")}\s+(?:${UNIT_WORD}|${LEVEL_WORD})\b|` +
   String.raw`${LEVEL_PART}|${ORDINAL}\s+${anyCase("(?:schedule|annex)")}\b|${anyCase("the")}\s+${anyCase("(?:schedule|annex)")}\b)`, "gu");
-const EXTERNAL = /\b(?:(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,8}\s+)?(?:Act|Code|Regulation|Directive|Convention)[,\s]+\d{4}(?:\/\d+)?|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,8}\s+(?:Act|Code|Regulation|Directive|Convention)(?:,?\s+\d{4})?|(?:Regulation|Directive)\s+\(EU\)\s+\d{4}\/\d+)\b/gu;
+const EXTERNAL = /\b(?:(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,8}\s+)?(?:Act|Code|Regulation|Directive|Convention)[,\s]+\d{4}(?:\/\d+)?|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,8}\s+(?:Act|Code|Regulation|Directive|Convention)(?:,?\s+\d{4})?|(?:Regulation|Directive|Decision)\s+(?:\([A-Z]{2,6}\)\s+)?(?:No\.?\s*)?\d{1,4}\/\d{1,4}(?:\/[A-Z]{2,6})?|(?:Act|Statute|Law|Ordinance|Code)\s+(?:No\.?\s*)?\d+\s+of\s+\d{4})\b/gu;
 
 const NAMED_KINDS: Array<DetectedReference["kind"]> = ["rule", "section", "article", "schedule", "chapter", "part",
   "title", "division", "annex"];

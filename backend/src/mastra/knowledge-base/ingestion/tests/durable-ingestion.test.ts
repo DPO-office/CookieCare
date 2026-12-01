@@ -59,7 +59,7 @@ async function fixture() {
   await db.exec("CREATE TABLE users (id VARCHAR(255) PRIMARY KEY, role VARCHAR(50), status VARCHAR(50))");
   await db.exec("INSERT INTO users VALUES ('alice','USER','APPROVED'), ('bob','USER','APPROVED')");
   const query = async (sql: string, params?: unknown[]) => {
-    if (sql.startsWith("-- Versioned KB schema") || sql.startsWith("CREATE TABLE kb_upload_intents") || sql.startsWith("-- Legal identity") || sql.startsWith("-- One durable queue") || (sql.startsWith("-- Additive relation vocabulary") || sql.startsWith("-- Keep the persisted relation vocabulary") || sql.startsWith("-- Review candidate sets") || sql.startsWith("-- Baseline locks") || sql.startsWith("-- Provision kinds") || sql.startsWith("-- Review flags per review set"))) {
+    if (sql.startsWith("-- Versioned KB schema") || sql.startsWith("CREATE TABLE kb_upload_intents") || sql.startsWith("-- Legal identity") || sql.startsWith("-- One durable queue") || (sql.startsWith("-- Additive relation vocabulary") || sql.startsWith("-- Keep the persisted relation vocabulary") || sql.startsWith("-- Review candidate sets") || sql.startsWith("-- Baseline locks") || sql.startsWith("-- Provision kinds") || sql.startsWith("-- Review flags per review set") || sql.startsWith("-- Persisted graph edges") || sql.startsWith("-- Search index metadata"))) {
       await db.exec(sql);
       return { rows: [], rowCount: 0 };
     }

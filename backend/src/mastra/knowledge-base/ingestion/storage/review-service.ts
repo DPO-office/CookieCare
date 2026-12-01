@@ -41,17 +41,37 @@ export class KbReviewService {
   }
 
   /** One decision applied to many exact provision revisions; all or nothing. */
-  async submitProvisions(actorId: string, raw: SubmitBulkProvisionReview): Promise<{ count: number; reviewedAt: string }> {
+  async submitProvisions(actorId: string, raw: SubmitBulkProvisionReview): Promise<{
+    count: number; reviewedAt: string; reviews: Array<{ id: string; targetId: string; reviewedAt: string }>;
+  }> {
+    return this.submitMany(actorId, "provision", raw);
+  }
+
+  /** One decision for every edge read from one mention (a range citation is one edge per target). */
+  async submitRelations(actorId: string, raw: SubmitBulkProvisionReview): Promise<{
+    count: number; reviewedAt: string; reviews: Array<{ id: string; targetId: string; reviewedAt: string }>;
+  }> {
+    return this.submitMany(actorId, "relation", raw);
+  }
+
+  private async submitMany(actorId: string, targetKind: "provision" | "relation",
+    raw: SubmitBulkProvisionReview): Promise<{
+    count: number; reviewedAt: string; reviews: Array<{ id: string; targetId: string; reviewedAt: string }>;
+  }> {
     const input = BulkInput.parse(raw);
     return this.transaction(async client => {
       const user = await approvedUser(client, actorId);
+      const verifiedVersions = new Set<string>();
+      const reviews: Array<{ id: string; targetId: string; reviewedAt: string }> = [];
       let reviewedAt = new Date().toISOString();
       for (const item of input.items) {
-        reviewedAt = (await this.record(client, actorId, user, { targetKind: "provision", targetId: item.targetId,
+        const res = await this.record(client, actorId, user, { targetKind, targetId: item.targetId,
           revision: item.revision, revisionHash: item.revisionHash, decision: input.decision,
-          reason: input.reason })).reviewedAt;
+          reason: input.reason }, verifiedVersions);
+        reviewedAt = res.reviewedAt;
+        reviews.push({ id: res.id, targetId: item.targetId, reviewedAt: res.reviewedAt });
       }
-      return { count: input.items.length, reviewedAt };
+      return { count: input.items.length, reviewedAt, reviews };
     });
   }
 
@@ -69,17 +89,20 @@ export class KbReviewService {
   }
 
   private async record(client: PoolClient, actorId: string, user: UserRow,
-    input: SubmitReview): Promise<{ id: string; reviewedAt: string }> {
+    input: SubmitReview, verifiedVersions?: Set<string>): Promise<{ id: string; reviewedAt: string }> {
     const row = await this.targetRow(client, input);
     if (!row || Number(row.revision) !== input.revision || row.content_hash !== input.revisionHash) {
       throw new Error("Review target is stale or its exact content hash does not match");
     }
-    const source = await client.query<SourceRow>(`
-      SELECT s.* FROM kb_sources s JOIN kb_source_versions v ON v.source_id = s.id
-      WHERE v.id = $1`, [row.source_version_id]);
-    if (!source.rows[0]) throw new KbAccessDeniedError();
-    await requireSourcePermission(client, actorId, source.rows[0], "review", user);
-    await assertVersionUnlocked(client, row.source_version_id);
+    if (!verifiedVersions?.has(row.source_version_id)) {
+      const source = await client.query<SourceRow>(`
+        SELECT s.* FROM kb_sources s JOIN kb_source_versions v ON v.source_id = s.id
+        WHERE v.id = $1`, [row.source_version_id]);
+      if (!source.rows[0]) throw new KbAccessDeniedError();
+      await requireSourcePermission(client, actorId, source.rows[0], "review", user);
+      await assertVersionUnlocked(client, row.source_version_id);
+      verifiedVersions?.add(row.source_version_id);
+    }
     const id = randomUUID();
     const reviewedAt = new Date().toISOString();
     if (input.targetKind === "relation") {

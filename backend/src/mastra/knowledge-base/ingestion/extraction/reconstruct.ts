@@ -9,7 +9,7 @@ import type { ReferenceDetection } from "./reference-detection.js";
 import { collectDefinitions, definitionApplies, termInflections, type DefinitionScopeClaim } from "./definitions.js";
 import { citationKey, externalInstrumentForMention, namesOwnInstrument } from "./citation-expression.js";
 import { citationsIn } from "./reference-detection.js";
-import { documentLevels, parseCitation, resolveCitation, sameComponent, type ResolvedTarget } from "./citation-grammar.js";
+import { documentLevels, parseCitation, printedIdentity, resolveCitation, sameComponent, type ResolvedTarget } from "./citation-grammar.js";
 import { flagReview, type ReviewFlag } from "./review-flags.js";
 
 export type RelationshipType =
@@ -190,31 +190,91 @@ function finalizeReferences(map: SourceMap, candidate: CandidateStructure, detec
     ...nonSubstantiveIntervals,
   ]);
   for (const gap of unresolvedText) warnings.push(`Unclassified source text at ${gap.start}-${gap.end}`);
+  const presentKinds = new Set<string>();
+  for (const provision of provisions) {
+    if (provision.kind) presentKinds.add(provision.kind.toLowerCase());
+    const identityKind = printedIdentity(provision).kind;
+    if (identityKind) presentKinds.add(identityKind.toLowerCase());
+  }
+  /** True when a phrase names this whole instrument (e.g. "this Regulation" in an Article-based law, never a clause). */
+  const isWholeInstrumentSelfCitation = (text: string): boolean => {
+    if (!namesOwnInstrument(text, ownNames)) return false;
+    const parsed = parseCitation(text);
+    if (!parsed || parsed.ranges.length || !parsed.targets.length) return true;
+    return parsed.targets.every(t =>
+      !!t.anchor && "self" in t.anchor && !t.path.length && !presentKinds.has(t.anchor.self.toLowerCase()));
+  };
+  const ownerHeadingName = (provision: DraftProvision): string => {
+    const id = printedIdentity(provision);
+    return id.kind ? `${id.kind} ${id.label}`.trim() : id.label;
+  };
   const relationships: DraftRelationship[] = [];
   const addRelationship = (occurrence: { id: string; start: number; end: number; exactMention: string;
     targetHint?: string | null; externalInstrumentHint?: string | null }, detectedBy: "model" | "source_detector",
     directTargetIds: string[] = [], resolutionStatus?: string, unresolvedTargets: string[] = []) => {
     if (isRangePurelyNonSubstantive(map, occurrence.start, occurrence.end) || inFurniture(occurrence.start, occurrence.end)) return;
-    // The instrument named as a whole ("This Act may be called the ... Act, 2023") is not a link to any provision.
-    const ownInstrument = !occurrence.id.startsWith("def:") && namesOwnInstrument(occurrence.exactMention, ownNames) ||
-      (!!occurrence.externalInstrumentHint && namesOwnInstrument(occurrence.externalInstrumentHint, ownNames));
-    if (ownInstrument && !citationsIn(occurrence.exactMention).length) return;
-    const owner = containingProvision(occurrence.start, occurrence.end, provisions);
-    // Words that open a provision and name it ("Section 5", "THE SCHEDULE") are its heading, not a mention of it.
-    const opensOwner = owner && occurrence.start === (owner.textPieces?.[0]?.start ?? owner.start);
-    if (opensOwner && citationKey(occurrence.exactMention) === citationKey(owner.canonicalCitation ?? "")) return;
-    const instrument = (ownInstrument ? null : occurrence.externalInstrumentHint) ??
+    const externalHintIsOwn = Boolean(occurrence.externalInstrumentHint && namesOwnInstrument(occurrence.externalInstrumentHint, ownNames));
+    const instrument = (!externalHintIsOwn ? occurrence.externalInstrumentHint : null) ??
       externalInstrumentForMention(map.text, occurrence.start, occurrence.end, ownNames);
-    const external = (resolutionStatus === "external" && !ownInstrument) || !!instrument;
+    const ownInstrument = !occurrence.id.startsWith("def:") && (namesOwnInstrument(occurrence.exactMention, ownNames) || externalHintIsOwn);
+    const external = (resolutionStatus === "external" && (!ownInstrument || !!instrument)) || !!instrument;
+    // The instrument named as a whole ("This Act may be called...", "this Regulation" in an Article-based law)
+    // is not a link to any provision, unless it also names an external law or an internal clause.
+    if (!external && ownInstrument) {
+      const internalCitations = citationsIn(occurrence.exactMention).filter(c => !isWholeInstrumentSelfCitation(c.text));
+      if (!internalCitations.length) return;
+    }
+    const owner = containingProvision(occurrence.start, occurrence.end, provisions);
+    // Words that open a provision and name it ("Section 3", "CHAPTER I", "THE SCHEDULE") are its heading, not a link —
+    // even when other chapters contain a section with the same number.
+    const ownerStart = owner ? (owner.textPieces?.[0]?.start ?? owner.start) : -1;
+    const opensOwner = Boolean(owner && occurrence.start >= ownerStart && !map.text.slice(ownerStart, occurrence.start).trim());
+    if (opensOwner && owner && (
+      citationKey(occurrence.exactMention) === citationKey(owner.canonicalCitation ?? "") ||
+      sameComponent(occurrence.exactMention, ownerHeadingName(owner)) ||
+      sameComponent(occurrence.exactMention, owner.address?.at(-1) ?? "")
+    )) return;
     // The structure model resolved this mention against the whole instrument, ranges expanded.
-    // Its address targets are identity lookups and win over citation parsing.
+    // Its address targets are identity lookups and win over citation parsing; if any target in a range or list
+    // failed address lookup (e.g. a cross-section range with the wrong section prefix), resolve the missing
+    // items with the citation grammar before falling back to an unresolved edge.
     if (detectedBy === "model" && !external && directTargetIds.length) {
       if (!owner) warnings.push(`Reference needs review: ${occurrence.exactMention} at ${occurrence.start}`);
       const mapped = directTargetIds.map(id => bySegment.get(id));
       // A self-target stays: its edge is flagged, so a reviewer sees it rather than losing the mention.
-      const targetIds = [...new Set(mapped.filter((id): id is string => !!id))];
-      // List members that match no provision become one edge without a target, so the gap is reviewed.
-      const missing = [...unresolvedTargets, ...(mapped.some(id => !id) ? ["a target segment that was not kept"] : [])];
+      const targetIdSet = new Set(mapped.filter((id): id is string => !!id));
+      const remainingUnresolved: string[] = [];
+      for (const unresolved of unresolvedTargets) {
+        // An unresolved address path like "Chapter III / Section 4 / Article 12" names its leaf citation ("Article 12").
+        const leaf = unresolved.split("/").at(-1)?.trim() ?? unresolved;
+        const parsedLeaf = parseCitation(leaf) ?? parseCitation(unresolved);
+        const leafTargets = parsedLeaf ? resolveCitation(parsedLeaf, owner, provisions, levels.depths) : [];
+        const resolvedIds = leafTargets.flatMap(t => t.ids);
+        if (resolvedIds.length === 1 && (!leafTargets[0]?.range || leafTargets[0].range.complete)) {
+          targetIdSet.add(resolvedIds[0]!);
+        } else {
+          remainingUnresolved.push(unresolved);
+        }
+      }
+      // If any unresolved items remain (e.g. partial range expansion), also check the mention's full grammar reading:
+      // when every grammar reading is complete and resolves cleanly, merge those targets and drop resolved misses.
+      if (remainingUnresolved.length) {
+        const directParsed = isWholeInstrumentSelfCitation(occurrence.exactMention) ? null : parseCitation(occurrence.exactMention);
+        const parsedList = directParsed
+          ? [directParsed]
+          : citationsIn(occurrence.exactMention)
+            .filter(found => !isWholeInstrumentSelfCitation(found.text))
+            .map(found => parseCitation(found.text))
+            .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const grammarReadings = parsedList.flatMap(item => resolveCitation(item, owner, provisions, levels.depths));
+        if (grammarReadings.length && grammarReadings.every(rd => rd.ids.length > 0 && (!rd.range || rd.range.complete))) {
+          for (const rd of grammarReadings) for (const id of rd.ids) targetIdSet.add(id);
+          remainingUnresolved.length = 0;
+        }
+      }
+      const targetIds = [...targetIdSet];
+      // List members that still match no provision become one edge without a target, so the gap is reviewed.
+      const missing = [...remainingUnresolved, ...(mapped.some(id => !id) ? ["a target segment that was not kept"] : [])];
       if (missing.length || !targetIds.length) relationships.push({
         id: hashRevision({ sourceVersionId, start: occurrence.start, end: occurrence.end,
           sourceProvisionId: owner?.id ?? null, unresolvedTargets: missing }),
@@ -257,17 +317,24 @@ function finalizeReferences(map: SourceMap, candidate: CandidateStructure, detec
         occurrence.id.startsWith("def:") ? "defined_term" : "explicit_reference", statusOf(ids));
       return;
     }
-    // Every other mention is read by the citation grammar and resolved by walking the provision tree. A mention
-    // the grammar cannot read only matches a provision whose citation is the same words.
-    // "section 3 of the Digital Personal Data Protection Act, 2023" is section 3 of this instrument.
-    const parsed = parseCitation(occurrence.exactMention) ??
-      (ownInstrument ? parseCitation(citationsIn(occurrence.exactMention)[0]?.text ?? "") : null);
-    const readings: ResolvedTarget[] = parsed ? resolveCitation(parsed, owner, provisions, levels.depths) :
-      [{ hint: occurrence.exactMention, relative: false, ids: provisions.filter(provision =>
+    // Every other mention is read by the citation grammar and resolved by walking the provision tree. When the
+    // structure model wrapped a citation inside a longer descriptive phrase ("the information referred to in
+    // Articles 13 and 14", "section 3 of the Act"), extract every embedded citation inside the phrase.
+    const directParsed = isWholeInstrumentSelfCitation(occurrence.exactMention) ? null : parseCitation(occurrence.exactMention);
+    const parsedList = directParsed
+      ? [directParsed]
+      : citationsIn(occurrence.exactMention)
+        .filter(found => !isWholeInstrumentSelfCitation(found.text))
+        .map(found => parseCitation(found.text))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    const readings: ResolvedTarget[] = parsedList.length
+      ? parsedList.flatMap(item => resolveCitation(item, owner, provisions, levels.depths))
+      : [{ hint: occurrence.exactMention, relative: false, ids: provisions.filter(provision =>
         citationKey(provision.canonicalCitation ?? "") === citationKey(occurrence.exactMention)).map(provision => provision.id) }];
     // A provision's own name printed inside it ("THE SCHEDULE" above its table) is its heading, not a citation.
     const ownName = (reading: ResolvedTarget) => owner && reading.ids.length === 1 && reading.ids[0] === owner.id &&
-      sameComponent(occurrence.exactMention, owner.address?.at(-1) ?? owner.canonicalCitation ?? "");
+      (sameComponent(occurrence.exactMention, ownerHeadingName(owner)) ||
+        sameComponent(occurrence.exactMention, owner.address?.at(-1) ?? owner.canonicalCitation ?? ""));
     for (const reading of readings) if (!ownName(reading)) edge(reading,
       reading.range ? "range_reference" : reading.relative ? "explicit_relative_reference" : "explicit_reference",
       reading.range ? (owner && reading.range.complete && reading.ids.length ? "proposed" : "unresolved") : statusOf(reading.ids));

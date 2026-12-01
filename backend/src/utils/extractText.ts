@@ -29,7 +29,14 @@ export interface ExtractionResult {
    * pageBreaks[0] === 0 always. Only populated for PDF inputs.
    */
   pageBreaks?: number[];
+  /**
+   * Hyperlinks in the file (PDF link annotations), with the page and the words under the link. A link can exist only
+   * as an annotation, with no URL printed in the text. Only populated for PDF inputs.
+   */
+  links?: ExtractedLink[];
 }
+
+export interface ExtractedLink { url: string; page: number; anchorText: string }
 
 /** pdf-parse-fork validity canary — text is discarded; pdfjs-dist supplies the extract. */
 async function extractPdfWithPdfParse(buffer: Buffer): Promise<void> {
@@ -140,6 +147,7 @@ async function extractPdfWithPdfJs(buffer: Buffer): Promise<ExtractionResult> {
   const doc = await loadingTask.promise;
 
   const rawPageTexts: string[] = [];
+  const links: ExtractedLink[] = [];
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const content = await page.getTextContent();
@@ -151,6 +159,7 @@ async function extractPdfWithPdfJs(buffer: Buffer): Promise<ExtractionResult> {
 
     const pageText = assemblePageTwoPass(textItems.map(toPdfTextItem));
     rawPageTexts.push(pageText);
+    links.push(...await pageLinks(page, textItems, i));
   }
 
   // Apply cross-page marker stitch before joining pages
@@ -163,7 +172,25 @@ async function extractPdfWithPdfJs(buffer: Buffer): Promise<ExtractionResult> {
     pageBreaks.push(cumulative);
   }
 
-  return { text: pageTexts.join("\n"), pageBreaks };
+  return { text: pageTexts.join("\n"), pageBreaks, links };
+}
+
+/** Link annotations on one page, each with the text items its rectangle covers. Never fails the extraction. */
+async function pageLinks(page: any, textItems: any[], pageNumber: number): Promise<ExtractedLink[]> {
+  let annotations: any[];
+  try { annotations = await page.getAnnotations(); } catch { return []; }
+  const out: ExtractedLink[] = [];
+  for (const a of annotations) {
+    const url = typeof a?.url === "string" ? a.url : typeof a?.unsafeUrl === "string" ? a.unsafeUrl : null;
+    if (a?.subtype !== "Link" || !url || !Array.isArray(a.rect)) continue;
+    const [x1, y1, x2, y2] = a.rect as number[];
+    const anchorText = textItems.filter(item => {
+      const x = item.transform?.[4] ?? 0, y = item.transform?.[5] ?? 0;
+      return x >= Math.min(x1, x2) - 2 && x <= Math.max(x1, x2) + 2 && y >= Math.min(y1, y2) - 3 && y <= Math.max(y1, y2) + 3;
+    }).map(item => String(item.str)).join(" ").replace(/\s+/g, " ").trim();
+    if (!out.some(l => l.url === url && l.anchorText === anchorText)) out.push({ url, page: pageNumber, anchorText });
+  }
+  return out;
 }
 
 function decodeHtmlEntities(text: string): string {

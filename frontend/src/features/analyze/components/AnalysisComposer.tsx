@@ -227,6 +227,7 @@ export function AnalysisComposer({
           <SettingDropdown
             label="Output"
             options={[
+              { value: "auto",      label: "Auto"      },
               { value: "narrative", label: "Narrative" },
               { value: "tabular",   label: "Tabular"   },
             ]}

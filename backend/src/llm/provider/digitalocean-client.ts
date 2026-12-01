@@ -1,5 +1,13 @@
 /** DigitalOcean serverless inference uses an OpenAI-compatible chat endpoint. */
 export const DO_CHAT_URL = "https://inference.do-ai.run/v1/chat/completions";
+/** OpenAI-compatible embeddings on the same key, e.g. qwen3-embedding-0.6b. */
+export const DO_EMBEDDINGS_URL = "https://inference.do-ai.run/v1/embeddings";
+
+export interface DoEmbedResult {
+  /** One vector per input, in input order. */
+  vectors: number[][];
+  usage: { inputTokens: number | null } | null;
+}
 
 export interface DoChatRequest {
   model: string;
@@ -125,6 +133,58 @@ export class DigitalOceanInferenceClient {
           const detail = (err as { cause?: { message?: string } })?.cause?.message ?? (err instanceof Error ? err.message : String(err));
           process.stdout.write(`      ⚠ DigitalOcean request transient error (${detail}); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
           await new Promise(resolve => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
+  /** Embeds a batch; retries rate limits and transient failures, and throws rather than returning gaps. */
+  async embed(input: { model: string; texts: string[]; dimensions?: number; signal?: AbortSignal;
+    timeoutMs?: number }): Promise<DoEmbedResult> {
+    if (!this.apiKey?.trim()) throw new Error("DO_MODEL_ACCESS_KEY is required for DigitalOcean inference");
+    if (!input.model.trim()) throw new Error("DigitalOcean embedding model ID is required");
+    if (!input.texts.length) return { vectors: [], usage: null };
+    const maxRetries = process.env.DO_INFERENCE_MAX_RETRIES ? Number(process.env.DO_INFERENCE_MAX_RETRIES) : 6;
+    const body = JSON.stringify({ model: input.model, input: input.texts,
+      ...(input.dimensions ? { dimensions: input.dimensions } : {}) });
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const deadline = AbortSignal.timeout(input.timeoutMs ?? 120_000);
+        const response = await this.fetcher(DO_EMBEDDINGS_URL, { method: "POST",
+          headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json" }, body,
+          signal: input.signal ? AbortSignal.any([input.signal, deadline]) : deadline });
+        if (!response.ok) {
+          if ([429, 500, 502, 503, 504, 529].includes(response.status) && attempt < maxRetries) {
+            const retryAfter = Number(response.headers.get("retry-after"));
+            await new Promise(resolve => setTimeout(resolve, retryAfter > 0
+              ? Math.min(retryAfter * 1000, 60_000) : Math.min(attempt * 2000, 30_000)));
+            continue;
+          }
+          throw new Error(`DigitalOcean embeddings failed with HTTP ${response.status}`);
+        }
+        const raw = await response.json() as { data?: Array<{ index?: number; embedding?: unknown }>;
+          usage?: { prompt_tokens?: unknown } };
+        const vectors: number[][] = new Array(input.texts.length);
+        for (const [position, item] of (raw.data ?? []).entries()) {
+          const index = typeof item.index === "number" ? item.index : position;
+          if (Array.isArray(item.embedding) && index >= 0 && index < vectors.length) vectors[index] = item.embedding as number[];
+        }
+        if (vectors.some(vector => !vector) || vectors.length !== input.texts.length || (raw.data ?? []).length !== input.texts.length) {
+          throw new Error("DigitalOcean embeddings returned an incomplete batch");
+        }
+        const tokens = raw.usage?.prompt_tokens;
+        return { vectors, usage: { inputTokens: typeof tokens === "number" ? tokens : null } };
+      } catch (err: unknown) {
+        lastError = err;
+        if (input.signal?.aborted) throw err;
+        const transient = err instanceof TypeError || (err instanceof Error && (err.name === "TimeoutError" ||
+          /fetch failed|ECONNRESET|ETIMEDOUT|undici/.test(err.message)));
+        if (transient && attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(attempt * 2000, 30_000)));
           continue;
         }
         throw err;

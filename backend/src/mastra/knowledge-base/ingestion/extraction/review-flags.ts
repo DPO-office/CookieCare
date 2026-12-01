@@ -116,9 +116,11 @@ function relationshipFlags(relation: DraftRelationship, text: string, siblings: 
   }
   const after = text.slice(relation.end, relation.end + 80);
   const list = LIST.exec(after);
-  // A list item another edge already covers is fine; a chain always means this mention is only a fragment.
+  // A list item another edge already covers (either starting after this mention or enclosing the full list) is fine;
+  // a chain always means this mention is only a fragment.
   const listCovered = list && siblings.some(other => other !== relation &&
-    other.start >= relation.end && other.start <= relation.end + list[0].length);
+    ((other.start >= relation.end && other.start <= relation.end + list[0].length) ||
+     (other.start <= relation.start && other.end >= relation.end + list[0].length)));
   if ((CHAIN.test(after) && !chainAgrees(relation, text, provisions)) || (list && !listCovered)) add("partial_citation", "blocking",
     `The citation continues after "${relation.exactMention}" ("${after.slice(0, 40).trim()}…"), so its target may be wrong or incomplete`);
   const effect = effectSummary(relation, provisions);

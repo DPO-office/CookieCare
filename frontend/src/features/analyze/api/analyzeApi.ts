@@ -6,6 +6,7 @@
  */
 
 import { apiUrl } from "../../../config";
+import type { AnalysisTraceStep } from "../types";
 
 /**
  * Create a new folder in the document vault.
@@ -68,6 +69,9 @@ export interface AnalysisSessionSnapshot {
     turns?: Array<{
       role: "user" | "model";
       text: string;
+      traceSteps?: AnalysisTraceStep[];
+      durationMs?: number;
+      traceSummary?: string;
     }>;
   };
 }

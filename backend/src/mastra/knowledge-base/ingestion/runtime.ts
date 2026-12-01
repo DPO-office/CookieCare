@@ -11,6 +11,9 @@ import { KbUploadService } from "./storage/upload-service.js";
 import { migrateKnowledgeBase } from "./storage/migrate.js";
 import { createProcessIngestionWorkflow } from "./workflows/process-ingestion-workflow.js";
 import { createPrepareSourceWorkflow } from "./workflows/prepare-source-workflow.js";
+import { createPublishApprovedWorkflow } from "./workflows/publish-approved-workflow.js";
+import { PostgresPublicationGateway } from "./storage/publication-store.js";
+import { DigitalOceanEmbeddingProvider } from "./publication/do-embedding-adapter.js";
 
 /** Run the durable KB queue in the API process when Spaces is configured. */
 export async function startKnowledgeBaseWorker(pool: Pool): Promise<void> {
@@ -26,13 +29,17 @@ export async function startKnowledgeBaseWorker(pool: Pool): Promise<void> {
   const prepare = createPrepareSourceWorkflow(() => ({ pool, objects, jobs,
     artifacts, extractor: new DoclingPdfExtractor(),
     providerFactory: createAuthorizedProductionStructureProvider }));
+  const embedding = new DigitalOceanEmbeddingProvider();
+  const gateway = new PostgresPublicationGateway(pool);
+  const publish = createPublishApprovedWorkflow(() => ({ pool, jobs, artifacts, embedding, gateway }));
   const mastra = new Mastra({
     storage: new PostgresStore({ id: "cookiecare-kb-worker", connectionString: process.env.DATABASE_URL }),
-    workflows: { processIngestionWorkflow: intake, prepareSourceWorkflow: prepare },
+    workflows: { processIngestionWorkflow: intake, prepareSourceWorkflow: prepare, publishApprovedWorkflow: publish },
   });
   const worker = new KbIngestionWorker(jobs, {
     intake: mastra.getWorkflow("processIngestionWorkflow"),
     prepare_source: mastra.getWorkflow("prepareSourceWorkflow"),
+    publish_approved: mastra.getWorkflow("publishApprovedWorkflow"),
   }, Number(process.env.KB_WORKER_CONCURRENCY ?? 2));
   const controller = new AbortController();
   await uploads.reconcile();

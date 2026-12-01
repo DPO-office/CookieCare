@@ -1,5 +1,5 @@
 import { useRef, useState, startTransition } from "react";
-import { CustomFolder, SavedDraft, Message, AnswerStyle, AnalysisDepth } from "../types";
+import { CustomFolder, SavedDraft, Message, AnswerStyle, AnalysisDepth, type AnalysisTraceStep } from "../types";
 import { collectAnalysisDocumentIds } from "../documentSelection";
 import type { EphemeralFile } from "./useAnalyzeData";
 import { createStreamingStore, type StreamingStore } from "../streamingStore";
@@ -23,14 +23,18 @@ function buildInstruction(
   prompt: string,
   answerStyle: AnswerStyle
 ): string {
+  // "auto" adds nothing: the format is then chosen from the content. A picked format is the user's explicit choice.
   const extras: string[] = [];
   if (answerStyle === "tabular") {
     extras.push("Present findings as a table.");
-  } else {
+  } else if (answerStyle === "narrative") {
     extras.push("Present the response in narrative form without tables.");
   }
   return [prompt.trim(), ...extras].join("\n\n");
 }
+
+/** The API knows only the explicit choices. */
+const wireAnswerStyle = (style: AnswerStyle) => (style === "auto" ? undefined : style);
 
 export function useAnalysis(authToken: string) {
   const [viewMode, setViewMode] = useState<"form" | "report">("form");
@@ -43,12 +47,35 @@ export function useAnalysis(authToken: string) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [openQuestions, setOpenQuestions] = useState<AnalysisOpenQuestion[]>([]);
   const [askResolved, setAskResolved] = useState(false);
+  const [activeTraceSteps, setActiveTraceSteps] = useState<AnalysisTraceStep[]>([]);
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
 
   const runContextRef = useRef<RunContext | null>(null);
   const streamBufferRef = useRef("");
   const streamingStoreRef = useRef<StreamingStore>(createStreamingStore());
   const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingProgressRef = useRef("");
+  const activeTraceStepsRef = useRef<AnalysisTraceStep[]>([]);
+  const turnStartedAtRef = useRef<number | null>(null);
+
+  const upsertTraceStep = (step: AnalysisTraceStep) => {
+    const prev = activeTraceStepsRef.current;
+    const idx = prev.findIndex((s) => s.id === step.id);
+    const next = idx < 0 ? [...prev, step] : prev.map((s, i) => (i === idx ? { ...s, ...step } : s));
+    activeTraceStepsRef.current = next;
+    setActiveTraceSteps(next);
+  };
+
+  const resetTraceSteps = (startTimer: boolean) => {
+    activeTraceStepsRef.current = [];
+    setActiveTraceSteps([]);
+    const now = startTimer ? Date.now() : null;
+    turnStartedAtRef.current = now;
+    setTurnStartedAt(now);
+  };
+
+  const finalizedLiveSteps = (): AnalysisTraceStep[] =>
+    activeTraceStepsRef.current.map((s) => (s.status === "running" ? { ...s, status: "done" } : s));
 
   const cancelProgressFlush = () => {
     if (progressTimerRef.current != null) {
@@ -104,7 +131,11 @@ export function useAnalysis(authToken: string) {
   };
 
   const applyOutcome = (outcome: AnalysisJobOutcome, userText: string): boolean => {
+    const elapsedMs = turnStartedAtRef.current ? Math.max(0, Date.now() - turnStartedAtRef.current) : undefined;
+
     if (outcome.kind === "failed") {
+      const liveSteps = finalizedLiveSteps();
+      resetTraceSteps(false);
       setAnalysisError(outcome.error);
       setChatMessages((prev) =>
         prev.map((m) =>
@@ -113,6 +144,8 @@ export function useAnalysis(authToken: string) {
                 ...m,
                 streaming: false,
                 text: m.text || streamBufferRef.current || "Analysis failed. Please try again.",
+                ...(liveSteps.length ? { traceSteps: liveSteps } : {}),
+                ...(elapsedMs != null ? { durationMs: elapsedMs } : {}),
               }
             : m
         )
@@ -121,6 +154,7 @@ export function useAnalysis(authToken: string) {
     }
 
     if (outcome.kind === "needs_input") {
+      resetTraceSteps(false);
       setSessionId(outcome.sessionId || null);
       setOpenQuestions(outcome.openQuestions);
       setAskResolved(false);
@@ -140,6 +174,12 @@ export function useAnalysis(authToken: string) {
         : outcome.kind === "success" && outcome.report.trim()
           ? outcome.report
           : streamBufferRef.current || "Analysis completed with no report generated.";
+    const serverSteps = outcome.result?.traceSteps;
+    const finalTraceSteps =
+      Array.isArray(serverSteps) && serverSteps.length > 0 ? serverSteps : finalizedLiveSteps();
+    const finalDurationMs = outcome.result?.durationMs ?? elapsedMs;
+    const finalTraceSummary = outcome.result?.traceSummary;
+    resetTraceSteps(false);
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
     cancelProgressFlush();
@@ -151,6 +191,14 @@ export function useAnalysis(authToken: string) {
     );
     setOpenQuestions([]);
     setAskResolved(false);
+    const assistantMsg: Message = {
+      sender: "gemini",
+      text: finalText,
+      streaming: false,
+      ...(finalTraceSteps.length ? { traceSteps: finalTraceSteps } : {}),
+      ...(finalDurationMs != null ? { durationMs: finalDurationMs } : {}),
+      ...(finalTraceSummary ? { traceSummary: finalTraceSummary } : {}),
+    };
     startTransition(() => {
       setChatMessages((prev) => {
         const withoutLoading = prev.filter((m) => !m.loading);
@@ -163,10 +211,10 @@ export function useAnalysis(authToken: string) {
         const realIdx = streamIdx === -1 ? -1 : next.length - 1 - streamIdx;
         if (realIdx >= 0) {
           const updated = [...next];
-          updated[realIdx] = { sender: "gemini", text: finalText, streaming: false };
+          updated[realIdx] = assistantMsg;
           return updated;
         }
-        return [...next, { sender: "gemini", text: finalText }];
+        return [...next, assistantMsg];
       });
     });
     setViewMode("report");
@@ -185,10 +233,6 @@ export function useAnalysis(authToken: string) {
   ) => {
     const { documentIds, firstTitle } = collectAnalysisDocumentIds(folders, savedDrafts, ephemeralFiles);
 
-    if (documentIds.length === 0) {
-      alert("Please select at least one document folder, file, or saved draft to analyze.");
-      return;
-    }
     if (documentIds.length > ANALYSIS_MAX_DOCS) {
       alert(
         `Please select at most ${ANALYSIS_MAX_DOCS} documents. The analysis engine cannot process more than that in one run.`
@@ -207,20 +251,22 @@ export function useAnalysis(authToken: string) {
         : undefined;
 
     const instruction = buildInstruction(customPromptText, answerStyle);
+    const reportLabel = firstTitle || "Legal analysis";
     runContextRef.current = {
       documentIds,
       instruction,
       promptLibraryId,
-      firstDocName: firstTitle,
+      firstDocName: reportLabel,
       documentRoles,
     };
 
-    setActiveReportDocName(firstTitle);
+    setActiveReportDocName(reportLabel);
     setOpenQuestions([]);
     setAskResolved(false);
     setSessionId(null);
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
+    resetTraceSteps(true);
     cancelProgressFlush();
     setIsAnalyzing(true);
     setAnalysisError("");
@@ -230,10 +276,10 @@ export function useAnalysis(authToken: string) {
     try {
       const jobId = await enqueueAnalysisJob(authToken, "/api/analysis/run", {
         instruction,
-        documentIds,
+        ...(documentIds.length ? { documentIds } : {}),
         documentRoles,
         promptLibraryId: promptLibraryId || undefined,
-        answerStyle,
+        answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
       });
 
@@ -242,10 +288,13 @@ export function useAnalysis(authToken: string) {
         jobId,
         onProgress: handleProgress,
         onToken: appendStreamToken,
+        onTraceStep: upsertTraceStep,
       });
       applyOutcome(outcome, customPromptText.trim());
     } catch (err: any) {
       console.error("Analysis failed", err);
+      const liveSteps = finalizedLiveSteps();
+      resetTraceSteps(false);
       setAnalysisError(err.message || "Failed to perform analysis. Please check your connection.");
       setChatMessages((prev) =>
         prev.map((m) =>
@@ -254,6 +303,7 @@ export function useAnalysis(authToken: string) {
                 ...m,
                 streaming: false,
                 text: m.text || streamBufferRef.current || err.message || "Analysis failed.",
+                ...(liveSteps.length ? { traceSteps: liveSteps } : {}),
               }
             : m
         )
@@ -281,6 +331,7 @@ export function useAnalysis(authToken: string) {
     setIsAnalyzing(true);
     setAnalysisProgress("Continuing…");
     setAnalysisError("");
+    resetTraceSteps(true);
     beginStreamingReply(userSummary || "Answers submitted", false);
 
     try {
@@ -294,10 +345,12 @@ export function useAnalysis(authToken: string) {
         jobId,
         onProgress: handleProgress,
         onToken: appendStreamToken,
+        onTraceStep: upsertTraceStep,
       });
       applyOutcome(outcome, userSummary || "Answers submitted");
     } catch (err: any) {
       console.error("Resume analysis failed", err);
+      resetTraceSteps(false);
       setAskResolved(false);
       setAnalysisError(err.message || "Failed to resume analysis.");
       setChatMessages((prev) =>
@@ -332,22 +385,12 @@ export function useAnalysis(authToken: string) {
         ? { documentIds: ctx.documentIds }
         : collectAnalysisDocumentIds(folders, savedDrafts, ephemeralFiles);
 
-    if (documentIds.length === 0 && !sessionId) {
-      setChatMessages((prev) => [
-        ...prev,
-        { sender: "user", text: trimmed },
-        {
-          sender: "gemini",
-          text: "Add at least one document before asking a follow-up.",
-        },
-      ]);
-      return;
-    }
-
     const followUpInstruction = buildInstruction(trimmed, answerStyle);
 
     setIsAnalyzing(true);
     setAnalysisError("");
+    setAnalysisProgress("Thinking…");
+    resetTraceSteps(true);
     beginStreamingReply(trimmed, false);
 
     try {
@@ -357,7 +400,7 @@ export function useAnalysis(authToken: string) {
         documentRoles: ctx?.documentRoles,
         promptLibraryId: ctx?.promptLibraryId,
         sessionId: sessionId || undefined,
-        answerStyle,
+        answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
       });
 
@@ -366,10 +409,13 @@ export function useAnalysis(authToken: string) {
         jobId,
         onProgress: handleProgress,
         onToken: appendStreamToken,
+        onTraceStep: upsertTraceStep,
       });
       applyOutcome(outcome, trimmed);
     } catch (err: any) {
       console.error("Chat failed", err);
+      const liveSteps = finalizedLiveSteps();
+      resetTraceSteps(false);
       setChatMessages((prev) =>
         prev.map((m) =>
           m.streaming
@@ -380,6 +426,7 @@ export function useAnalysis(authToken: string) {
                   m.text ||
                   streamBufferRef.current ||
                   "I encountered an error while processing your request. Please try again.",
+                ...(liveSteps.length ? { traceSteps: liveSteps } : {}),
               }
             : m
         )
@@ -400,6 +447,7 @@ export function useAnalysis(authToken: string) {
     if (messages.length === 0) return;
 
     cancelProgressFlush();
+    resetTraceSteps(false);
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
     setIsAnalyzing(false);
@@ -438,6 +486,7 @@ export function useAnalysis(authToken: string) {
 
   const cancelAnalysis = () => {
     cancelProgressFlush();
+    resetTraceSteps(false);
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
     setIsAnalyzing(false);
@@ -460,6 +509,8 @@ export function useAnalysis(authToken: string) {
     openQuestions,
     askResolved,
     sessionId,
+    activeTraceSteps,
+    turnStartedAt,
     handleStartAnalysis,
     handleResumeAsk,
     handleSendChatMessage,

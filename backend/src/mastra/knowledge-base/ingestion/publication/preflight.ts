@@ -18,7 +18,7 @@ export interface SourceReadiness {
 }
 export interface IndexReadiness {
   indexVersion: string;
-  lexicalBackend: "pg_bm25" | "opensearch" | null;
+  lexicalBackend: "pg_fts" | "pg_bm25" | "opensearch" | null;
   lexicalVerified: boolean;
   denseVerified: boolean;
   indexedRecordKeys: string[];

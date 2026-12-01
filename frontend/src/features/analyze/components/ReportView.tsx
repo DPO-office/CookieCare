@@ -11,13 +11,14 @@ import {
   History,
   X,
 } from "lucide-react";
-import { Message } from "../types";
+import type { AnalysisTraceStep, Message } from "../types";
 import { renderContentText, StreamingPlainText } from "../utils";
 import { ensureAnalyzeStyles } from "../ensureAnalyzeStyles";
 import { useReportScroll } from "../hooks/useReportScroll";
 import type { StreamingStore } from "../streamingStore";
 import type { AnalysisOpenQuestion } from "../api/analysisJobs";
 import QuestionLibraryModal from "./QuestionLibraryModal";
+import { ThinkingSteps } from "./ThinkingSteps";
 
 interface ReportViewProps {
   activeReportDocName: string;
@@ -34,6 +35,8 @@ interface ReportViewProps {
   isStreaming?: boolean;
   progressMessage?: string;
   streamingStore?: StreamingStore;
+  activeTraceSteps?: AnalysisTraceStep[];
+  turnStartedAt?: number | null;
   onSendFollowUp?: (text: string) => void;
   questionsLibrary?: string[];
   onOpenHistory?: () => void;
@@ -303,21 +306,26 @@ function StreamStatus({ message }: { message: string }) {
   );
 }
 
-function LiveStreamHeader({
+function LiveThinkingPanel({
   store,
+  steps,
   progressMessage,
+  startedAt,
 }: {
   store: StreamingStore;
+  steps: AnalysisTraceStep[];
   progressMessage?: string;
+  startedAt?: number | null;
 }) {
   const text = useSyncExternalStore(store.subscribe, store.getText, store.getText);
-  if (!text) {
-    return <StreamStatus message={progressMessage || "Thinking…"} />;
-  }
   return (
-    <p className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-[#1a1a1a]">
-      Writing…
-    </p>
+    <ThinkingSteps
+      steps={steps}
+      isRunning
+      isStreamingText={Boolean(text)}
+      progressMessage={progressMessage}
+      startedAt={startedAt}
+    />
   );
 }
 
@@ -328,6 +336,8 @@ interface ReportMessageListProps {
   askResolved: boolean;
   askDisabled: boolean;
   streamingStore?: StreamingStore;
+  activeTraceSteps: AnalysisTraceStep[];
+  turnStartedAt?: number | null;
   onAskSubmit?: (answers: Record<string, string>) => void;
   onCopy: () => void;
   onPrint: () => void;
@@ -340,6 +350,8 @@ const ReportMessageList = memo(function ReportMessageList({
   askResolved,
   askDisabled,
   streamingStore,
+  activeTraceSteps,
+  turnStartedAt,
   onAskSubmit,
   onCopy,
   onPrint,
@@ -399,9 +411,15 @@ const ReportMessageList = memo(function ReportMessageList({
           );
         }
 
+        const hasTrace = Boolean(
+          (isStreamingMsg && streamingStore) ||
+          (message.traceSteps && message.traceSteps.length > 0) ||
+          message.traceSummary
+        );
+
         return (
           <div key={idx} className="analyze-report-message w-full">
-            <div className={`flex items-center gap-3 ${isStreamingMsg ? "" : "mb-3"}`}>
+            <div className="mb-2.5 flex items-center gap-3">
               <img
                 src={LORA_MARK}
                 alt=""
@@ -409,17 +427,29 @@ const ReportMessageList = memo(function ReportMessageList({
                 height={32}
                 className="h-8 w-8 shrink-0 rounded-[9px] object-cover"
               />
-              {isStreamingMsg && streamingStore ? (
-                <LiveStreamHeader store={streamingStore} progressMessage={progressMessage} />
-              ) : (
-                <p className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-[#1a1a1a]">
-                  LORA
-                </p>
-              )}
+              <p className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-[#1a1a1a]">
+                LORA
+              </p>
             </div>
 
-            {(isStreamingMsg && streamingStore) || message.text ? (
+            {hasTrace || message.text ? (
               <div className={hasWideTable ? "min-w-0" : "pl-[42px]"}>
+                {isStreamingMsg && streamingStore ? (
+                  <LiveThinkingPanel
+                    store={streamingStore}
+                    steps={activeTraceSteps}
+                    progressMessage={progressMessage}
+                    startedAt={turnStartedAt}
+                  />
+                ) : (message.traceSteps?.length || message.traceSummary) ? (
+                  <ThinkingSteps
+                    steps={message.traceSteps ?? []}
+                    isRunning={false}
+                    durationMs={message.durationMs}
+                    summary={message.traceSummary}
+                  />
+                ) : null}
+
                 <div
                   className={`analyze-report-prose${
                     isStreamingMsg ? " is-streaming" : ""
@@ -559,6 +589,8 @@ export default function ReportView({
   isStreaming = false,
   progressMessage,
   streamingStore,
+  activeTraceSteps = [],
+  turnStartedAt = null,
   onSendFollowUp,
   questionsLibrary = [],
   onOpenHistory,
@@ -751,6 +783,8 @@ export default function ReportView({
                 askResolved={askResolved}
                 askDisabled={askDisabled}
                 streamingStore={streamingStore}
+                activeTraceSteps={activeTraceSteps}
+                turnStartedAt={turnStartedAt}
                 onAskSubmit={onAskSubmit}
                 onCopy={onCopy}
                 onPrint={onPrint}

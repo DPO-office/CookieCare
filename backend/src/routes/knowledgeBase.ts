@@ -13,7 +13,10 @@ import { KbReviewService } from "../mastra/knowledge-base/ingestion/storage/revi
 import { KbProvisionCorrectionService } from "../mastra/knowledge-base/ingestion/storage/provision-corrections.js";
 import { KbSourceStore } from "../mastra/knowledge-base/ingestion/storage/source-store.js";
 import { KbReviewQueries, type PlannedSection } from "../mastra/knowledge-base/ingestion/storage/review-queries.js";
-import { KbBaselineLockService, KbVersionLockedError } from "../mastra/knowledge-base/ingestion/storage/baseline-lock.js";
+import { KbBaselineLockService, KbLinksPendingError, KbVersionLockedError } from "../mastra/knowledge-base/ingestion/storage/baseline-lock.js";
+import { KbRelationCorrectionService } from "../mastra/knowledge-base/ingestion/storage/relation-corrections.js";
+import { KbPublicationBlockedError, KbPublicationService } from "../mastra/knowledge-base/ingestion/storage/publication-store.js";
+import { KB_EMBEDDING } from "../mastra/knowledge-base/ingestion/publication/do-embedding-adapter.js";
 import { docxToPdf } from "../utils/docxToPdf.js";
 import { DOCLING_CONFIG, DOCLING_VERSION } from "../mastra/knowledge-base/ingestion/extraction/docling-pdf.js";
 import { resolveStructureProviderConfig } from "../mastra/knowledge-base/ingestion/extraction/structure-provider.js";
@@ -31,9 +34,11 @@ let uploads: KbUploadService | undefined;
 const jobs = new KbJobStore(pool);
 const reviews = new KbReviewService(pool);
 const corrections = new KbProvisionCorrectionService(pool);
+const relationCorrections = new KbRelationCorrectionService(pool);
 const sources = new KbSourceStore(pool);
 const reviewQueries = new KbReviewQueries(pool);
 const locks = new KbBaselineLockService(pool);
+const publications = new KbPublicationService(pool, jobs, KB_EMBEDDING);
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const fileUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
 let artifacts: KbArtifactStore | undefined;
@@ -73,7 +78,9 @@ function respondError(res: Response, error: unknown): void {
   if (error instanceof ZodError) { res.status(400).json({ error: "Invalid request details", issues: error.issues }); return; }
   if (error instanceof KbAccessDeniedError) { res.status(403).json({ error: error.message }); return; }
   if (error instanceof KbVersionLockedError) { res.status(409).json({ error: error.message }); return; }
-  if (error instanceof Error && /stale|must be approved|no extracted provisions|must change|cannot be empty/i.test(error.message)) {
+  if (error instanceof KbPublicationBlockedError) { res.status(409).json({ error: error.message }); return; }
+  if (error instanceof KbLinksPendingError) { res.status(409).json({ error: error.message, pendingLinks: error.pending }); return; }
+  if (error instanceof Error && /stale|must be approved|no extracted provisions|must change|cannot be empty|cannot point|not an article|no longer exists/i.test(error.message)) {
     res.status(409).json({ error: error.message }); return;
   }
   if ((error as { code?: string })?.code === "23505") { res.status(409).json({ error: "Knowledge-base record already exists" }); return; }
@@ -181,8 +188,21 @@ router.get("/sources/:sourceId/versions/:versionId/progress", authenticateToken,
 router.get("/sources/:sourceId/versions/:versionId/review-bundle", authenticateToken, async (req, res) => {
   try {
     const actor = userId(req);
-    const pdfUrl = await uploadService().signedReadUrl(actor, req.params.sourceId, req.params.versionId);
-    const reviewState = await reviewQueries.reviewSet(actor, req.params.sourceId, req.params.versionId);
+    const [pdfUrl, reviewState, preparation, structureRuns] = await Promise.all([
+      uploadService().signedReadUrl(actor, req.params.sourceId, req.params.versionId),
+      reviewQueries.reviewSet(actor, req.params.sourceId, req.params.versionId),
+      pool.query<{ id: string; status: string; result: unknown }>(`
+        SELECT id, status, result FROM kb_ingestion_jobs
+        WHERE source_version_id = $1 AND job_type = 'prepare_source'
+        ORDER BY created_at DESC LIMIT 1`, [req.params.versionId]),
+      pool.query(`
+        SELECT id, job_id AS "jobId", provider, model, prompt_version AS "promptVersion",
+          processing_strategy AS "processingStrategy", source_text_hash AS "sourceTextHash",
+          provider_configuration_hash AS "providerConfigurationHash",
+          replayed_from_job_id AS "replayedFromJobId", duration_ms AS "durationMs", usage, created_at AS "createdAt"
+        FROM kb_structure_provider_runs WHERE source_version_id = $1
+        ORDER BY created_at DESC`, [req.params.versionId]),
+    ]);
     // Versions prepared before review sets existed still show any provisions saved directly.
     const provisions = reviewState.reviewSet ? reviewState.provisions : (await pool.query(`
       SELECT p.id, p.revision, p.kind, p.original_label, p.text, p.citation, p.parent_id,
@@ -194,20 +214,11 @@ router.get("/sources/:sourceId/versions/:versionId/review-bundle", authenticateT
       FROM kb_provisions p WHERE p.source_version_id = $1
         AND p.revision = (SELECT max(revision) FROM kb_provisions WHERE id = p.id)
       ORDER BY p.id`, [req.params.versionId])).rows;
-    const preparation = await pool.query<{ id: string; status: string; result: unknown }>(`
-      SELECT id, status, result FROM kb_ingestion_jobs
-      WHERE source_version_id = $1 AND job_type = 'prepare_source'
-      ORDER BY created_at DESC LIMIT 1`, [req.params.versionId]);
-    const structureRuns = await pool.query(`
-      SELECT id, job_id AS "jobId", provider, model, prompt_version AS "promptVersion",
-        processing_strategy AS "processingStrategy", source_text_hash AS "sourceTextHash",
-        provider_configuration_hash AS "providerConfigurationHash",
-        replayed_from_job_id AS "replayedFromJobId", duration_ms AS "durationMs", usage, created_at AS "createdAt"
-      FROM kb_structure_provider_runs WHERE source_version_id = $1
-      ORDER BY created_at DESC`, [req.params.versionId]);
     res.json({ sourceVersionId: req.params.versionId, pdfUrl,
       preparation: preparation.rows[0] ?? null, structureRuns: structureRuns.rows,
-      reviewSet: reviewState.reviewSet, lock: reviewState.lock, counts: reviewState.counts, provisions });
+      reviewSet: reviewState.reviewSet, lock: reviewState.lock, counts: reviewState.counts, provisions,
+      relations: reviewState.relations,
+      publication: reviewState.lock ? await publications.status(req.params.versionId) : null });
   } catch (error) { respondError(res, error); }
 });
 
@@ -341,6 +352,24 @@ router.post("/reviews/bulk", authenticateToken, isAdmin, async (req, res) => {
   catch (error) { respondError(res, error); }
 });
 
+router.post("/relations/reviews/bulk", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(201).json(await reviews.submitRelations(userId(req), req.body)); }
+  catch (error) { respondError(res, error); }
+});
+
+router.post("/sources/:sourceId/versions/:versionId/relations", authenticateToken, isAdmin, async (req, res) => {
+  try {
+    res.status(201).json(await relationCorrections.create(
+      userId(req), req.params.sourceId, req.params.versionId, req.body,
+    ));
+  } catch (error) { respondError(res, error); }
+});
+
+router.post("/relations/:relationId/revise", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(201).json(await relationCorrections.revise(userId(req), req.params.relationId, req.body)); }
+  catch (error) { respondError(res, error); }
+});
+
 router.post("/provisions/:provisionId/revise", authenticateToken, isAdmin, async (req, res) => {
   try { res.status(201).json(await corrections.revise(userId(req),
     { ...req.body, provisionId: req.params.provisionId })); }
@@ -348,8 +377,31 @@ router.post("/provisions/:provisionId/revise", authenticateToken, isAdmin, async
 });
 
 router.post("/sources/:sourceId/versions/:versionId/lock", authenticateToken, isAdmin, async (req, res) => {
-  try { res.status(201).json(await locks.lock(userId(req), req.params.sourceId, req.params.versionId, req.body)); }
+  try {
+    const actor = userId(req);
+    const lock = await locks.lock(actor, req.params.sourceId, req.params.versionId, req.body);
+    // Indexing follows the lock; a failure to queue it leaves the lock intact and is retried from the banner.
+    let publication: { publicationId: string; jobId: string; state: string } | null = null;
+    let publicationError: string | null = null;
+    if (lock.authorityVerified) {
+      publication = await publications.request(actor, req.params.sourceId, req.params.versionId)
+        .catch((error: unknown) => { publicationError = error instanceof Error ? error.message : String(error); return null; });
+    }
+    res.status(201).json({ ...lock, publication, publicationError });
+  } catch (error) { respondError(res, error); }
+});
+
+/** Index (or re-index) a locked version for search; also confirms the official text when asked. */
+router.post("/sources/:sourceId/versions/:versionId/publish", authenticateToken, isAdmin, async (req, res) => {
+  try { res.status(202).json(await publications.request(userId(req), req.params.sourceId, req.params.versionId, req.body)); }
   catch (error) { respondError(res, error); }
+});
+
+router.get("/sources/:sourceId/versions/:versionId/publication", authenticateToken, async (req, res) => {
+  try {
+    await reviewQueries.reviewSet(userId(req), req.params.sourceId, req.params.versionId);
+    res.json(await publications.status(req.params.versionId));
+  } catch (error) { respondError(res, error); }
 });
 
 router.get("/sources/:sourceId/versions/:versionId/lock", authenticateToken, async (req, res) => {

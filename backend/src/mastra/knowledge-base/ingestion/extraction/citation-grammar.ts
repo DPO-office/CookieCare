@@ -21,7 +21,14 @@ const ORDINALS: Record<string, string> = { first: "1", second: "2", third: "3", 
 
 export type CitationAnchor = { kind: string; number: string | null } | { self: string } | null;
 /** levels names the level word printed for each path label ("subdivision" for "(m)"), null for bare "(a)(3)". */
-export interface CitationTarget { anchor: CitationAnchor; path: string[]; levels: Array<string | null>; hint: string }
+export interface CitationTarget {
+  anchor: CitationAnchor;
+  path: string[];
+  levels: Array<string | null>;
+  /** True at index i when path[i] came from an ordinal ("second subparagraph") rather than a printed label. */
+  ordinals?: boolean[];
+  hint: string;
+}
 export interface CitationRange { from: CitationTarget; to: CitationTarget; hint: string }
 export interface ParsedCitation { targets: CitationTarget[]; ranges: CitationRange[] }
 
@@ -36,6 +43,7 @@ function wordKind(word: string): string | null {
 const UNIT_NUMBER = String.raw`\d+(?:\.\d+)*[A-Za-z]{0,3}|[IVXLCDM]+`;
 const LABEL = String.raw`\(\s*[A-Za-z0-9]{1,6}\s*\)|\d+[A-Za-z]?`;
 const SUBPOINTS = String.raw`(?:\s*\(\s*[A-Za-z0-9]{1,6}\s*\))*`;
+const SUBPOINT_CONT = /^\s*(?:\(\s*[A-Za-z0-9]{1,6}\s*\))+/u;
 const LIST_SEPARATOR = /^\s*(?:,\s*(?:and|or)\s+|,\s*|\s+and\s+|\s+or\s+)/iu;
 const RANGE_SEPARATOR = /^\s*(?:to|through|[-‐-―])\s*/iu;
 
@@ -43,18 +51,38 @@ const bare = (label: string) => label.replace(/[()\s]/gu, "").replace(/\.$/u, ""
 const subpoints = (text: string) => [...text.matchAll(/\(\s*([A-Za-z0-9]{1,6})\s*\)/gu)].map(match => match[1]!);
 
 interface Item { value: string; sub: string[] }
-interface Segment { kind: string; self: boolean; items: Array<Item | { from: Item; to: Item }> }
+interface Segment { kind: string; self: boolean; ordinal?: boolean; items: Array<Item | { from: Item; to: Item }> }
 
-/** "1798.100, 1798.105, and 1798.106" or "15 to 22": items in order, each optionally a range. */
+/**
+ * "1798.100, 1798.105, and 1798.106", "15 to 22", "22(1) and (4)", or "6(1)(a) to (f)":
+ * items in order, each optionally a range. Bare subpoint continuations like "(4)" inherit the preceding unit anchor.
+ */
 function readItems(text: string, unit: boolean): Segment["items"] | null {
   const item = new RegExp(`^(?:${unit ? `(${UNIT_NUMBER})(${SUBPOINTS})` : `(${LABEL})()`})`, "u");
   const items: Segment["items"] = [];
   let rest = text.trim();
+  let last: Item | null = null;
   const take = (): Item | null => {
     const match = item.exec(rest);
-    if (!match) return null;
-    rest = rest.slice(match[0].length);
-    return { value: unit ? match[1]! : bare(match[1]!), sub: subpoints(match[2] ?? "") };
+    if (match) {
+      rest = rest.slice(match[0].length);
+      const parsed = { value: unit ? match[1]! : bare(match[1]!), sub: subpoints(match[2] ?? "") };
+      last = parsed;
+      return parsed;
+    }
+    if (unit && last && last.sub.length > 0) {
+      const cont = SUBPOINT_CONT.exec(rest);
+      if (cont) {
+        const subs = subpoints(cont[0]);
+        if (subs.length > 0 && subs.length <= last.sub.length) {
+          rest = rest.slice(cont[0].length);
+          const inherited: Item = { value: last.value, sub: [...last.sub.slice(0, last.sub.length - subs.length), ...subs] };
+          last = inherited;
+          return inherited;
+        }
+      }
+    }
+    return null;
   };
   for (let first = true; rest.length; first = false) {
     if (!first) {
@@ -77,8 +105,17 @@ function readItems(text: string, unit: boolean): Segment["items"] | null {
 
 function readSegment(text: string): Segment | null {
   const segment = text.trim().replace(/^the\s+/iu, "");
-  const ordinal = /^(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(schedule|annex)$/iu.exec(segment);
-  if (ordinal) return { kind: ordinal[2]!.toLowerCase(), self: false, items: [{ value: ORDINALS[ordinal[1]!.toLowerCase()]!, sub: [] }] };
+  const ordinal = /^(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+([A-Za-z-]+)$/iu.exec(segment);
+  if (ordinal) {
+    const kind = wordKind(ordinal[2]!);
+    if (kind === "schedule" || kind === "annex") {
+      return { kind, self: false, items: [{ value: ORDINALS[ordinal[1]!.toLowerCase()]!, sub: [] }] };
+    }
+    if (kind && LEVELS.has(kind)) {
+      return { kind, self: false, ordinal: true, items: [{ value: ORDINALS[ordinal[1]!.toLowerCase()]!, sub: [] }] };
+    }
+    return null;
+  }
   const self = /^this\s+([A-Za-z-]+)$/iu.exec(segment);
   if (self) { const kind = wordKind(self[1]!); return kind ? { kind, self: true, items: [] } : null; }
   const match = /^([A-Za-z-]+)(?:\s+(.*))?$/u.exec(segment);
@@ -100,37 +137,41 @@ const withHint = (target: Omit<CitationTarget, "hint">): CitationTarget => ({ ..
  * Reads one mention. Null when any part of it is not a citation the grammar knows (the caller then matches the
  * mention's words exactly), so a misread never becomes a confident target.
  */
-/** "this section", "this subdivision": a citation of the provision it is printed in, or of one containing it. */
+/** "this section", "this subdivision", or "the first subparagraph of this paragraph": cites its own containing unit. */
 export function isSelfCitation(mention: string): boolean {
   const parsed = parseCitation(mention);
   return !!parsed && parsed.targets.length > 0 && !parsed.ranges.length &&
-    parsed.targets.every(target => !!target.anchor && "self" in target.anchor && !target.path.length);
+    parsed.targets.every(target => !!target.anchor && "self" in target.anchor &&
+      (!target.path.length || Boolean(target.ordinals?.length && target.ordinals.every(Boolean))));
 }
 
 export function parseCitation(mention: string): ParsedCitation | null {
   const text = mention.replace(/\s+/gu, " ").trim()
-    .replace(/^(?:for the purposes of|for purposes of|pursuant to|under|in|of|by|to|see)\s+/iu, "");
+    .replace(/^(?:for the purposes of|for purposes of|pursuant to|under|in|of|by|to|see)\s+/iu, "")
+    .replace(/\s*,?\s*inclusive$/iu, "");
   const segments = text.split(/\s+of\s+/iu).map(readSegment);
   if (!segments.length || segments.some(segment => !segment)) return null;
   // Outermost first: "paragraph (2) of subdivision (m) of Section 1798.145" is read from Section 1798.145 inwards.
-  let bases: Array<Omit<CitationTarget, "hint">> = [{ anchor: null, path: [], levels: [] }];
+  let bases: Array<Omit<CitationTarget, "hint">> = [{ anchor: null, path: [], levels: [], ordinals: [] }];
   const ranges: CitationRange[] = [];
   const ordered = [...segments].reverse() as Segment[];
   for (const [index, segment] of ordered.entries()) {
     const innermost = index === ordered.length - 1;
     if (segment.self) {
       if (index !== 0) return null;
-      bases = [{ anchor: { self: segment.kind }, path: [], levels: [] }];
+      bases = [{ anchor: { self: segment.kind }, path: [], levels: [], ordinals: [] }];
       continue;
     }
     // A unit inside a unit ("Section 5 of Chapter II") is named by its own number.
     const unit = UNITS.has(segment.kind);
     const extend = (base: Omit<CitationTarget, "hint">, item: Item) => unit
-      ? { anchor: { kind: segment.kind, number: item.value }, path: item.sub, levels: item.sub.map(() => null) }
+      ? { anchor: { kind: segment.kind, number: item.value }, path: item.sub, levels: item.sub.map(() => null),
+        ordinals: item.sub.map(() => false) }
       : { anchor: base.anchor, path: [...base.path, item.value, ...item.sub],
-        levels: [...base.levels, segment.kind, ...item.sub.map(() => null)] };
+        levels: [...base.levels, segment.kind, ...item.sub.map(() => null)],
+        ordinals: [...(base.ordinals ?? []), Boolean(segment.ordinal), ...item.sub.map(() => false)] };
     const next: typeof bases = [];
-    if (!segment.items.length) next.push(...bases.map(() => ({ anchor: { kind: segment.kind, number: null }, path: [], levels: [] })));
+    if (!segment.items.length) next.push(...bases.map(() => ({ anchor: { kind: segment.kind, number: null }, path: [], levels: [], ordinals: [] })));
     for (const base of bases) for (const item of segment.items) {
       if ("from" in item) {
         // A range must be the innermost part: "Articles 15 to 22", "paragraphs (1) to (3) of Article 5".
@@ -169,15 +210,33 @@ function indexOf(provisions: DraftProvision[]): TreeIndex {
   return index;
 }
 
-/** A provision's printed identity: "Section 1798.105" -> section / 1798.105, "(a)" -> a, "1." -> 1. */
-export function printedIdentity(provision: DraftProvision): { kind: string | null; label: string } {
-  const component = (provision.address?.at(-1) ?? provision.label ?? "").trim();
+function parseAddressComponent(component: string): { kind: string; label: string } | null {
   // "Third Schedule" is schedule 3; "THE SCHEDULE" is a schedule without a number.
   const named = /^(?:the\s+)?(?:(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+)?(schedule|annex)$/iu.exec(component);
   if (named) return { kind: named[2]!.toLowerCase(), label: named[1] ? ORDINALS[named[1].toLowerCase()]! : "" };
   const match = /^([A-Za-z][A-Za-z-]*)\s+(.+)$/u.exec(component);
   const kind = match ? wordKind(match[1]!) : null;
-  return { kind: kind ?? (UNITS.has(provision.kind) ? provision.kind : null), label: bare(kind ? match![2]! : component) };
+  return kind ? { kind, label: bare(match![2]!) } : null;
+}
+
+/**
+ * A provision's printed identity: "Section 1798.105" -> section / 1798.105, "(a)" -> a, "1." -> 1.
+ * When a unit's address appends its heading title (["Chapter III", "Rights of the data subject"] or
+ * ["Chapter III", "Section 1", "Transparency and modalities"]), walk back to the numbered component of the same kind.
+ */
+export function printedIdentity(provision: DraftProvision): { kind: string | null; label: string } {
+  const component = (provision.address?.at(-1) ?? provision.label ?? "").trim();
+  const parsed = parseAddressComponent(component);
+  if (parsed) return parsed;
+  const provKind = wordKind(provision.kind);
+  if (provKind && UNITS.has(provKind) && provision.address && provision.address.length > 1 &&
+      !new RegExp(`^(?:${UNIT_NUMBER})$`, "u").test(bare(component))) {
+    for (let i = provision.address.length - 2; i >= 0; i--) {
+      const candidate = parseAddressComponent(provision.address[i]!.trim());
+      if (candidate && candidate.kind === provKind) return candidate;
+    }
+  }
+  return { kind: provKind && UNITS.has(provKind) ? provKind : null, label: bare(component) };
 }
 
 /** Labels compare exactly, so "(a)" and "(A)" stay different levels; unit numbers ignore case ("5A", "5a"). */
@@ -187,10 +246,26 @@ function isAnchor(provision: DraftProvision, anchor: { kind: string; number: str
   return anchor.number === null || identity.label.toLowerCase() === anchor.number.toLowerCase();
 }
 
-function descend(index: TreeIndex, from: DraftProvision, path: string[]): DraftProvision[] {
+function descend(index: TreeIndex, from: DraftProvision, target: Pick<CitationTarget, "path" | "levels" | "ordinals">): DraftProvision[] {
   let nodes = [from];
-  for (const label of path) nodes = nodes.flatMap(node =>
-    (index.children.get(node.id) ?? []).filter(child => printedIdentity(child).label === label));
+  for (let i = 0; i < target.path.length; i++) {
+    const label = target.path[i]!;
+    const isOrdinal = Boolean(target.ordinals?.[i]);
+    const levelKind = target.levels[i] ?? null;
+    nodes = nodes.flatMap(node => {
+      const kids = index.children.get(node.id) ?? [];
+      const byLabel = kids.filter(child => printedIdentity(child).label === label);
+      if (byLabel.length) return byLabel;
+      if (!isOrdinal) return [];
+      const matchingKind = levelKind ? kids.filter(child => wordKind(child.kind) === levelKind) : [];
+      const ordinalIdx = Number(label) - 1;
+      if (matchingKind.length) return ordinalIdx >= 0 && ordinalIdx < matchingKind.length ? [matchingKind[ordinalIdx]!] : [];
+      // Unnumbered subparagraphs often remain inside their enclosing paragraph rather than splitting into child nodes.
+      // Staying at the enclosing node lets both "second subparagraph of Article 49(1)" and
+      // "point (g) of the first subparagraph of paragraph 1" resolve cleanly without losing the link.
+      return levelKind === "subparagraph" ? [node] : [];
+    });
+  }
   return nodes;
 }
 
@@ -216,6 +291,7 @@ export function learnLevels(mentions: string[], provisions: DraftProvision[]): {
   const votes = new Map<string, Map<number, number>>();
   for (const mention of mentions) for (const target of parseCitation(mention)?.targets ?? []) {
     if (!target.anchor || !("kind" in target.anchor) || !target.levels.some(Boolean)) continue;
+    if (target.ordinals?.some(Boolean)) continue;
     if (resolveTarget(target, null, provisions).length !== 1) continue;
     target.levels.forEach((word, i) => {
       if (!word) return;
@@ -233,21 +309,28 @@ export function learnLevels(mentions: string[], provisions: DraftProvision[]): {
 }
 
 /**
- * Level depths from the instrument's own citations, completed by the outline's profile (its levels, outermost
- * first). Where the two disagree neither is used: the word then decides no target, and the conflict is reported.
+ * Level depths from the instrument's own citations, completed by the outline's profile (its sub-unit levels, outermost
+ * first). Top-level container units (chapter, section, article...) are filtered out before assigning 1-based depths so
+ * a profile like ["chapter", "section", "article", "paragraph", "point"] still assigns paragraph=1, point=2.
+ * Where the two disagree neither is used: the word then decides no target, and the conflict is reported.
  */
 export function documentLevels(mentions: string[], provisions: DraftProvision[],
   profileLevels: string[]): { depths: LevelDepths; conflicts: string[] } {
   const learned = learnLevels(mentions, provisions);
   const conflicted = new Set(learned.conflicts.map(conflict => /^"([^"]+)"/u.exec(conflict)?.[1]));
-  profileLevels.forEach((name, i) => {
+  const subLevels: string[] = [];
+  for (const name of profileLevels) {
     const word = wordKind(name);
-    if (!word || !LEVELS.has(word) || conflicted.has(word)) return;
+    if (word && LEVELS.has(word) && !subLevels.includes(word)) subLevels.push(word);
+  }
+  subLevels.forEach((word, i) => {
+    if (conflicted.has(word)) return;
+    const depth = i + 1;
     const shown = learned.depths.get(word);
-    if (shown === undefined) learned.depths.set(word, i + 1);
-    else if (shown !== i + 1) {
+    if (shown === undefined) learned.depths.set(word, depth);
+    else if (shown !== depth) {
       learned.depths.delete(word);
-      learned.conflicts.push(`the outline names "${word}" level ${i + 1}, but the instrument's citations show level ${shown}`);
+      learned.conflicts.push(`the outline names "${word}" level ${depth}, but the instrument's citations show level ${shown}`);
     }
   });
   return learned;
@@ -262,20 +345,20 @@ function resolveTarget(target: CitationTarget, owner: DraftProvision | null, pro
     const depth = depths.get(anchor.self);
     const container = owner ? ancestry(index, owner).find(node => depth !== undefined && !UNITS.has(anchor.self)
       ? depthBelowUnit(index, node) === depth : printedIdentity(node).kind === anchor.self || node.kind === anchor.self) : undefined;
-    return container ? descend(index, container, target.path) : [];
+    return container ? descend(index, container, target) : [];
   }
   if (anchor && "kind" in anchor) {
     const unit = anchor;
     const units = provisions.filter(provision => isAnchor(provision, unit));
     // "The Schedule" names the instrument's only schedule; with several it is ambiguous.
-    return units.flatMap(unit => descend(index, unit, target.path));
+    return units.flatMap(unit => descend(index, unit, target));
   }
   // Relative: the nearest enclosing unit, starting at the mention's own provision, that holds the whole path.
   // With a known level ("paragraph" is level 2), only a container one level above it can hold the item.
   const level = target.levels[0] ? depths.get(target.levels[0]) : undefined;
   for (const container of owner ? ancestry(index, owner) : []) {
     if (level !== undefined && depthBelowUnit(index, container) !== level - 1) continue;
-    const found = descend(index, container, target.path);
+    const found = descend(index, container, target);
     if (found.length) return found;
   }
   return [];
@@ -287,24 +370,39 @@ const letterOf = (value: string) => /^[a-z]$/iu.test(value) ? value.charCodeAt(0
 function resolveRange(range: CitationRange, owner: DraftProvision | null, provisions: DraftProvision[],
   depths: LevelDepths): ResolvedTarget {
   const index = indexOf(provisions);
-  const [from] = resolveTarget(range.from, owner, provisions, depths), [to] = resolveTarget(range.to, owner, provisions, depths);
+  const fromMatches = resolveTarget(range.from, owner, provisions, depths);
+  const toMatches = resolveTarget(range.to, owner, provisions, depths);
+  const [from] = fromMatches, [to] = toMatches;
   const ends = { from: range.from.path.at(-1) ?? (range.from.anchor && "number" in range.from.anchor ? range.from.anchor.number ?? "" : ""),
     to: range.to.path.at(-1) ?? (range.to.anchor && "number" in range.to.anchor ? range.to.anchor.number ?? "" : "") };
   const relative = !range.from.anchor || "self" in range.from.anchor;
   const named = range.from.anchor && "kind" in range.from.anchor ? range.from.anchor.kind : "relative";
-  if (!from || !to || from.parentId !== to.parentId || from.start > to.start)
+  if (fromMatches.length !== 1 || toMatches.length !== 1 || !from || !to || from.start > to.start)
     return { hint: range.hint, ids: [], range: { kind: named, ...ends, complete: false }, relative };
   const kind = printedIdentity(from).kind;
-  const between = (index.children.get(from.parentId ?? "") ?? []).filter(node => node.start >= from.start &&
-    node.start <= to.start && printedIdentity(node).kind === kind);
+  // Document-wide numbered units (e.g. "Articles 15 to 20" crossing Section 2 and Section 3 in GDPR, or
+  // "Sections 4 to 10" crossing Chapters) keep continuous numbering across parent containers when both endpoints
+  // are globally unique. Relative/sub-level ranges ("paragraphs (1) to (3)") stay sibling-scoped.
+  const documentWide = !relative && !range.from.path.length && !range.to.path.length &&
+    !!kind && UNITS.has(kind);
+  if (!documentWide && from.parentId !== to.parentId)
+    return { hint: range.hint, ids: [], range: { kind: named, ...ends, complete: false }, relative };
+  const pool = documentWide
+    ? [...provisions].sort((a, b) => a.start - b.start)
+    : (index.children.get(from.parentId ?? "") ?? []);
+  const between = pool.filter(node => node.start >= from.start &&
+    node.start <= to.start && (printedIdentity(node).kind === kind || (documentWide && node.kind === kind)));
   // Whole numbers and single letters are checked member by member: "Articles 4 to 6" without Article 5 is
-  // incomplete. Dotted numbers ("1798.100 to 1798.199.100") have no fixed members; what is printed between counts.
+  // incomplete, while inserted statutory amendments like Section 15A between 15 and 16 stay complete.
+  // Dotted numbers ("1798.100 to 1798.199.100") have no fixed members; what is printed between counts.
   const [a, b] = [ends.from, ends.to];
   const step = integerOf(a) !== null && integerOf(b) !== null ? integerOf : letterOf(a) !== null && letterOf(b) !== null ? letterOf : null;
   const complete = !step || (() => {
-    const values = between.map(node => step(printedIdentity(node).label));
-    const expected = step(b)! - step(a)! + 1;
-    return values.length === expected && values.every((value, i) => value === step(a)! + i);
+    const startVal = step(a)!, endVal = step(b)!;
+    if (endVal < startVal) return false;
+    const present = new Set(between.map(node => step(printedIdentity(node).label)).filter((v): v is number => v !== null));
+    for (let value = startVal; value <= endVal; value++) if (!present.has(value)) return false;
+    return true;
   })();
   return { hint: range.hint, ids: between.map(node => node.id), range: { kind: named, ...ends, complete }, relative };
 }

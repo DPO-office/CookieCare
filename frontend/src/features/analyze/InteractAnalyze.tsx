@@ -12,7 +12,7 @@ import { useAnalyzeData } from "./hooks/useAnalyzeData";
 import { useAnalysis } from "./hooks/useAnalysis";
 import { useUpload } from "./hooks/useUpload";
 import { useAnalysisHistory } from "./hooks/useAnalysisHistory";
-import { getSelectedDocuments, hasSelectedDocuments } from "./documentSelection";
+import { getSelectedDocuments } from "./documentSelection";
 import { ACCEPTED_UPLOAD_ACCEPT_STRING } from "./constants";
 import type { AnswerStyle, AnalysisDepth, SidePanelType } from "./types";
 import { createAnalyzeFolder } from "./api/analyzeApi";
@@ -50,7 +50,7 @@ export default function InteractAnalyze() {
 
   const [customPromptText, setCustomPromptText] = useState("");
   const [promptLibraryId, setPromptLibraryId] = useState<string | undefined>();
-  const [answerStyle, setAnswerStyle] = useState<AnswerStyle>("narrative");
+  const [answerStyle, setAnswerStyle] = useState<AnswerStyle>("auto");
   const [analysisDepth, setAnalysisDepth] = useState<AnalysisDepth>("lite");
   const [playbookDocId, setPlaybookDocId] = useState<string | null>(null);
   const [validationMessage, setValidationMessage] = useState("");
@@ -71,9 +71,8 @@ export default function InteractAnalyze() {
   }, []);
 
   const selectedDocuments = getSelectedDocuments(folders, savedDrafts, ephemeralFiles);
-  const hasDocuments = hasSelectedDocuments(folders, savedDrafts, ephemeralFiles);
   const hasPrompt = customPromptText.trim().length > 0;
-  const canAnalyze = hasDocuments && hasPrompt;
+  const canAnalyze = hasPrompt;
 
   const handleOpenHistory = () => {
     setHistoryOpen(true);
@@ -107,11 +106,6 @@ export default function InteractAnalyze() {
   };
 
   const handleRunAnalysis = () => {
-    if (!hasDocuments) {
-      setValidationMessage("Add at least one agreement before analyzing.");
-      setVaultPickerOpen(true);
-      return;
-    }
     if (!hasPrompt) {
       setValidationMessage("Tell LORA what you want to know, or pick a suggestion below.");
       return;
@@ -206,6 +200,8 @@ export default function InteractAnalyze() {
           isStreaming={analysis.isAnalyzing}
           progressMessage={analysis.analysisProgress}
           streamingStore={analysis.streamingStore}
+          activeTraceSteps={analysis.activeTraceSteps}
+          turnStartedAt={analysis.turnStartedAt}
           onSendFollowUp={handleSendFollowUp}
           questionsLibrary={questionsLibrary}
           onOpenHistory={handleOpenHistory}
@@ -270,7 +266,7 @@ export default function InteractAnalyze() {
             What would you like to analyze?
           </h1>
           <p className="pcl-rise-1 mt-2 max-w-lg text-center text-[14px] leading-relaxed text-dark-200">
-            Attach an agreement, pick a prompt, or describe the review you want LORA to run.
+            Attach an agreement, paste a clause, or ask a legal compliance question.
           </p>
 
           <div className="pcl-rise-2 w-full mt-8 flex flex-col items-center" style={{ maxWidth: 720 }}>

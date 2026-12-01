@@ -122,6 +122,8 @@ export interface BaselineLock {
   id: string;
   manifestHash: string;
   provisionCount: number;
+  /** Approved links frozen with the articles (0 for locks made before links were stored). */
+  relationCount?: number;
   note: string | null;
   lockedAt: string;
   lockedBy: string;
@@ -139,6 +141,75 @@ export interface ReviewBundle {
   lock: BaselineLock | null;
   counts: ReviewCounts;
   provisions: ReviewProvision[];
+  /** Stored links (one row per target) with their review state; absent for runs saved before links were stored. */
+  relations?: ReviewRelation[];
+  publication?: PublicationStatus | null;
+}
+
+/** Why a link needs a person's decision before lock; null when its article's approval covers it. */
+export type LinkDecisionReason = "flagged" | "legal_effect" | "corrected" | "source_edited";
+
+export interface ExternalTargetHint {
+  instrumentHint: string;
+  provisionHint?: string | null;
+}
+
+export interface ReviewRelation {
+  id: string;
+  revision: number;
+  original_revision: number;
+  draft_relationship_id: string;
+  kind: string;
+  reference_type?: string | null;
+  status: string;
+  source_provision_id: string;
+  target_provision_id: string | null;
+  exact_mention: string;
+  detected_by?: string[];
+  target_hint?: string | null;
+  external_target?: ExternalTargetHint | null;
+  condition_text?: string | null;
+  content_hash: string;
+  review_flags: ReviewFlag[];
+  has_blocking_flag: boolean;
+  latest_review: { id: string; decision: ReviewDecision; reason: string; reviewedAt: string } | null;
+  decision_reason: LinkDecisionReason | null;
+}
+
+export interface RelationFixChanges {
+  kind?: string;
+  targetProvisionId?: string | null;
+  /** Full desired list of internal target provision IDs ([] means outside this document). */
+  targetProvisionIds?: string[];
+  exactMention?: string;
+  conditionText?: string | null;
+  externalTarget?: ExternalTargetHint | null;
+  approve?: boolean;
+}
+
+export interface RelationCreateInput {
+  sourceProvisionId: string;
+  kind: string;
+  exactMention: string;
+  targetProvisionId?: string | null;
+  targetProvisionIds?: string[];
+  draftRelationshipId?: string;
+  conditionText?: string | null;
+  externalTarget?: ExternalTargetHint | null;
+  approve?: boolean;
+  reason: string;
+}
+
+/** needs_decision: blocks the lock. accepted: plain clean link, approved together with its article. */
+export type LinkState = "needs_decision" | "approved" | "dismissed" | "accepted" | "unstored";
+
+export interface PublicationStatus {
+  publicationId: string;
+  state: "building" | "active" | "withdrawn" | "superseded";
+  entryCount: number;
+  jobStatus: string | null;
+  error: string | null;
+  activatedAt: string | null;
 }
 
 export interface ValidationReport {
@@ -154,7 +225,7 @@ export interface DraftRelationship {
   status: "proposed" | "unresolved" | "ambiguous" | "external_unavailable";
   relationType: string;
   targetHint?: string | null;
-  externalTarget?: { instrumentHint: string } | null;
+  externalTarget?: ExternalTargetHint | null;
   semanticRole?: string;
   semanticCondition?: string | null;
   semanticStatus?: "proposed" | "needs_review" | "not_analyzed";
