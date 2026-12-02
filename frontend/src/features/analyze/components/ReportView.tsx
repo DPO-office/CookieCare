@@ -1,3 +1,4 @@
+import { RedlineActions } from "./RedlineActions";
 import React, { useRef, useEffect, useState, useMemo, memo, useSyncExternalStore } from "react";
 import {
   ArrowLeft,
@@ -461,6 +462,9 @@ const ReportMessageList = memo(function ReportMessageList({
                     renderContentText(message.text)
                   ) : null}
                 </div>
+                {!isStreamingMsg && (message.redlines?.length || message.auditTrail) ? (
+                  <RedlineActions redlines={message.redlines ?? []} sessionId={message.sessionId} auditTrail={message.auditTrail} />
+                ) : null}
                 {isFirstAi && primaryReport && (
                   <div className="no-print mt-3 flex items-center gap-0.5">
                     {[

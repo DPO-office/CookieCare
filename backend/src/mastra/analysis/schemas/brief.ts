@@ -26,8 +26,9 @@ export const BriefDocumentSchema = z.strictObject({
  */
 export const CriterionSchema = z.strictObject({
   title: z.string().min(1).max(120).describe("Short name of the requirement"),
-  source: z.enum(["user", "document", "skill", "unverified_law"]),
-  text: z.string().optional().describe("The requirement in words, for 'user' and 'unverified_law'. Not used for 'document' and " +
+  source: z.enum(["user", "document", "skill", "skill_rule", "unverified_law"])
+    .describe("skill_rule: a rule written in the skill being followed, copied word for word into text (code checks it is there)"),
+  text: z.string().optional().describe("The requirement in words, for 'user', 'skill_rule' (exact words from the skill) and 'unverified_law'. Not used for 'document' and " +
     "'skill': their text is read from the document"),
   docId: z.string().optional().describe("For 'document' and 'skill': the document the requirement is written in"),
   sectionRef: z.string().optional().describe("For 'document' and 'skill': the section that states it, e.g. '7.2' or 'Step 3'"),

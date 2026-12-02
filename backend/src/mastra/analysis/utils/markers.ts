@@ -55,6 +55,16 @@ function expandOne(id: string, part: string | undefined, facts: MarkerFacts): st
   return part ? null : `“${l.text}” (${l.citation})`;
 }
 
+/** True when the line so far has a bracket the writer opened and has not closed yet. */
+function insideBracket(line: string): boolean {
+  let depth = 0;
+  for (const ch of line) {
+    if (ch === "(" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "]") && depth > 0) depth--;
+  }
+  return depth > 0;
+}
+
 /** Replaces every marker with its fact. Markers that name nothing in the packet are removed and reported. */
 export function expandMarkers(text: string, facts: MarkerFacts, context = ""): { text: string; unknown: string[] } {
   const unknown: string[] = [];
@@ -64,17 +74,20 @@ export function expandMarkers(text: string, facts: MarkerFacts, context = ""): {
     // What the writer wrote just before the marker (with the raw text before this piece, when streaming).
     const preceding = context + text.slice(0, offset);
     const before = preceding.trimEnd();
-    // A place reads as a reference: "(2.5, p. 4)", unless the writer already opened a bracket for it.
-    if (part === "where" && !/[([]$/.test(before)) value = `(${value})`;
-    // A citation right after a quotation is its source: “…” (Article 9).
-    if (part === "cite" && /[”"]$/.test(before)) value = `(${value})`;
-    // Inside a table row, a bar in the fact would split the cell.
     const line = preceding.slice(preceding.lastIndexOf("\n") + 1);
+    // A place reads as a reference: "(2.5, p. 4)", unless it already sits inside a bracket the writer opened
+    // ("({{Q1|where}}, {{Q2|where}})" must not become "(2.5, (2.5))").
+    if (part === "where" && !insideBracket(line)) value = `(${value})`;
+    // A citation right after a quotation is its source: “…” (Article 9).
+    if (part === "cite" && /[”"]$/.test(before) && !insideBracket(line)) value = `(${value})`;
+    // Inside a table row, a bar in the fact would split the cell.
     if (escaped || line.trimStart().startsWith("|")) value = value.replace(/\|/g, "\\|").replace(/\n/g, " ");
     return value;
   });
-  // The writer sometimes puts its own quotation marks around a quote marker: keep one pair.
-  const cleaned = out.replace(/["“]\s*“/g, "“").replace(/”\s*["”]/g, "”");
+  // The writer sometimes puts its own quotation marks around a quote marker: keep one pair. Two quotes from the same
+  // place give the same location twice in one bracket: "(2.5, p. 4, 2.5, p. 4)" reads as "(2.5, p. 4)".
+  const cleaned = out.replace(/["“]\s*“/g, "“").replace(/”\s*["”]/g, "”")
+    .replace(/([([])([^()[\]\n]+?)(?:\s*[,;]\s*\2)+([)\]])/g, "$1$2$3");
   // Anything still shaped like a marker (a typo such as "{{Q 3}" or "{{ F2 | verdict }") was not understood.
   for (const m of cleaned.matchAll(/\{\{[^}\n]{0,40}\}?\}?/g)) unknown.push(m[0]);
   return { text: cleaned, unknown };

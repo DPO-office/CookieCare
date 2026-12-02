@@ -3,7 +3,7 @@ import type { AnalysisDocument } from "../schemas/document.js";
 import type { RuleCard } from "../schemas/rule-card.js";
 import type { Quote, Verdict } from "../schemas/common.js";
 import { AssessorOutputSchema, VerifierOutputSchema } from "../schemas/assessment.js";
-import type { AssessorOutput, Position, VerifierOutput } from "../schemas/assessment.js";
+import type { AssessorOutput, Position, RequirementAsk, VerifierOutput } from "../schemas/assessment.js";
 import { ASSESSOR_PROMPT, VERIFIER_PROMPT } from "../prompts/assessor.js";
 import { checkQuote } from "./quote.js";
 import { checklistOf } from "./scope.js";
@@ -11,7 +11,7 @@ import { outline, renderBlocks, wrapUntrusted } from "./render.js";
 
 /** One model call. Kept abstract so the same assessment code runs on any provider and in tests with a fake. */
 export type ModelCall = (request: { system: string; prompt: string; schema: Record<string, unknown> }) =>
-  Promise<{ text: string; inputTokens: number; outputTokens: number }>;
+  Promise<{ text: string; inputTokens: number; outputTokens: number; cachedInputTokens?: number }>;
 
 export interface CheckedElement {
   elementId: string;
@@ -26,6 +26,10 @@ export interface CheckedElement {
   conflict?: string | null;
   /** Set when the independent second check looked at this item. */
   verification?: { agree: boolean; status: Verdict; note: string };
+  /** What the requirement asks of the document, as the Assessor read it (only "content" can be missing from it). */
+  asks?: RequirementAsk;
+  /** The model answered this item with no reasoning, or not at all: a failed answer, not a judgement. */
+  blank?: boolean;
 }
 
 const MAX_DEFINITIONS = 12;
@@ -121,10 +125,13 @@ function referenceHeader(doc: AnalysisDocument): string {
     `linked from ${doc.fetched.linkedFrom}. Block ids are prefixed with "${doc.id}:".` : `Reference document. Block ids are prefixed with "${doc.id}:".`;
 }
 
+/**
+ * What stays the same across the batches of one check (the document, its references, the request) comes first and the
+ * requirements, which change with every batch, come last: the provider caches a repeated opening of a prompt, so every
+ * batch after the first re-reads the document at the cached price.
+ */
 export function assessorPrompt(cards: RuleCard[], doc: AnalysisDocument, context: ReadingContext = {}): string {
-  const parts = [`# Requirements\n${lawSection(cards)}`];
-  const request = requestSection(context.request);
-  if (request) parts.push(request);
+  const parts: string[] = [];
   if (!context.excerpt) parts.push(`# Document\n${wrapUntrusted(doc, renderBlocks(doc))}`);
   else if (context.excerpt.kind === "sections") parts.push(`# Document (only the parts the user asked to check)\nThese parts are ` +
     `shown with the definitions and clauses they refer to. Outline of the whole document:\n${compactOutline(doc)}\n\n` +
@@ -140,6 +147,9 @@ export function assessorPrompt(cards: RuleCard[], doc: AnalysisDocument, context
   if (context.unavailable?.length)
     parts.push(`# Linked documents that could not be retrieved\nThe document relies on these, but their text is not available:\n` +
       `${context.unavailable.map(u => `- ${u.url} (${u.reason})`).join("\n")}\nWhere an item depends on one of them, answer needs_review.`);
+  const request = requestSection(context.request);
+  if (request) parts.push(request);
+  parts.push(`# Requirements\n${lawSection(cards)}`);
   return parts.join("\n\n");
 }
 
@@ -165,7 +175,7 @@ export function parseModelJson<T>(text: string, schema: z.ZodType<T>): T {
 }
 
 type ModelElement = { elementId: string; status: Verdict; quotes: { blockId: string; text: string }[]; reasoning: string;
-  position?: Position | null | undefined; conflict?: string | null | undefined };
+  position?: Position | null | undefined; conflict?: string | null | undefined; asks?: RequirementAsk | null | undefined };
 
 /** Keeps only quotes that are really in the document; an item with no surviving quote cannot stay met or partial. */
 export function checkElements(doc: AnalysisDocument, elements: ModelElement[], expectedIds: string[],
@@ -183,7 +193,7 @@ export function checkElements(doc: AnalysisDocument, elements: ModelElement[], e
   };
   return expectedIds.map(id => {
     const found = elements.find(e => e.elementId === id);
-    if (!found) return { elementId: id, status: "needs_review", quotes: [], rejectedQuotes: [], reasoning: "The model gave no answer for this item." };
+    if (!found) return { elementId: id, status: "needs_review", quotes: [], rejectedQuotes: [], reasoning: "The model gave no answer for this item.", blank: true };
     const quotes: Quote[] = [], rejectedQuotes: string[] = [];
     for (const q of found.quotes) {
       const result = check(q);
@@ -192,7 +202,8 @@ export function checkElements(doc: AnalysisDocument, elements: ModelElement[], e
     const unsupported = (found.status === "met" || found.status === "partial") && !quotes.length;
     return { elementId: id, status: unsupported ? "needs_review" : found.status, quotes, rejectedQuotes,
       reasoning: unsupported ? `${found.reasoning} [No quote could be found in the document, so this needs review.]` : found.reasoning,
-      ...(found.position ? { position: found.position } : {}), ...(found.conflict ? { conflict: found.conflict } : {}) };
+      ...(found.position ? { position: found.position } : {}), ...(found.conflict ? { conflict: found.conflict } : {}),
+      ...(found.asks ? { asks: found.asks } : {}), ...(!found.reasoning.trim() ? { blank: true } : {}) };
   });
 }
 

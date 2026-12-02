@@ -17,6 +17,7 @@ export const TAB_TO_PATH: Record<string, string> = {
   "legal-negotiate":     "/negotiate",
   "legal-compare":       "/compare",
   "legal-vault":         "/vault",
+  "legal-skills":        "/skills",
   "legal-queue":         "/queue",
   "LORA-ai":             "/workspace",
   "cookie-scanner":      "/cookie-scanner",

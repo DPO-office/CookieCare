@@ -5,6 +5,7 @@ import { withTransaction } from "../../../utils/dbUtils.js";
 import type { AnalysisState } from "../models/analysis-state.js";
 import { analysisSessionSnapshot } from "../../../mastra/analysis/app/analysis-turn.js";
 import { analysisServices } from "../../../mastra/analysis/app/services.js";
+import { applyRedlines, renderDocx, renderHtml, renderMarkdown } from "../../../mastra/analysis/utils/redline.js";
 
 export const analyzePacController = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -202,6 +203,43 @@ export const deleteHistoryController = async (req: Request, res: Response): Prom
     });
 
     res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+/**
+ * GET /api/analysis/session/:sessionId/redlines/:docId?format=docx|html|md
+ * The marked-up document, built from the original text and the suggested changes still proposed. Only the session's
+ * owner can download it. DOCX carries real tracked changes; HTML shows deletions red and insertions green.
+ */
+export const downloadRedlineController = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    const docId = String(req.params.docId || "");
+    const format = String(req.query.format || "docx");
+    if (!["docx", "html", "md"].includes(format)) { res.status(400).json({ error: "format must be docx, html or md" }); return; }
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) { res.status(404).json({ error: "Not found" }); return; }
+    const doc = await store.getDocument(sessionId, docId);
+    const changes = (await store.listRedlines(sessionId, docId)).filter(r => r.status === "proposed");
+    if (!doc || !changes.length) { res.status(404).json({ error: "No suggested changes for this document" }); return; }
+    const segments = applyRedlines(doc.text, changes);
+    const base = `${doc.name.replace(/\.[a-z0-9]{2,5}$/i, "")} - suggested changes`;
+    const safe = base.replace(/[^\w .()-]+/g, "_").slice(0, 120);
+    if (format === "docx") {
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      res.setHeader("Content-Disposition", `attachment; filename="${safe}.docx"`);
+      res.send(await renderDocx(base, segments));
+    } else if (format === "html") {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${safe}.html"`);
+      res.send(renderHtml(base, segments));
+    } else {
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${safe}.md"`);
+      res.send(renderMarkdown(segments));
+    }
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

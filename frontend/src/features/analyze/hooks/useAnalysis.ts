@@ -17,6 +17,8 @@ type RunContext = {
   promptLibraryId?: string;
   firstDocName: string;
   documentRoles?: Record<string, "target" | "reference">;
+  /** A skill picked for this conversation; follow-ups keep using it. */
+  skillId?: string;
 };
 
 function buildInstruction(
@@ -198,6 +200,9 @@ export function useAnalysis(authToken: string) {
       ...(finalTraceSteps.length ? { traceSteps: finalTraceSteps } : {}),
       ...(finalDurationMs != null ? { durationMs: finalDurationMs } : {}),
       ...(finalTraceSummary ? { traceSummary: finalTraceSummary } : {}),
+      ...(outcome.kind === "success" && outcome.result?.redlines?.length
+        ? { redlines: outcome.result.redlines, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}) } : {}),
+      ...(outcome.kind === "success" && outcome.result?.auditTrail ? { auditTrail: outcome.result.auditTrail } : {}),
     };
     startTransition(() => {
       setChatMessages((prev) => {
@@ -229,7 +234,8 @@ export function useAnalysis(authToken: string) {
     answerStyle: AnswerStyle,
     analysisDepth: AnalysisDepth,
     promptLibraryId?: string,
-    playbookDocId?: string | null
+    playbookDocId?: string | null,
+    skillId?: string | null
   ) => {
     const { documentIds, firstTitle } = collectAnalysisDocumentIds(folders, savedDrafts, ephemeralFiles);
 
@@ -258,6 +264,7 @@ export function useAnalysis(authToken: string) {
       promptLibraryId,
       firstDocName: reportLabel,
       documentRoles,
+      ...(skillId ? { skillId } : {}),
     };
 
     setActiveReportDocName(reportLabel);
@@ -281,6 +288,7 @@ export function useAnalysis(authToken: string) {
         promptLibraryId: promptLibraryId || undefined,
         answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
+        ...(skillId ? { skillId } : {}),
       });
 
       const outcome = await waitForAnalysisJob({
@@ -402,6 +410,7 @@ export function useAnalysis(authToken: string) {
         sessionId: sessionId || undefined,
         answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
+        ...(ctx?.skillId ? { skillId: ctx.skillId } : {}),
       });
 
       const outcome = await waitForAnalysisJob({

@@ -14,6 +14,10 @@ export interface LeadContext extends SessionContext {
   runsTouched: string[];
   /** The parts of a multi-part request (track_tasks); what is not done reaches the writer as unfinished. */
   tasks?: TrackedTask[];
+  /** The skill the user picked for this message, and what its run did. */
+  skillTurn?: import("../specialists/skill/run-skill.js").SkillTurn;
+  /** Documents whose suggested changes were added or withdrawn while answering this message. */
+  redlinesTouched?: Set<string>;
 }
 
 export interface TrackedTask { id: string; deliverable: string; status: "open" | "done" | "blocked"; evidence: string | null; reason: string | null }

@@ -24,7 +24,7 @@ export interface SavedDraft {
 }
 
 export type AnalysisTraceStepStatus = "running" | "done" | "warn";
-export type AnalysisTraceStepStage = "documents" | "lead" | "compliance" | "verifier" | "writer";
+export type AnalysisTraceStepStage = "documents" | "lead" | "compliance" | "verifier" | "writer" | "skill";
 
 export interface AnalysisTraceStep {
   id: string;
@@ -33,6 +33,14 @@ export interface AnalysisTraceStep {
   status: AnalysisTraceStepStatus;
   stage?: AnalysisTraceStepStage;
   at: string;
+}
+
+/** Suggested changes delivered with an answer: per document, how many, and the working copy for the editor. */
+export interface RedlineDelivery {
+  docId: string;
+  docName: string;
+  count: number;
+  workingCopy: { fileId: string; title: string } | null;
 }
 
 export interface Message {
@@ -44,6 +52,11 @@ export interface Message {
   traceSteps?: AnalysisTraceStep[];
   durationMs?: number;
   traceSummary?: string;
+  /** Suggested changes made by this answer, and the session they belong to (for downloads). */
+  redlines?: RedlineDelivery[];
+  sessionId?: string;
+  /** A skill run's audit trail (built by the server from recorded results), offered as a JSON download. */
+  auditTrail?: { entries: unknown[] } & Record<string, unknown>;
 }
 
 export interface InteractAnalyzeProps {

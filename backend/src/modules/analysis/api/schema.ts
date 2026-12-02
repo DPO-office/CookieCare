@@ -12,6 +12,8 @@ export const AnalysisRequestSchema = z
     sessionId: z.string().min(1).optional(),
     documentRoles: z.record(z.string(), z.enum(["target", "reference"])).optional(),
     answerStyle: z.enum(["narrative", "tabular"]).optional(),
+    /** A skill the user picked in Analyze (personal or default); run by the skill runner. */
+    skillId: z.string().min(1).max(100).optional(),
     /** Compute / verification budget - orthogonal to report depth. */
     thinkingMode: z.enum(["lite", "deep"]).optional(),
   })

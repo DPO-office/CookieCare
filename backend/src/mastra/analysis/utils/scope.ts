@@ -9,6 +9,8 @@ export type TopicResolver = (query: string, kind: "include" | "exclude" | "focus
 
 /** Rules judged in one Assessor call. Siblings under one provision share a batch, at most this many per call. */
 export const MAX_BATCH = 8;
+/** Rule text (with lead-in and linked provisions) in one Assessor batch. */
+export const MAX_BATCH_CHARS = 6_000;
 /** A scope bigger than this is cut, with a note, so one request cannot run away with cost. */
 export const MAX_SCOPE_ITEMS = 120;
 
@@ -285,12 +287,22 @@ function assignBatches(items: ScopeItem[], byId: Map<string, RuleCard>): void {
     const tokens = kbPathTokens(card.citation.path).tokens;
     return `${item.regimeId}:${(tokens.length > 1 ? tokens.slice(0, -1) : tokens).join("/")}`;
   };
-  const counts = new Map<string, number>();
+  // A batch closes at MAX_BATCH rules or MAX_BATCH_CHARS of rule text, whichever comes first: eight long paragraphs in
+  // one call is where the model starts returning empty answers. Alternatives (anyOf) always stay together.
+  const open = new Map<string, { batch: number; count: number; chars: number }>();
+  const size = (item: ScopeItem) => {
+    const card = byId.get(item.ruleId);
+    return card ? card.text.length + (card.parentText?.length ?? 0) + card.linked.reduce((n, l) => n + l.text.length, 0) : 0;
+  };
   for (const item of items) {
     const base = item.anyOfGroup ? `${item.regimeId}:any:${item.anyOfGroup}` : parentKey(item);
-    const n = counts.get(base) ?? 0;
-    counts.set(base, n + 1);
-    item.batchKey = `${base}#${Math.floor(n / MAX_BATCH) + 1}`;
+    const chars = size(item);
+    const current = open.get(base) ?? { batch: 1, count: 0, chars: 0 };
+    if (current.count >= MAX_BATCH || (!item.anyOfGroup && current.count > 0 && current.chars + chars > MAX_BATCH_CHARS))
+      Object.assign(current, { batch: current.batch + 1, count: 0, chars: 0 });
+    current.count++; current.chars += chars;
+    open.set(base, current);
+    item.batchKey = `${base}#${current.batch}`;
   }
 }
 

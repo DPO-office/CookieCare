@@ -3,11 +3,12 @@ import type { RuleCatalog } from "../catalog.js";
 import { runLeadAgent } from "../lead/run-lead-agent.js";
 import type { LeadResult } from "../lead/run-lead-agent.js";
 import type { LedgerEntry } from "../schemas/ledger.js";
-import type { TraceStep } from "../schemas/trace.js";
+import type { RedlineDelivery, TraceMeta, TraceStep } from "../schemas/trace.js";
 import { makeTraceStep, upsertTraceStep } from "../schemas/trace.js";
 import type { AnalysisStore } from "../storage.js";
 import type { ModelCall } from "../utils/assess.js";
 import { buildDocument } from "../utils/build-document.js";
+import type { LoadedSkill } from "../specialists/skill/run-skill.js";
 
 /**
  * The bridge between the existing Analyze screen and the lead agent. The screen keeps its request and result shapes
@@ -21,7 +22,12 @@ export interface AnalysisTurnRequest {
   documentIds?: string[];
   sessionId?: string;
   documentRoles?: Record<string, "target" | "reference">;
+  /** A skill the user picked; the skill runner (S1) uses its approved version. */
+  skillId?: string;
 }
+
+/** A marked-up copy for the app's editor: the analysed text and each change as a suggestion the editor can apply. */
+export interface WorkingCopyInput { title: string; text: string; suggestions: { originalText: string; proposedText: string; comment: string }[] }
 
 /** One stored upload, as the files table holds it. */
 export interface StoredFile {
@@ -45,6 +51,10 @@ export interface AnalysisTurnServices {
   loadFile: (userId: string, fileId: string) => Promise<StoredFile | null>;
   extract: (buffer: Buffer, mimeType: string) => Promise<{ text: string; pageBreaks?: number[];
     links?: { url: string; page: number; anchorText: string }[] }>;
+  /** Saves the marked-up copy of a document as a new document of the user's, with each change as a pending suggestion. */
+  saveWorkingCopy?: (userId: string, copy: WorkingCopyInput) => Promise<{ fileId: string; title: string }>;
+  /** The approved version (and pinned chain) of a skill the user may use; throws when it cannot be used. */
+  loadSkill?: (userId: string, skillId: string) => Promise<LoadedSkill>;
 }
 
 /** The job result the Analyze screen reads (frontend/src/features/analyze/api/analysisJobs.ts). */
@@ -62,6 +72,10 @@ export interface AnalysisTurnResult {
   traceSteps: TraceStep[];
   durationMs: number;
   traceSummary: string;
+  /** Suggested changes made in this turn (download and the working copy for the editor). */
+  redlines?: RedlineDelivery[];
+  skill?: TraceMeta["skill"];
+  auditTrail?: TraceMeta["auditTrail"];
 }
 
 export interface AnalysisTurnHooks {
@@ -143,6 +157,15 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
   const notes = Object.entries(request.documentRoles ?? {}).filter(([id, role]) => role === "reference" && names.has(id))
     .map(([id]) => `${id} (${names.get(id)}) was marked by the user as a reference document (such as their playbook or template), ` +
       "not a document to check.");
+  // A skill the user picked: only its approved version runs. If it cannot be used, the user is told why.
+  let skill: LoadedSkill | null = null;
+  if (request.skillId && services.loadSkill) {
+    try { skill = await services.loadSkill(userId, request.skillId); }
+    catch (error) {
+      notes.push(`The user picked a skill for this request, but it cannot be used: ${String((error as Error)?.message ?? error).slice(0, 200)}. ` +
+        "Tell the user this, and answer without the skill only if the request can be answered without it.");
+    }
+  }
 
   await progress(30, "Thinking…");
   let lastMessage = "";
@@ -156,14 +179,17 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
       if (message && message !== lastMessage) { lastMessage = message; void progress(50, message); }
     },
     ...(services.writerModel ? { writerModel: services.writerModel, onWriting: () => { void progress(85, "Writing the report…"); } } : {}),
+    ...(services.saveWorkingCopy ? { saveWorkingCopy: services.saveWorkingCopy } : {}),
     ...(hooks.onToken ? { onToken: hooks.onToken } : {}),
     ...(abortSignal ? { abortSignal } : {}) },
-  { actorId: userId, sessionId, message: request.instruction, notes });
+  { actorId: userId, sessionId, message: request.instruction, notes, ...(skill ? { skill } : {}) });
 
   const entries = result.runIds.length
     ? (await store.listLedger(sessionId)).filter(e => result.runIds.includes(e.runId)) : [];
   return { status: "completed", engine: "mastra", sessionId, renderedOutput: result.text, findings: entries.map(toFinding),
     toolsCalled: result.toolsCalled, runIds: result.runIds, check: result.check, writer: result.writer,
+    ...(result.redlines ? { redlines: result.redlines } : {}), ...(result.skill ? { skill: result.skill } : {}),
+    ...(result.auditTrail ? { auditTrail: result.auditTrail } : {}),
     traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary };
 }
 
@@ -190,6 +216,8 @@ export async function analysisSessionSnapshot(store: AnalysisStore, userId: stri
           traceSteps: m.meta.traceSteps,
           durationMs: m.meta.durationMs,
           traceSummary: m.meta.traceSummary,
+          ...(m.meta.redlines ? { redlines: m.meta.redlines } : {}),
+          ...(m.meta.auditTrail ? { auditTrail: m.meta.auditTrail } : {}),
         } : {}),
       })),
     },

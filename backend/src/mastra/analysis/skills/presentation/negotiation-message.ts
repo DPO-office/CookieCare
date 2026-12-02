@@ -21,7 +21,9 @@ numbered list of asks. A table of changes (clause, current, proposed, reason) su
 attachment or for a call.
 
 Never concede on the user's behalf. A review covers only what was checked: do not tell the other side that the rest
-is accepted, that there will be no further comments, or that these are the only changes, unless the user said so.
+is accepted, that there will be no further comments, or that these are the only changes, unless the user said so. For
+the same reason, a review of part of the document cannot support a promise to sign once these points are fixed: that
+commitment is the user's to make after the rest has been looked at, so the message asks for the changes and stops there.
 
 Common mistakes: promising "no further comments" after a limited review; sending the internal review instead of the asks; vague asks ("please revisit liability"); too many
 minor points diluting the important ones; an apologetic or aggressive tone nobody asked for.`,

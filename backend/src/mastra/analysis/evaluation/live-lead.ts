@@ -27,13 +27,17 @@ const PRICE = { input: 1.40, output: 4.40 };
 const usd = (i: number, o: number) => (i * PRICE.input + o * PRICE.output) / 1e6;
 const RESERVE = 0.04;
 let spent = 0;
+/** Input tokens the provider reported as served from its prompt cache (still billed above at the full price). */
+let inputTotal = 0, cachedTotal = 0;
+const cachedNote = (c?: number) => c ? `  cached ${c}` : "";
 const stop = new AbortController();
 const realCall = doAssessorCall();
 const assessor: ModelCall = async input => {
   if (spent + RESERVE >= budget) throw new Error(`Budget $${budget} reached`);
   const out = await realCall(input);
   spent += usd(out.inputTokens, out.outputTokens);
-  console.log(`    model call in ${out.inputTokens} out ${out.outputTokens}  total $${spent.toFixed(3)}`);
+  inputTotal += out.inputTokens; cachedTotal += out.cachedInputTokens ?? 0;
+  console.log(`    model call in ${out.inputTokens} out ${out.outputTokens}${cachedNote(out.cachedInputTokens)}  total $${spent.toFixed(3)}`);
   return out;
 };
 
@@ -60,14 +64,18 @@ for (const ask of asks) {
       writerModel: doAgentModel(ANALYSIS_MODELS.writer), abortSignal: stop.signal,
       onAgentStep: u => {
         spent += usd(u.inputTokens, u.outputTokens);
-        console.log(`    ${(u.agent ?? "agent").padEnd(10)} in ${String(u.inputTokens).padStart(6)} out ${String(u.outputTokens).padStart(5)}  ` +
+        inputTotal += u.inputTokens; cachedTotal += u.cachedInputTokens ?? 0;
+        console.log(`    ${(u.agent ?? "agent").padEnd(10)} in ${String(u.inputTokens).padStart(6)} out ${String(u.outputTokens).padStart(5)}${cachedNote(u.cachedInputTokens)}  ` +
           `${(u.tools ?? []).join(",") || "(text)"}  total $${spent.toFixed(3)}`);
         if (spent + RESERVE >= budget) { console.log("  Budget reached: stopping."); stop.abort(); }
       } }, { actorId: actor, sessionId, message: ask });
     const ledger = (await store.listLedger(sessionId)).filter(e => result.runIds.includes(e.runId));
     const counts: Record<string, number> = {};
     for (const e of ledger) counts[e.verdict] = (counts[e.verdict] ?? 0) + 1;
-    rows.push({ ask, result, ledger });
+    // The brief and scope decisions show why each provision was checked (requested, proposed by the specialist, partner rule).
+    const runs = (await Promise.all(result.runIds.map(id => store.getRun(sessionId, id)))).filter(Boolean)
+      .map(r => ({ id: r!.id, status: r!.status, brief: r!.brief, scope: r!.scope }));
+    rows.push({ ask, result, ledger, runs });
     md.push("---", "", `## ${ask}`, "", `$${(spent - before).toFixed(3)} · ${Math.round((Date.now() - started) / 1000)}s · tools: ${result.toolsCalled.join(", ")}`,
       `writer: ${result.writer ? `skills ${result.writer.skills.join(", ") || "none"}, revisions ${result.writer.revisions}${result.writer.failed ? ", FAILED" : ""}` : "not used"}`,
       `stopped: lead ${result.stops.lead}; writer ${result.stops.writer ?? "-"}` +
@@ -82,7 +90,8 @@ for (const ask of asks) {
     rows.push({ ask, error: String(error) });
   }
 }
-md.splice(1, 0, `Spent $${spent.toFixed(3)} of $${budget}.`);
+md.splice(1, 0, `Spent $${spent.toFixed(3)} of $${budget} (full price). Input tokens ${inputTotal}, of which the provider ` +
+  `reported ${cachedTotal} as cached (${inputTotal ? Math.round(100 * cachedTotal / inputTotal) : 0}%).`);
 const out = `${root}evaluation-runs/analysis-live/${new Date().toISOString().replace(/[:.]/g, "-")}-${label}`;
 mkdirSync(out, { recursive: true });
 writeFileSync(`${out}/report.md`, md.join("\n"));

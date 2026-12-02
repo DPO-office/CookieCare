@@ -104,7 +104,7 @@ export function deriveHypotheticalMany(doc: AnalysisDocument, edits: Hypothetica
   }
   let text = doc.text;
   for (const { edit, section } of [...sorted].reverse()) {
-    text = `${text.slice(0, section.start)}${edit.replacementText.trim()}${text.slice(section.end)}`;
+    text = `${text.slice(0, section.start)}${keepNumbering(text, section, edit.replacementText.trim())}${text.slice(section.end)}`;
   }
   const refs = edits.map(e => e.sectionRef).join(", ");
   const originId = doc.derivedFrom?.docId ?? doc.id;
@@ -113,6 +113,20 @@ export function deriveHypotheticalMany(doc: AnalysisDocument, edits: Hypothetica
   const derived = buildDocument({ id: newId, sessionId: doc.sessionId, name: `${baseName} (what-if: ${originRef} changed)`,
     order: doc.order, text, derivedFrom: { docId: originId, sectionRef: originRef } });
   return { ...derived, profile: doc.profile };
+}
+
+/**
+ * The replacement keeps the section's number (and its title, when the title is a line of its own), so the changed
+ * section can still be found as "2.5" in the what-if copy. Replacement text that already starts with the number is used as is.
+ */
+function keepNumbering(text: string, section: { ref: string | null; heading: string; start: number; end: number }, replacement: string): string {
+  if (!section.ref || replacement.startsWith(section.ref)) return replacement;
+  const original = text.slice(section.start, section.end);
+  const firstLine = original.split("\n", 1)[0]!.trim();
+  const rest = original.slice(original.indexOf("\n") + 1).trim();
+  const titleLine = original.includes("\n") && rest.length > 0 && firstLine.startsWith(section.ref) && firstLine.length <= 120 &&
+    !/[.;:]$/.test(firstLine);
+  return titleLine ? `${firstLine}\n${replacement}` : `${section.ref} ${replacement}`;
 }
 
 /** A what-if copy of a document with one section replaced. Checked like any other document and marked hypothetical. */

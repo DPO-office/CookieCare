@@ -13,7 +13,10 @@ export function parseCitation(raw: string): ParsedCitation[] {
   const text = raw.replace(/[–—]/g, "-").replace(/\s+/g, " ").trim();
   const grouping = GROUPING.exec(text);
   if (grouping) return [{ tokens: [], grouping: `${grouping[1]!.toLowerCase()}:${grouping[2]!.toLowerCase()}` }];
-  const body = text.replace(LEADING_WORDS, "");
+  // "Article 28, 3.(a)" is one provision written with a comma: what follows the comma is a paragraph number with its
+  // own dot ("1.", "3.(a)"), not a second article. A comma before a plain number ("Articles 28, 29") is still a list,
+  // and "1798.100, 1798.105" keeps its decimal numbers.
+  const body = text.replace(LEADING_WORDS, "").replace(/,\s*([0-9]+[a-z]?)\.(?![0-9])\s*/gi, "($1)");
   const range = /^([0-9]+)\s*(?:-|to)\s*([0-9]+)\b/.exec(body);
   if (range) {
     const from = Number(range[1]), to = Number(range[2]);
@@ -65,8 +68,13 @@ type Citable = { id: string; citation: { label: string; path: string[] } };
  * (a)–(h)). A lead-in is itself a duty, so it is never dropped in favour of its points.
  */
 export function matchCitation<T extends Citable>(raw: string, cards: T[]): T[] {
-  const parsed = parseCitation(raw);
+  // A citation that is exactly a card's own label names that card and what lies inside it, whatever the label's style.
   const byLabel = cards.filter(c => normalizeLabel(c.citation.label) === normalizeLabel(raw));
+  if (byLabel.length) {
+    const within = (inner: string[], outer: string[]) => outer.length <= inner.length && outer.every((e, i) => inner[i] === e);
+    return cards.filter(c => byLabel.some(l => within(c.citation.path, l.citation.path)));
+  }
+  const parsed = parseCitation(raw);
   if (!parsed.length) return byLabel;
   const covered = cards.filter(c => parsed.some(p => citationCovers(p, c.citation.path)));
   return covered.length ? covered : byLabel;

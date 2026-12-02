@@ -182,6 +182,24 @@ async function assessPart(input: ReadingInput, pack: Pack | null): Promise<Asses
   const first = await assessGroup(call, cards, subject, input.note, context(pack));
   add(first.usage);
   let elements = first.elements;
+
+  // An item answered with no reasoning (or not at all) is a failed answer, usually from a batch of long rules. Ask
+  // again once for those rules only, in halves, before it can become "needs review" (live runs 2026-12-01: 2 of 5).
+  const blankIds = new Set(elements.filter(e => e.blank).map(e => e.elementId));
+  if (blankIds.size) {
+    const blankCards = cards.filter(c => checklistOf(c).some(i => blankIds.has(i.id)));
+    const half = Math.ceil(blankCards.length / 2);
+    const groups = blankCards.length > 1 ? [blankCards.slice(0, half), blankCards.slice(half)] : [blankCards];
+    const retried = await Promise.all(groups.map(g => assessGroup(call, g, subject, input.note, context(pack)).catch(() => null)));
+    for (const r of retried) {
+      if (!r) continue;
+      add(r.usage);
+      elements = elements.map(e => {
+        const again = blankIds.has(e.elementId) ? r.elements.find(a => a.elementId === e.elementId) : undefined;
+        return again && !again.blank ? again : e;
+      });
+    }
+  }
   let secondLook = false;
   const descriptions = new Map(cards.flatMap(c => checklistOf(c).map(i => [i.id, i.description] as const)));
   /** A wider excerpt for a second reading of some items: their located passages plus word-search candidates not shown. */
@@ -219,7 +237,10 @@ async function assessPart(input: ReadingInput, pack: Pack | null): Promise<Asses
   let verified = 0;
   if (input.verify) {
     const strict = input.request?.strictness === "strict";
-    const chosen = elements.filter(e => e.status === "not_met" || e.rejectedQuotes.length > 0 || (strict && e.status === "partial"));
+    // A shortfall on a requirement that does not ask the document for content (an option, a rule that applies by law,
+    // a public body's power, a party's own conduct) is a likely misreading, so a second lawyer looks at it too.
+    const notContent = (e: CheckedElement) => !!e.asks && e.asks !== "content" && (e.status === "not_met" || e.status === "partial");
+    const chosen = elements.filter(e => e.status === "not_met" || e.rejectedQuotes.length > 0 || (strict && e.status === "partial") || notContent(e));
     if (chosen.length) {
       verified = chosen.length;
       const ids = new Set(chosen.map(e => e.elementId));

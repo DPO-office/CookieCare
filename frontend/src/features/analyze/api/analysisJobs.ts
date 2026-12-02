@@ -1,5 +1,5 @@
 import { apiUrl } from "../../../config";
-import type { AnalysisTraceStep } from "../types";
+import type { AnalysisTraceStep, RedlineDelivery } from "../types";
 
 /** Mirrors backend UserQuestion from modules/analysis/pac/types. */
 export type AnalysisOpenQuestion = {
@@ -36,6 +36,8 @@ export type AnalysisJobResult = {
   traceSteps?: AnalysisTraceStep[];
   durationMs?: number;
   traceSummary?: string;
+  redlines?: RedlineDelivery[];
+  auditTrail?: { entries: unknown[] } & Record<string, unknown>;
 };
 
 export type AnalysisJobOutcome =

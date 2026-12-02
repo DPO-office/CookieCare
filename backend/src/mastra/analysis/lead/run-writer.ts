@@ -12,7 +12,7 @@ export interface WriterDeps {
   skills: PresentationSkill[];
   /** Pieces of the answer as they are written, with facts already filled in (live typing in the app). */
   onToken?: (delta: string) => void;
-  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; agent?: string; tools?: string[] }) => void;
+  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number; agent?: string; tools?: string[] }) => void;
   abortSignal?: AbortSignal;
 }
 
@@ -53,7 +53,7 @@ export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (t
     onStepFinish: (step: Step) => {
       stepsThisCall++;
       if (step.text?.trim()) lastText = step.text;
-      deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, agent: "writer", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
+      deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, cachedInputTokens: (step.usage as { cachedInputTokens?: number } | undefined)?.cachedInputTokens ?? 0, agent: "writer", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
     },
   };
 

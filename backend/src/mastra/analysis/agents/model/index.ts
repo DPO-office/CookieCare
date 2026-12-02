@@ -31,6 +31,7 @@ export function doAssessorCall(model = ANALYSIS_MODELS.assessor, reasoning = ANA
       if (!/HTTP 400|HTTP 422/.test(String(error))) throw error;
       result = await client.chat(base);
     }
-    return { text: result.text, inputTokens: result.usage?.inputTokens ?? 0, outputTokens: result.usage?.outputTokens ?? 0 };
+    return { text: result.text, inputTokens: result.usage?.inputTokens ?? 0, outputTokens: result.usage?.outputTokens ?? 0,
+      cachedInputTokens: result.usage?.cachedInputTokens ?? 0 };
   };
 }

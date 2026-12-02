@@ -65,6 +65,12 @@ test("markers: places read as references, table cells stay whole, and a missing 
   facts.findings.set("F1", { id: "F1", citation: "Rule 3", verdict: "partial", source: "law", disputed: false });
   facts.laws.set("L1", { id: "L1", citation: "Rule 3", text: "at the choice of the controller" });
   assert.equal(expandMarkers("It must delete {{Q1|where}}; see ({{Q1|where}}).", facts).text, "It must delete (2.5, p. 4); see (2.5, p. 4).");
+  // Two places inside one bracket the writer opened are not bracketed again, and the same place twice reads once.
+  facts.quotes.set("Q2", { id: "Q2", docName: "a", where: "2.5, p. 4", text: "within 90 days" });
+  facts.quotes.set("Q3", { id: "Q3", docName: "a", where: "9.2, p. 7", text: "not a competitor" });
+  assert.equal(expandMarkers("“a” and “b” ({{Q1|where}}, {{Q2|where}}).", facts).text, "“a” and “b” (2.5, p. 4).");
+  assert.equal(expandMarkers("“a” ({{Q1|where}}; {{Q3|where}}).", facts).text, "“a” (2.5, p. 4; 9.2, p. 7).");
+  assert.equal(expandMarkers("“a” {{Q1|where}} and later {{Q3|where}}.", facts).text, "“a” (2.5, p. 4) and later (9.2, p. 7).");
   assert.equal(expandMarkers("“at the choice” {{L1|cite}} and {{L1|cite}} says so", facts).text, "“at the choice” (Rule 3) and Rule 3 says so");
   assert.equal(expandMarkers("| {{F1\\|cite}} | {{F1\\|verdict}} | {{Q1|text}} |", facts).text, "| Rule 3 | Partially met | “delete all data \\| copies” |");
   assert.deepEqual(expandMarkers("| {{F1\\|verdict}} |", facts).unknown, []);

@@ -5,7 +5,7 @@ import {
   deleteAnalysisHistoryEntry,
   type AnalysisHistoryItem,
 } from "../api/analyzeApi";
-import type { AnalysisTraceStep, Message } from "../types";
+import type { AnalysisTraceStep, Message, RedlineDelivery } from "../types";
 
 export type { AnalysisHistoryItem };
 
@@ -19,8 +19,11 @@ function snapshotToMessages(
       traceSteps?: AnalysisTraceStep[];
       durationMs?: number;
       traceSummary?: string;
+      redlines?: RedlineDelivery[];
+      auditTrail?: { entries: unknown[] } & Record<string, unknown>;
     }>;
-  }
+  },
+  sessionId?: string
 ): Message[] {
   // Full conversation replay (multi-turn)
   if (conversation?.turns && conversation.turns.length > 0) {
@@ -32,6 +35,8 @@ function snapshotToMessages(
         ...(t.traceSteps?.length ? { traceSteps: t.traceSteps } : {}),
         ...(t.durationMs != null ? { durationMs: t.durationMs } : {}),
         ...(t.traceSummary ? { traceSummary: t.traceSummary } : {}),
+        ...(t.redlines?.length ? { redlines: t.redlines, ...(sessionId ? { sessionId } : {}) } : {}),
+        ...(t.auditTrail ? { auditTrail: t.auditTrail } : {}),
       }));
     if (msgs.length > 0) return msgs;
   }
@@ -90,7 +95,8 @@ export function useAnalysisHistory(authToken: string) {
             const messages = snapshotToMessages(
               item.title,
               snapshot.renderedOutput,
-              snapshot.conversation
+              snapshot.conversation,
+              snapshot.sessionId
             );
             if (messages.length > 0) {
               return { messages, docName, sessionId: snapshot.sessionId };

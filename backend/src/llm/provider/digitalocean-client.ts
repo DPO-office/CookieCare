@@ -26,7 +26,7 @@ export interface DoChatRequest {
 export interface DoChatResult {
   text: string;
   finishReason: string | null;
-  usage: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
+  usage: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; cachedInputTokens?: number | null } | null;
   rawResponse: unknown;
 }
 
@@ -85,7 +85,8 @@ export class DigitalOceanInferenceClient {
 
         const raw = await response.json() as {
           choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
-          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
+          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown; cache_read_input_tokens?: unknown;
+            cached_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } };
         };
         const choice = raw.choices?.[0];
         const message = choice?.message as { content?: unknown; reasoning_content?: unknown } | undefined;
@@ -97,7 +98,10 @@ export class DigitalOceanInferenceClient {
 
         const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
         const usage = raw.usage ? { inputTokens: number(raw.usage.prompt_tokens),
-          outputTokens: number(raw.usage.completion_tokens), totalTokens: number(raw.usage.total_tokens) } : null;
+          outputTokens: number(raw.usage.completion_tokens), totalTokens: number(raw.usage.total_tokens),
+          // Input tokens served from the provider's prompt cache (field name differs between API styles).
+          cachedInputTokens: number(raw.usage.cache_read_input_tokens) ?? number(raw.usage.prompt_tokens_details?.cached_tokens) ??
+            number(raw.usage.cached_tokens) } : null;
 
         if (isTruncated) {
           return {

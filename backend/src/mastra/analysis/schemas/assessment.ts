@@ -2,12 +2,23 @@ import { z } from "zod";
 import { ModelQuoteSchema, VerdictSchema } from "./common.js";
 
 export const PositionSchema = z.enum(["preferred", "fallback", "unacceptable", "not_covered"]);
+
+/**
+ * What a requirement asks of the document being checked. Only "content" can be missing from it; the other kinds are
+ * satisfied, or not, outside the document, so their absence is never a "not met" of the document.
+ */
+export const RequirementAskSchema = z.enum(["content", "option", "by_law", "authority", "party_duty"]);
+export type RequirementAsk = z.infer<typeof RequirementAskSchema>;
 export type Position = z.infer<typeof PositionSchema>;
 
 /** What the Assessor returns for one group of checklist items. Code checks every quote afterwards. */
 export const AssessorOutputSchema = z.object({
   elements: z.array(z.object({
     elementId: z.string().describe("The id of the checklist item, exactly as given"),
+    asks: RequirementAskSchema.nullable().optional().describe("What the requirement asks of this document: content = something " +
+      "the document must contain; option = something it may do but need not; by_law = a rule that applies by force of law " +
+      "whatever the document says; authority = a power or task of a public body; party_duty = a duty a party meets by its " +
+      "own conduct outside the document"),
     status: VerdictSchema.describe("met = the document clearly does it; partial = some of it, or with a weakening condition; " +
       "not_met = nothing in the document does it; not_applicable = the item does not apply to this document; " +
       "needs_review = you cannot decide from the text"),

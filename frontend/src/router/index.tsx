@@ -44,6 +44,7 @@ const AskAILawyer = lazy(() => import("../features/askAILawyer"));
 const NegotiateHub = lazy(() => import("../features/negotiate"));
 const QueueManager = lazy(() => import("../features/queue"));
 const LibraryManager = lazy(() => import("../features/vault"));
+const SkillsPage = lazy(() => import("../features/skills/SkillsPage"));
 const VulnerabilityScannerView = lazy(() => import("../features/vulnerabilityScanner"));
 const DPAReviewer = lazy(() => import("../features/dpaReviewer"));
 const VendorReview = lazy(() => import("../features/vendorReview"));
@@ -94,6 +95,7 @@ export const router = createBrowserRouter([
           { path: "negotiate",    element: withSuspense(<NegotiateHub />) },
           { path: "compare",      element: withSuspense(<LORAAI mode="compare" />) },
           { path: "vault",        element: withSuspense(<LibraryManager />) },
+          { path: "skills",       element: withSuspense(<SkillsPage />) },
           { path: "queue",        element: withSuspense(<QueueManager />) },
           { path: "workspace",    element: withSuspense(<LORAAI mode="workspace" />) },
           { path: "cookie-scanner",         element: withSuspense(<CookieScanner />) },

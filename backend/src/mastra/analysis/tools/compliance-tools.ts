@@ -129,9 +129,13 @@ export function createComplianceTools(state: ComplianceRunState) {
       const results: Record<string, unknown> = {};
       const citationByRuleId = new Map<string, string>();
       for (const d of state.run.scope) for (const item of d.items) citationByRuleId.set(item.ruleId, item.citationLabel);
-      for (let i = 0; i < todo.length; i += PARALLEL_BATCHES) {
+      // The first batch runs alone so the provider caches the shared opening of the prompt (the document); the rest
+      // then run in parallel and read it at the cached price instead of all missing the cache together.
+      const groups = todo.length > 1 ? [todo.slice(0, 1)] : [];
+      for (let i = groups.length; i < todo.length; i += PARALLEL_BATCHES) groups.push(todo.slice(i, i + PARALLEL_BATCHES));
+      for (const group of groups) {
         if (state.abortSignal?.aborted) break;
-        await Promise.all(todo.slice(i, i + PARALLEL_BATCHES).map(async key => {
+        await Promise.all(group.map(async key => {
           if (state.abortSignal?.aborted) return;
           const batch = pending.get(key)!;
           const citations = batch.ruleIds.map(id => citationByRuleId.get(id)).filter((c): c is string => !!c);

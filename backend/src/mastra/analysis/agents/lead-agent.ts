@@ -15,12 +15,13 @@ import { createSessionTools } from "../tools/session-tools.js";
  * tools can only reach this session.
  */
 export function createLeadAgent(ctx: LeadContext, model: MastraModelConfig, compliance: Omit<ComplianceDeps, "store" | "catalog">,
-  runs: ComplianceRun[] = [], notes: string[] = [], options: { writer?: boolean } = {}): Agent {
+  runs: ComplianceRun[] = [], notes: string[] = [], options: { writer?: boolean; extraTools?: Record<string, unknown> } = {}): Agent {
   return new Agent({
     id: "lead-agent",
     name: "Legal analysis assistant",
     instructions: leadAgentPrompt(ctx.documents, runs, notes, options),
     model,
-    tools: { ...createDocumentTools(ctx), ...createKnowledgeTools(ctx), ...createSessionTools(ctx), ...createLeadTools(ctx, compliance) },
+    tools: { ...createDocumentTools(ctx), ...createKnowledgeTools(ctx), ...createSessionTools(ctx), ...createLeadTools(ctx, compliance),
+      ...(options.extraTools ?? {}) } as never,
   });
 }

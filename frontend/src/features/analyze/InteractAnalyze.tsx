@@ -20,6 +20,7 @@ import { toPromptLibraryId } from "./api/analysisJobs";
 import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLandingStyles";
 import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { ensureAnalyzeStyles } from "./ensureAnalyzeStyles";
+import { useApprovedSkillOptions } from "../skills/useApprovedSkillOptions";
 
 export default function InteractAnalyze() {
   useStyleSheet("premium-chat-landing", PREMIUM_CHAT_LANDING_STYLES);
@@ -53,6 +54,8 @@ export default function InteractAnalyze() {
   const [answerStyle, setAnswerStyle] = useState<AnswerStyle>("auto");
   const [analysisDepth, setAnalysisDepth] = useState<AnalysisDepth>("lite");
   const [playbookDocId, setPlaybookDocId] = useState<string | null>(null);
+  const [skillId, setSkillId] = useState("");
+  const skillOptions = useApprovedSkillOptions();
   const [validationMessage, setValidationMessage] = useState("");
 
   // ── Modal open flags ─────────────────────────────────────────────────────
@@ -119,7 +122,8 @@ export default function InteractAnalyze() {
       answerStyle,
       analysisDepth,
       promptLibraryId,
-      playbookDocId
+      playbookDocId,
+      skillId || null
     );
   };
 
@@ -299,6 +303,9 @@ export default function InteractAnalyze() {
               answerStyle={answerStyle}
               analysisDepth={analysisDepth}
               onSetAnswerStyle={setAnswerStyle}
+              skillOptions={skillOptions}
+              skillId={skillId}
+              onSetSkill={setSkillId}
               onSetAnalysisDepth={setAnalysisDepth}
               canAnalyze={canAnalyze}
               isAnalyzing={analysis.isAnalyzing}

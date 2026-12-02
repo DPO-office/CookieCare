@@ -20,6 +20,13 @@ import { buildFactsPacket } from "../utils/facts-packet.js";
 import type { PacketInput } from "../utils/facts-packet.js";
 import { runWriter } from "./run-writer.js";
 import { createStepGuard } from "../utils/step-guard.js";
+import { editorSuggestion } from "../utils/redline.js";
+import { buildAuditTrail, skillForWriter, sourcesSection } from "../utils/deliverables.js";
+import type { AuditTrail } from "../utils/deliverables.js";
+import { outcomeLabels } from "../skills/user/rulebook.js";
+import type { Redline } from "../utils/redline.js";
+import { createRunSkillTool, newSkillRunState, skillNotDone } from "../specialists/skill/run-skill.js";
+import type { LoadedSkill, SkillPhase } from "../specialists/skill/run-skill.js";
 import type { AnswerProblem, AnswerSources } from "../utils/validate-answer.js";
 
 export interface LeadDeps {
@@ -35,7 +42,7 @@ export interface LeadDeps {
   /** Earlier messages replayed to the agent (the ledger holds the findings themselves). */
   historyLimit?: number;
   /** Every agent step of the lead and of any specialist it calls, for cost tracking and caps. */
-  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; agent?: string; tools?: string[] }) => void;
+  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number; agent?: string; tools?: string[] }) => void;
   /** Each tool the lead agent calls, as it is called (progress messages in the app). */
   onTool?: (toolId: string) => void;
   abortSignal?: AbortSignal;
@@ -50,6 +57,11 @@ export interface LeadDeps {
   onToken?: (delta: string) => void;
   /** Called when the analysis is done and the answer is being written. */
   onWriting?: () => void;
+  /** The model that runs a user's skill (defaults to the specialist model). */
+  skillModel?: MastraModelConfig;
+  /** Saves the marked-up copy of a document for the app's editor (pending suggestions); omitted in tests and scripts. */
+  saveWorkingCopy?: (userId: string, copy: { title: string; text: string;
+    suggestions: { originalText: string; proposedText: string; comment: string }[] }) => Promise<{ fileId: string; title: string }>;
   /** Optional live user-facing trace step emitter (verified code-level work steps). */
   onTrace?: (step: TraceStep) => void;
   /** Pre-turn steps emitted by the caller (e.g. document upload extraction) to include in persisted turn history. */
@@ -78,9 +90,21 @@ export interface LeadResult {
   durationMs: number;
   /** Compact one-line summary for the collapsed thinking pill. */
   traceSummary: string;
+  /** The audit trail of a skill run, built by code from the recorded results and changes (most serious first). */
+  auditTrail?: AuditTrail;
+  /** Documents with suggested changes from this message: how many, and the working copy made for the editor. */
+  redlines?: { docId: string; docName: string; count: number; workingCopy: { fileId: string; title: string } | null }[];
+  /** The skill the user picked, when there was one: the exact versions that ran and the steps reported. */
+  skill?: { skillId: string; version: number; name: string; ran: { name: string; version: number; depth: number }[];
+    phases: SkillPhase[]; stopReason: string | null };
 }
 
 /** A finished tool call as a step reports it: name, input and output, whichever shape the model layer uses. */
+/** Block references ("(b72: …)", "[b12]") are internal and never reach the reader's trace. */
+function withoutBlockRefs(text: string): string {
+  return text.replace(/\s*[([]\s*b\d+\b[^)\]]*[)\]]/g, "").replace(/\s{2,}/g, " ").trim();
+}
+
 function toolOutput(item: unknown): { name: string | null; args: Record<string, unknown>; result: unknown } {
   const raw = item as { toolName?: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown; payload?: unknown };
   const p = (raw?.payload ?? raw) as typeof raw;
@@ -262,7 +286,9 @@ function recordLeadToolTrace(
  */
 export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; sessionId: string; message: string;
   /** Facts the app knows that are not in the message (e.g. which upload the user marked as their playbook). */
-  notes?: string[] }): Promise<LeadResult> {
+  notes?: string[];
+  /** The approved skill (and its pinned chain) the user picked for this message. */
+  skill?: LoadedSkill }): Promise<LeadResult> {
   if (await deps.store.sessionOwner(input.sessionId) !== input.actorId) throw new Error("Session not found");
   const startedAt = deps.startedAt ?? Date.now();
   let traceSteps: TraceStep[] = [...(deps.initialTraceSteps ?? [])];
@@ -317,14 +343,26 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       "docs-profile",
       unprofiled.length === 1 ? `Identified ${unprofiled[0]!.name}` : `Identified ${unprofiled.length} documents`,
       "done",
-      { stage: "documents", ...(detail ? { detail } : {}) },
+      { stage: "documents", ...(detail ? { detail: withoutBlockRefs(detail) } : {}) },
     ));
   }
   const history = await deps.store.listMessages(input.sessionId, deps.historyLimit ?? 20);
+  // A skill the user picked: the lead hands the work to the skill runner (run_skill) instead of doing it itself.
+  if (input.skill) ctx.skillTurn = { loaded: input.skill, state: newSkillRunState(), stopReason: null, ran: false };
+  const skillTool = ctx.skillTurn ? createRunSkillTool({ ctx, model: deps.skillModel ?? deps.specialistModel, loaded: ctx.skillTurn.loaded,
+    compliance: { specialistModel: deps.specialistModel, assessor: deps.assessor, onTrace: emitTrace,
+      ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
+      ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
+    onTrace: emitTrace, ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}), ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
+    ctx.skillTurn) : null;
+  const skillNotes = input.skill ? [`The user picked the skill "${input.skill.root.name}" for this request (${input.skill.root.description}). ` +
+    "Do the work it describes by calling run_skill once, with the user's request and any specifics; do not do the skill's work yourself. " +
+    "Then hand its results to the writer, including what the skill says the deliverable must contain and every step it did not do."] : [];
   const agent = createLeadAgent(ctx, deps.leadModel, { specialistModel: deps.specialistModel, assessor: deps.assessor,
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
-    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, input.notes ?? [], { writer: !!deps.writerModel });
+    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...(input.notes ?? []), ...skillNotes], { writer: !!deps.writerModel,
+    ...(skillTool ? { extraTools: { run_skill: skillTool } } : {}) });
 
   const toolsCalled: string[] = [];
   const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set() };
@@ -360,6 +398,9 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     const result = await agent.generate(messages, {
       maxSteps,
       prepareStep: guard.prepareStep as never,
+      // The lead agent routes, reads and hands notes to the writer; compliance verdicts come from the assessor.
+      // Matching specialist and writer at low reasoning avoids burning thousands of hidden thinking tokens per step.
+      providerOptions: { digitalocean: { reasoningEffort: process.env.ANALYSIS_LEAD_REASONING ?? "low" } },
       ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
       onStepFinish: step => {
         leadSteps++;
@@ -372,7 +413,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
           recordLeadToolTrace(traceState, ctx, item, emitTrace);
         }
         if (step.text) lastText = step.text;
-        deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, agent: "lead", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
+        deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, cachedInputTokens: (step.usage as { cachedInputTokens?: number } | undefined)?.cachedInputTokens ?? 0, agent: "lead", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
       },
       onIterationComplete: async ({ isFinal, text: draft }) => {
         if (!isFinal) return;
@@ -382,7 +423,10 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
             "is still open. Do it, or mark it blocked with the reason, then hand over." };
         }
         if (revisions >= MAX_REVISIONS || !draft.trim()) return;
-        const problems = validateAnswer(draft, await sources());
+        const found = validateAnswer(draft, await sources());
+        // When a writer presents the answer from the facts packet, its own review checks quotes, verdicts and gaps
+        // on the real user-facing output; only bounce the lead back here if it drew a compliance conclusion without a check.
+        const problems = deps.writerModel ? found.filter(p => p.kind === "unrecorded_conclusion") : found;
         if (!problems.length) return;
         revisions++;
         return { continue: true, feedback: "Before this answer is shown, the system checked it against the documents and the recorded " +
@@ -406,15 +450,20 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       stage: "writer", detail: "Organizing verified findings, quotes, and citations",
     }));
     try {
-      const packet = buildFactsPacket({ userMessage: input.message, history, appNotes: input.notes ?? [], documents: ctx.documents,
+      const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
+      const packet = buildFactsPacket({ userMessage: input.message, history, appNotes: [...(input.notes ?? []), ...redlineNotes(changes, ctx), ...(input.skill ? [
+        `The user picked the skill "${input.skill.root.name}": the deliverables and format it asks for (described in the analyst's notes) are the format the user chose.`] : [])],
+        documents: ctx.documents,
         analystNotes: text, verifiedQuotes: turnFacts.quotes, lawTexts: turnFacts.lawTexts, links, notDone: await notDoneFor(ctx),
         ledger: await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts) });
-      const written = await runWriter({ model: deps.writerModel, skills: deps.presentationSkills ?? PRESENTATION_SKILLS,
+      const written = await runWriter({ model: deps.writerModel,
+        skills: [...(deps.presentationSkills ?? PRESENTATION_SKILLS), ...(input.skill ? skillForWriter(input.skill.root) : [])],
         ...(deps.onToken ? { onToken: deps.onToken } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
         ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
       packet, async draft => {
         const base = await sources();
-        return validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text)] });
+        return validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text),
+          ...changes.map(c => c.insertText).filter(Boolean)] });
       });
       if (written.text.trim()) {
         text = written.text;
@@ -447,6 +496,27 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   if (problems.length) text = `${text}\n\n---\nNote from the system: these points could not be confirmed against the documents ` +
     `and recorded results:\n${problems.map(p => `- ${p.detail}`).join("\n")}`;
 
+  const redlines = await deliverRedlines(deps, input.actorId, input.sessionId, ctx);
+  if (redlines.length) text = `${text}\n\n---\n${redlines.map(r => `**Suggested changes:** ${r.count} change${r.count === 1 ? "" : "s"} to ${r.docName}` +
+    (r.workingCopy ? ` are ready to review and accept in "${r.workingCopy.title}". A Word copy with tracked changes can be downloaded.`
+      : " are recorded. A Word copy with tracked changes can be downloaded.")).join("\n")}`;
+
+  // A skill run's audit trail and sources, built by code from what was recorded (never written by a model).
+  let auditTrail: AuditTrail | undefined;
+  if (ctx.skillTurn?.ran) {
+    const turnLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
+    const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
+    const root = ctx.skillTurn.loaded.root;
+    if (turnLedger.length || changes.length)
+      auditTrail = buildAuditTrail(turnLedger, changes, ctx.documents, { skill: { name: root.name, version: root.version }, outcomes: outcomeLabels(root) });
+    const runs = (await Promise.all([...new Set(ctx.runsTouched)].map(id => deps.store.getRun(input.sessionId, id)))).filter(Boolean);
+    const subjectIds = new Set([...runs.flatMap(r => r!.brief.documents.filter(d => d.role === "subject").map(d => d.docId)), ...changes.map(c => c.docId)]);
+    const rulebookIds = new Set(runs.flatMap(r => [r!.brief.playbookDocId, ...r!.brief.documents.filter(d => d.role === "playbook").map(d => d.docId)]).filter(Boolean));
+    const sources = sourcesSection({ checked: ctx.documents.filter(d => subjectIds.has(d.id)), rulebooks: ctx.documents.filter(d => rulebookIds.has(d.id)),
+      ledger: turnLedger, links: ctx.links.list.filter(l => l.status === "fetched") });
+    if (sources) text = `${text}\n\n${sources}`;
+  }
+
   const uniqueRunIds = [...new Set(ctx.runsTouched)];
   const touchedRuns = await Promise.all(uniqueRunIds.map(id => deps.store.getRun(input.sessionId, id)));
   const awaitingScope = touchedRuns.some(r => r?.status === "awaiting_scope_confirmation");
@@ -468,15 +538,20 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     stopped: stops.lead !== "finished" || (stops.writer !== null && stops.writer !== "finished"),
   });
 
+  // Which skill versions produced this answer (audit): the picked version and every chained one that ran.
+  const skill: LeadResult["skill"] = ctx.skillTurn ? { skillId: ctx.skillTurn.loaded.root.skillId, version: ctx.skillTurn.loaded.root.version,
+    name: ctx.skillTurn.loaded.root.name, ran: ctx.skillTurn.state.ran.map(x => ({ name: x.name, version: x.version, depth: x.depth })),
+    phases: ctx.skillTurn.state.phases, stopReason: ctx.skillTurn.stopReason } : undefined;
   const now = new Date().toISOString();
   await deps.store.appendMessage({ id: newId("m"), sessionId: input.sessionId, role: "user", text: input.message, createdAt: now });
   await deps.store.appendMessage({
     id: newId("m"), sessionId: input.sessionId, role: "assistant", text, createdAt: new Date().toISOString(),
-    meta: { traceSteps: finalSteps, durationMs, traceSummary },
+    meta: { traceSteps: finalSteps, durationMs, traceSummary, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}), ...(auditTrail ? { auditTrail } : {}) },
   });
   return {
     text, toolsCalled, runIds: uniqueRunIds, profiled: profiled.calls, check: { revisions, problems }, writer, stops,
-    traceSteps: finalSteps, durationMs, traceSummary,
+    traceSteps: finalSteps, durationMs, traceSummary, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
+    ...(auditTrail ? { auditTrail } : {}),
   };
 }
 
@@ -484,6 +559,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
 async function notDoneFor(ctx: LeadContext): Promise<string[]> {
   const out = (ctx.tasks ?? []).filter(t => t.status !== "done")
     .map(t => `${t.deliverable}: ${t.status === "blocked" ? `blocked (${t.reason})` : "not done"}`);
+  out.push(...skillNotDone(ctx.skillTurn));
   for (const runId of new Set(ctx.runsTouched)) {
     const run = await ctx.store.getRun(ctx.sessionId, runId);
     for (const w of run?.openWork ?? []) out.push(`Compliance check: ${w}`);
@@ -497,4 +573,43 @@ async function ledgerForAnswer(store: AnalysisStore, sessionId: string, runsTouc
   if (facts.runsRead.has("*")) return all;
   const runs = new Set([...runsTouched, ...facts.runsRead]);
   return all.filter(e => runs.has(e.runId) || facts.entriesRead.has(e.id));
+}
+
+/** The changes still proposed on the documents this message touched. */
+async function proposedRedlines(store: AnalysisStore, sessionId: string, touched: Set<string> | undefined): Promise<Redline[]> {
+  if (!touched?.size) return [];
+  return (await store.listRedlines(sessionId)).filter(r => touched.has(r.docId) && r.status === "proposed");
+}
+
+/** What the writer is told about the changes: clause, words removed and added, and why (it summarises; code delivers them). */
+function redlineNotes(changes: Redline[], ctx: LeadContext): string[] {
+  if (!changes.length) return [];
+  const byDoc = new Map<string, Redline[]>();
+  for (const c of changes) byDoc.set(c.docId, [...(byDoc.get(c.docId) ?? []), c]);
+  return [...byDoc].map(([docId, list]) => `Suggested changes to ${ctx.documents.find(d => d.id === docId)?.name ?? docId} ` +
+    `(${list.length}; the full marked-up document is delivered separately, so summarise them, do not reproduce the document):\n` +
+    list.slice(0, 40).map(c => `- clause ${c.clauseRef}: ${c.deleteText ? `delete "${c.deleteText.slice(0, 200)}"` : ""}` +
+      `${c.deleteText && c.insertText ? ", " : ""}${c.insertText ? `insert "${c.insertText.slice(0, 300)}"` : ""} (reason: ${c.reason.slice(0, 200)})`).join("\n"));
+}
+
+/** For each document with changes: a working copy for the app's editor (when the app provides one) and the count. */
+async function deliverRedlines(deps: LeadDeps, actorId: string, sessionId: string, ctx: LeadContext): Promise<NonNullable<LeadResult["redlines"]>> {
+  const changes = await proposedRedlines(deps.store, sessionId, ctx.redlinesTouched);
+  const out: NonNullable<LeadResult["redlines"]> = [];
+  for (const docId of new Set(changes.map(c => c.docId))) {
+    const doc = ctx.documents.find(d => d.id === docId);
+    if (!doc) continue;
+    const list = changes.filter(c => c.docId === docId);
+    let workingCopy: { fileId: string; title: string } | null = null;
+    if (deps.saveWorkingCopy) {
+      try {
+        workingCopy = await deps.saveWorkingCopy(actorId, { title: `${doc.name.replace(/\.[a-z0-9]{2,5}$/i, "")} - suggested changes`, text: doc.text,
+          suggestions: list.map(c => ({ ...editorSuggestion(doc.text, c), comment: `Clause ${c.clauseRef}: ${c.reason}` })) });
+      } catch (error) {
+        console.error("[analysis] working copy could not be saved:", error);
+      }
+    }
+    out.push({ docId, docName: doc.name, count: list.length, workingCopy });
+  }
+  return out;
 }

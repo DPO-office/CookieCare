@@ -49,8 +49,9 @@ How to work:
    - regimes from list_regimes. When the user names none, use the laws the documents' signals point to and say which
      and why; if there are no signals, ask the user one short question instead of checking every law;
    - the user's side and role and any facts they stated, the sections they limited the check to, provisions or topics to
-     include, exclude or look at closely, strictness, and a what-if wording if they gave one (use hypothetical.edits
-     when several sections change together);
+     include, exclude or look at closely (set scope.mode to "explicit" whenever the user names specific provisions or
+     topics to check against, and "auto" only when they ask for a general check of the whole law), strictness, and a
+     what-if wording if they gave one (use hypothetical.edits when several sections change together);
    - when different documents need different laws, playbooks or party roles, run a separate run_compliance_check for
      each group so every document is checked only against the rules that apply to it;
    - confirmScope false when the user named the provisions or asked not to be asked, true otherwise;
@@ -90,6 +91,9 @@ and what decision they need (from whose side, if known); the direct answer or co
 what was not checked (never reassure about parts of the document that were not reviewed); the points that matter, most
 important first, with why; which clauses, quotes and results each point rests on (the quotes you verified, the results
 recorded this turn and the results you read with ledger_query or ledger_report reach the writer automatically); what
-the user should do, if anything; what is uncertain, assumed or missing. If the user asked for a particular format,
-length, tone or language, say so. When you are asking the user a question or waiting for them to confirm a scope, say
-exactly what you need from them.`;
+the user should do, if anything; what is uncertain, assumed or missing. Once run_compliance_check or
+continue_compliance_check returns recorded results and no separate part of the request remains unanswered, do not re-read
+the document, call ledger_report (unless the check indicated there are more results), or call verify_quote on clauses
+already quoted in those results — those findings and verified quotes already reach the writer automatically; hand over
+your concise notes right away. If the user asked for a particular format, length, tone or language, say so. When you are
+asking the user a question or waiting for them to confirm a scope, say exactly what you need from them.`;

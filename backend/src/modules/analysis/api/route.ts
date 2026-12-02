@@ -6,6 +6,7 @@ import {
   getSessionController,
   getHistoryController,
   deleteHistoryController,
+  downloadRedlineController,
 } from "./controller.js";
 
 const route = express.Router();
@@ -15,6 +16,7 @@ route.post("/resume-ask", authenticateToken, resumeAskController);
 route.get("/history", authenticateToken, getHistoryController);
 route.delete("/history/:jobId", authenticateToken, deleteHistoryController);
 route.get("/session/:sessionId", authenticateToken, getSessionController);
+route.get("/session/:sessionId/redlines/:docId", authenticateToken, downloadRedlineController);
 route.get("/health", (_req, res) => {
   res.json({ message: "analysis PAC api ok" });
 });

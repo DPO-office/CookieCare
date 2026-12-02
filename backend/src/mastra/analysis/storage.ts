@@ -1,6 +1,7 @@
 import type { AnalysisDocument } from "./schemas/document.js";
 import type { ComplianceRun, LedgerEntry, LinkedDocument } from "./schemas/ledger.js";
 import type { TraceMeta } from "./schemas/trace.js";
+import type { Redline } from "./utils/redline.js";
 
 function normalizedLinkKey(url: string): string {
   try { const u = new URL(url); u.hash = ""; return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}${u.search}`; }
@@ -23,6 +24,9 @@ export interface AnalysisStore {
   /** Saves fetched and failed link attempts for this session so later turns and runs remember them. */
   saveLinks(sessionId: string, links: LinkedDocument[]): Promise<void>;
   listLinks(sessionId: string): Promise<LinkedDocument[]>;
+  /** Suggested changes to a session's documents (proposed by a skill run, verified by code). */
+  saveRedline(redline: Redline): Promise<void>;
+  listRedlines(sessionId: string, docId?: string): Promise<Redline[]>;
   appendLedger(entry: LedgerEntry): Promise<void>;
   /** Marks an earlier entry superseded when a re-check replaces it. */
   supersede(sessionId: string, entryId: string): Promise<void>;
@@ -80,6 +84,12 @@ export class InMemoryAnalysisStore implements AnalysisStore {
   async listLinks(sessionId: string) {
     const map = this.links.get(sessionId);
     return map ? [...map.values()].map(l => structuredClone(l)) : [];
+  }
+  private redlines = new Map<string, Redline>();
+  async saveRedline(redline: Redline) { this.redlines.set(`${redline.sessionId}/${redline.id}`, structuredClone(redline)); }
+  async listRedlines(sessionId: string, docId?: string) {
+    return [...this.redlines.values()].filter(r => r.sessionId === sessionId && (!docId || r.docId === docId))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map(r => structuredClone(r));
   }
   async appendLedger(entry: LedgerEntry) {
     if (this.ledger.some(e => e.id === entry.id)) throw new Error(`Ledger entry ${entry.id} already exists`);
@@ -153,6 +163,15 @@ CREATE TABLE IF NOT EXISTS analysis_messages (
 );
 ALTER TABLE analysis_messages ADD COLUMN IF NOT EXISTS meta JSONB;
 CREATE INDEX IF NOT EXISTS analysis_messages_seq_idx ON analysis_messages (session_id, seq);
+CREATE TABLE IF NOT EXISTS analysis_redlines (
+  session_id TEXT NOT NULL REFERENCES analysis_sessions(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (session_id, id)
+);
 CREATE TABLE IF NOT EXISTS analysis_links (
   session_id TEXT NOT NULL REFERENCES analysis_sessions(id) ON DELETE CASCADE,
   url_key TEXT NOT NULL,
@@ -213,6 +232,16 @@ export class PostgresAnalysisStore implements AnalysisStore {
   async listLinks(sessionId: string) {
     const { rows } = await this.db.query("SELECT payload FROM analysis_links WHERE session_id = $1 ORDER BY updated_at, url_key", [sessionId]);
     return rows.map(r => parse<LinkedDocument>(r.payload));
+  }
+  async saveRedline(redline: Redline) {
+    await this.db.query(`INSERT INTO analysis_redlines (session_id, id, doc_id, status, payload) VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (session_id, id) DO UPDATE SET status = EXCLUDED.status, payload = EXCLUDED.payload`,
+    [redline.sessionId, redline.id, redline.docId, redline.status, JSON.stringify(redline)]);
+  }
+  async listRedlines(sessionId: string, docId?: string) {
+    const { rows } = await this.db.query(`SELECT payload FROM analysis_redlines WHERE session_id = $1 AND ($2::text IS NULL OR doc_id = $2)
+      ORDER BY created_at, id`, [sessionId, docId ?? null]);
+    return rows.map(r => parse<Redline>(r.payload));
   }
   async appendLedger(entry: LedgerEntry) {
     await this.db.query(`INSERT INTO analysis_ledger (session_id, id, run_id, rule_id, status, document_ids, payload)

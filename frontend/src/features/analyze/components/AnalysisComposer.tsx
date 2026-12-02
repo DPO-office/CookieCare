@@ -29,6 +29,10 @@ interface AnalysisComposerProps {
   analysisDepth: AnalysisDepth;
   onSetAnswerStyle: (style: AnswerStyle) => void;
   onSetAnalysisDepth: (depth: AnalysisDepth) => void;
+  /** Approved skills the user can pick (their own and default ones); empty hides the control. */
+  skillOptions?: { value: string; label: string }[];
+  skillId?: string;
+  onSetSkill?: (skillId: string) => void;
   canAnalyze: boolean;
   isAnalyzing: boolean;
   isUploading?: boolean;
@@ -153,6 +157,7 @@ export function AnalysisComposer({
   documents, onRemoveDocument, playbookDocId = null, onTogglePlaybook,
   answerStyle, analysisDepth,
   onSetAnswerStyle, onSetAnalysisDepth,
+  skillOptions = [], skillId = "", onSetSkill,
   canAnalyze: _canAnalyze, isAnalyzing, isUploading = false, uploadProgress, validationMessage,
   isDragging = false, onDragOver, onDragLeave, onDrop, variant = "landing",
 }: AnalysisComposerProps) {
@@ -235,6 +240,15 @@ export function AnalysisComposer({
             onChange={onSetAnswerStyle}
             disabled={isAnalyzing}
           />
+          {skillOptions.length > 0 && onSetSkill && (
+            <SettingDropdown
+              label="Skill"
+              options={[{ value: "", label: "None" }, ...skillOptions]}
+              value={skillOptions.some((o) => o.value === skillId) ? skillId : ""}
+              onChange={onSetSkill}
+              disabled={isAnalyzing}
+            />
+          )}
         </div>
 
         {isUploading && (

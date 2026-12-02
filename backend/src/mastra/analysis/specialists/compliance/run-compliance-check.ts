@@ -45,13 +45,15 @@ export interface ComplianceDeps {
   /** How many times the end check may send the agent back to finish. */
   maxNudges?: number;
   /** Called with the specialist's own token use after each of its steps (for cost tracking and caps). */
-  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; agent?: string; tools?: string[] }) => void;
+  onAgentStep?: (usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number; agent?: string; tools?: string[] }) => void;
   /** Follows a document's own links. Defaults to the guarded network fetcher; tests pass a fake. */
   fetchReference?: (url: string) => Promise<FetchResult>;
   /** Stops the specialist mid-run; whatever is unassessed is then recorded as needs_review. */
   abortSignal?: AbortSignal;
   /** Optional live user-facing trace step emitter (verified code-level work steps). */
   onTrace?: (step: TraceStep) => void;
+  /** The approved skills being followed in this turn: a skill_rule criterion must be their exact words. */
+  skills?: { name: string; texts: string[] }[];
 }
 
 export interface ComplianceResult {
@@ -112,7 +114,7 @@ async function runCatalog(deps: ComplianceDeps, run: ComplianceRun, documents: A
     }));
   }
   if (run.brief.criteria.length) {
-    const { regime, cards, rejected } = criteriaCards(run.brief.criteria, documents);
+    const { regime, cards, rejected } = criteriaCards(run.brief.criteria, documents, deps.skills ?? []);
     catalog.add(regime, cards);
     if (!run.scope.some(s => s.regimeId === regime.id)) run.scope.push(suppliedScope(regime.id, cards, rejected));
     deps.onTrace?.(makeTraceStep(
@@ -359,7 +361,7 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
     onStepFinish: step => {
       steps++;
       if (step.text) agentText = step.text;
-      deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, agent: "compliance", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
+      deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, cachedInputTokens: (step.usage as { cachedInputTokens?: number } | undefined)?.cachedInputTokens ?? 0, agent: "compliance", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
     },
     onIterationComplete: ({ isFinal }) => {
       if (!isFinal || state.run.status === "awaiting_scope_confirmation" || nudges >= maxNudges || guard.stopped()) return;

@@ -15,6 +15,28 @@ const cards = [
   card("8-6", "Section 8(6)", ["Chapter II", "Section 8", "(6)"]),
 ];
 
+test("a comma before a numbered paragraph is one provision; a comma between plain numbers is a list", () => {
+  assert.deepEqual(parseCitation("Article 28, 1."), [{ tokens: ["28", "1"], grouping: null }]);
+  assert.deepEqual(parseCitation("Article 28, 3.(a)"), [{ tokens: ["28", "3", "a"], grouping: null }]);
+  assert.deepEqual(parseCitation("Article 83, 6."), [{ tokens: ["83", "6"], grouping: null }]);
+  assert.deepEqual(parseCitation("Articles 28, 29 and 30").map(p => p.tokens), [["28"], ["29"], ["30"]]);
+  assert.deepEqual(parseCitation("Article 28, 29").map(p => p.tokens), [["28"], ["29"]]);
+  assert.deepEqual(parseCitation("Sections 1798.100, 1798.105").map(p => p.tokens), [["1798.100"], ["1798.105"]]);
+
+  // KB labels in the comma style select only their own provision, never Article 1 or Article 3.
+  const kb = [
+    card("a1", "Article 1, 1.", ["Chapter I", "Article 1", "1."]),
+    card("a3", "Article 3, 1.", ["Chapter I", "Article 3", "1."]),
+    card("28-1", "Article 28, 1.", ["Chapter IV", "Section 1", "Article 28", "1."]),
+    card("28-3", "Article 28, 3.", ["Chapter IV", "Section 1", "Article 28", "3."]),
+    card("28-3-a", "Article 28, 3.(a)", ["Chapter IV", "Section 1", "Article 28", "3.", "(a)"]),
+  ];
+  assert.deepEqual(matchCitation("Article 28, 1.", kb).map(c => c.id), ["28-1"]);
+  assert.deepEqual(matchCitation("Article 28, 3.", kb).map(c => c.id), ["28-3", "28-3-a"]);
+  assert.deepEqual(matchCitation("Article 28(3)(a)", kb).map(c => c.id), ["28-3-a"]);
+  assert.deepEqual(matchCitation("THE SCHEDULE, Row 5", [card("s5", "THE SCHEDULE, Row 5", ["THE SCHEDULE", "Row 5"])]).map(c => c.id), ["s5"]);
+});
+
 test("parses the ways people and models write citations, with no table of law names", () => {
   assert.deepEqual(parseCitation("Art. 28(3)(a) GDPR"), [{ tokens: ["28", "3", "a"], grouping: null }]);
   assert.deepEqual(parseCitation("Articles 44–46").map(p => p.tokens[0]), ["44", "45", "46"]);

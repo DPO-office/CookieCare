@@ -8,6 +8,9 @@ import { MAX_BATCH } from "./scope.js";
 /** The regime id of a run's own criteria. One per run, so it never collides with a KB law. */
 export const CRITERIA_REGIME = "criteria";
 
+/** Whitespace and quote styles do not count when matching a rule to the skill's text. */
+const squash = (s: string) => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
+
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "item";
 
 /**
@@ -15,7 +18,7 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(
  * section, word for word; one whose document or section does not exist is rejected (reported, never guessed). A
  * user or unverified-law criterion needs text. Unverified laws are marked as such on the card and in every result.
  */
-export function criteriaCards(criteria: Criterion[], documents: AnalysisDocument[]): { regime: RegimeInfo; cards: RuleCard[];
+export function criteriaCards(criteria: Criterion[], documents: AnalysisDocument[], skills: { name: string; texts: string[] }[] = []): { regime: RegimeInfo; cards: RuleCard[];
   rejected: { title: string; reason: string }[] } {
   const cards: RuleCard[] = [];
   const rejected: { title: string; reason: string }[] = [];
@@ -30,10 +33,17 @@ export function criteriaCards(criteria: Criterion[], documents: AnalysisDocument
       text = doc.text.slice(section.start, section.end).trim();
       label = `${doc.name} ${section.ref ?? sectionLabel(section).slice(0, 60)}`;
     } else if (!text) { rejected.push({ title: c.title, reason: "No requirement text was given" }); return; }
+    let skillName: string | null = null;
+    if (c.source === "skill_rule") {
+      // A rule attributed to the skill must be the skill's own words: an agent cannot invent a rule and cite the skill.
+      skillName = skills.find(s => s.texts.some(t => squash(t).includes(squash(text))))?.name ?? null;
+      if (!skillName) { rejected.push({ title: c.title, reason: "This wording is not in the skill being followed; copy the rule exactly" }); return; }
+    }
     if (c.source === "unverified_law") label = `${c.law?.trim() || c.title} (unverified)`;
     const id = `${CRITERIA_REGIME}:${index + 1}-${slug(c.title)}`;
     const regimeName = c.source === "unverified_law" ? `Not in the knowledge base: ${c.law?.trim() || c.title}`
       : c.source === "user" ? "Requirement stated by the user" : c.source === "skill" ? "Step of the user's uploaded instructions"
+      : c.source === "skill_rule" ? `Rule from the skill "${skillName}"`
       : "Wording of another document";
     cards.push({ id, regimeId: CRITERIA_REGIME, regimeName, source: c.source === "unverified_law" ? "unverified_law" : "custom",
       citation: { label, path: [String(index + 1)] }, title: c.title, text, parentText: null, definitions: [], linked: [],

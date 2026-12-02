@@ -1,5 +1,5 @@
 export type TraceStepStatus = "running" | "done" | "warn";
-export type TraceStepStage = "documents" | "lead" | "compliance" | "verifier" | "writer";
+export type TraceStepStage = "documents" | "lead" | "compliance" | "verifier" | "writer" | "skill";
 
 /**
  * One user-facing work step emitted by code from verified runtime state (never raw LLM chain-of-thought,
@@ -14,10 +14,19 @@ export interface TraceStep {
   at: string;
 }
 
+/** Suggested changes delivered with an answer: per document, how many and the working copy made for the editor. */
+export interface RedlineDelivery { docId: string; docName: string; count: number; workingCopy: { fileId: string; title: string } | null }
+
 export interface TraceMeta {
   traceSteps: TraceStep[];
   durationMs: number;
   traceSummary: string;
+  redlines?: RedlineDelivery[];
+  /** A skill run's audit trail (utils/deliverables.ts), offered as a download. */
+  auditTrail?: import("../utils/deliverables.js").AuditTrail;
+  /** The skill that produced the answer, at the exact versions that ran. */
+  skill?: { skillId: string; version: number; name: string; ran: { name: string; version: number; depth: number }[];
+    phases: { skill: string; name: string; status: string; note: string | null }[]; stopReason: string | null };
 }
 
 export function makeTraceStep(

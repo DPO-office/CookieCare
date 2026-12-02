@@ -45,6 +45,7 @@ export async function executeAnalysisPac(
       ...(Array.isArray(payload.documentIds) ? { documentIds: payload.documentIds.map(String) } : {}),
       ...(payload.sessionId ? { sessionId: String(payload.sessionId) } : {}),
       ...(payload.documentRoles && typeof payload.documentRoles === "object" ? { documentRoles: payload.documentRoles } : {}),
+      ...(typeof payload.skillId === "string" && payload.skillId ? { skillId: payload.skillId } : {}),
     }, {
       progress: (percent, message) => updateJobProgress(jobId, userId, percent, message),
       onToken: delta => jobRegistry.broadcastToken(userId, jobId, delta),

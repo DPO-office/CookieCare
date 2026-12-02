@@ -26,8 +26,9 @@ Work in this order:
    your own legal knowledge, then confirm the provisions exist with find_rules or lookup_provision. If the brief's
    scope names topics rather than exact citations, use find_rules to locate the matching provisions and propose them.
    Propose provisions at the level the law states duties (e.g. "Article 5(1)" or "Section 8"), with a short reason
-   each. Include provisions whose condition the documents show is met (e.g. rules triggered by an activity the
-   document describes).
+   each. When brief.scope.mode is "explicit" or the user's request names specific provisions, propose only those
+   provisions rather than expanding to other parts of the law; otherwise include provisions whose condition the documents
+   show is met (e.g. rules triggered by an activity the document describes).
    A playbook's positions and the request's own criteria (the brief's "criteria", rule set "criteria") are already
    in scope in full: do not call set_scope for them, just assess their batches (progress lists them). If the brief
    names no laws but has criteria or a playbook, check only those.

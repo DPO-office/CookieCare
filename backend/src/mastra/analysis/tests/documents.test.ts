@@ -128,6 +128,15 @@ test("what-if copy replaces one section and remembers where it came from", () =>
   assert.throws(() => deriveHypothetical(d, "9.9", "x", "nope"));
 });
 
+test("what-if replacement without its number keeps the section's number, so the changed section is found again", () => {
+  const d = doc();
+  const what = deriveHypothetical(d, "3.1", "Processor shall not engage any Sub-processor.", "d1-whatif");
+  const again = findSection(what, "3.1");
+  assert.ok(again, "the changed section is still found as 3.1");
+  assert.match(what.text.slice(again!.start, again!.end), /shall not engage any Sub-processor/);
+  assert.doesNotMatch(what.text, /reasonable grounds/);
+});
+
 test("long documents get windows that split at clause boundaries and overlap by one unit", () => {
   const clause = (n: number) => `${n}. Clause ${n}\n${n}.1 ${"Processor shall keep records of processing. ".repeat(40)}\n${n}.2 ${"Customer may audit. ".repeat(40)}`;
   const schedule = `Schedule 1\n${Array.from({ length: 6 }, (_, i) => `${i + 1}. Measure ${i + 1}\n${"Encrypt data in transit and at rest. ".repeat(60)}`).join("\n\n")}`;

@@ -15,6 +15,7 @@ import { PlaybookExtractionSchema } from "../schemas/playbook.js";
 import { buildDocument } from "../utils/build-document.js";
 import { writerPrompt } from "../prompts/writer.js";
 import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
+import { RUNNER_RULES } from "../specialists/skill/runner-prompt.js";
 
 /**
  * R1: everything a model reads from code — prompts, tool descriptions, schema descriptions — is domain-neutral. The
@@ -29,7 +30,7 @@ function texts(): [string, string][] {
   const out: [string, string][] = [["ASSESSOR_PROMPT", ASSESSOR_PROMPT], ["VERIFIER_PROMPT", VERIFIER_PROMPT], ["LOCATOR_PROMPT", LOCATOR_PROMPT],
     ["compliance agent prompt", complianceAgentPrompt(brief, [{ id: "d1", name: "file.pdf", role: "subject", type: null, whatIf: false }])],
     ["lead agent prompt", leadAgentPrompt([buildDocument({ id: "d1", sessionId: "s", name: "file.pdf", order: 1, text: "1. Terms\n1.1 Text." })])],
-    ["PROFILER_PROMPT", PROFILER_PROMPT], ["PLAYBOOK_READER_PROMPT", PLAYBOOK_READER_PROMPT],
+    ["PROFILER_PROMPT", PROFILER_PROMPT], ["PLAYBOOK_READER_PROMPT", PLAYBOOK_READER_PROMPT], ["RUNNER_RULES", RUNNER_RULES],
     ["writer prompt", writerPrompt(PRESENTATION_SKILLS)],
     ["lead agent prompt (with writer)", leadAgentPrompt([], [], [], { writer: true })],
     ...PRESENTATION_SKILLS.map(s => [`skill ${s.id}`, `${s.whenToUse} ${s.whenNotToUse ?? ""} ${s.body}`] as [string, string])];
