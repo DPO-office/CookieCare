@@ -186,6 +186,10 @@ export function decideScope(input: { regimeId: string; cards: RuleCard[]; propos
     const direct = matchCitation(entry, cards);
     const matched = direct.length || parseCitation(entry).length ? direct : resolveTopic(entry, "focus");
     for (const card of matched) {
+      // When the user explicitly named focus provisions alongside include, don't silently drop them from the run.
+      if (explicit && !items.has(card.id) && direct.length) {
+        add(card, "user", "Requested by the user (focus)");
+      }
       const item = items.get(card.id);
       if (item) item.focus = true;
     }

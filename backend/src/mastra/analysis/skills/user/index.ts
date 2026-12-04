@@ -6,7 +6,7 @@ import { PostgresSkillStore } from "./store.js";
 export * from "./types.js";
 export { SkillService, SkillAccessError, SkillStateError } from "./service.js";
 export type { SkillActor } from "./service.js";
-export { SkillPackageError } from "./parse.js";
+export { expandUploadedSkillFiles, SkillPackageError } from "./parse.js";
 
 let ready: Promise<SkillService> | null = null;
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Ban, CheckCircle2, Copy, FileText, FolderUp, Info, Loader2, Trash2, Upload, X } from "lucide-react";
 import { useAppContext } from "../../contexts/AppContext";
 import { approveSkill, copySkill, deleteSkill, extractSkillRules, getSkill, listSkills, SkillApiError, uploadSkill } from "./api";
-import type { SkillDetail, SkillFlag, SkillRulebook, SkillScope, SkillSummary } from "./api";
+import type { SkillDetail, SkillFlag, SkillRulebook, SkillSummary } from "./api";
 
 /**
  * Skills: upload a SKILL.md package (a folder with references), review what it asks for, approve it, then pick it in
@@ -10,16 +10,14 @@ import type { SkillDetail, SkillFlag, SkillRulebook, SkillScope, SkillSummary } 
  * copied into the user's own space.
  */
 export default function SkillsPage() {
-  const { authToken, currentUser } = useAppContext();
+  const { authToken } = useAppContext();
   const token = authToken ?? "";
-  const isAdmin = currentUser?.role === "ADMIN";
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; problems: string[] } | null>(null);
   const [notice, setNotice] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
-  const [uploadScope, setUploadScope] = useState<SkillScope>("personal");
   const folderInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -40,7 +38,7 @@ export default function SkillsPage() {
     if (!list?.length) return;
     setBusy(true); setError(null); setNotice("");
     try {
-      const { version, warnings } = await uploadSkill(token, Array.from(list), uploadScope);
+      const { version, warnings } = await uploadSkill(token, Array.from(list), "personal");
       setNotice(`Uploaded "${version.name}" as version ${version.version}. Review it below and approve it to use it in Analyze.${warnings.length ? ` Notes: ${warnings.join(" ")}` : ""}`);
       await refresh();
       setOpenId(version.skillId);
@@ -77,12 +75,6 @@ export default function SkillsPage() {
                 <Upload className="h-4 w-4" /> SKILL.md only
               </button>
             </div>
-            {isAdmin && (
-              <label className="flex items-center gap-2 text-[12px] text-[#52525B]">
-                <input type="checkbox" checked={uploadScope === "default"} onChange={e => setUploadScope(e.target.checked ? "default" : "personal")} />
-                Upload as a default skill for everyone
-              </label>
-            )}
             <input ref={folderInput} type="file" multiple hidden onChange={e => void onUpload(e.target.files)} />
             <input ref={fileInput} type="file" accept=".md,.markdown,.txt" multiple hidden onChange={e => void onUpload(e.target.files)} />
           </div>

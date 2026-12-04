@@ -1,6 +1,6 @@
 import type { AnalysisDocument } from "./schemas/document.js";
 import type { ComplianceRun, LedgerEntry, LinkedDocument } from "./schemas/ledger.js";
-import type { TraceMeta } from "./schemas/trace.js";
+import type { PastedDocMeta, TraceMeta } from "./schemas/trace.js";
 import type { Redline } from "./utils/redline.js";
 
 function normalizedLinkKey(url: string): string {
@@ -35,6 +35,9 @@ export interface AnalysisStore {
   appendMessage(message: ConversationMessage): Promise<void>;
   /** The most recent `limit` messages, oldest first. */
   listMessages(sessionId: string, limit: number): Promise<ConversationMessage[]>;
+  /** Condensed session continuity brief (never holds verbatim legal proof). */
+  getSessionMemory(sessionId: string): Promise<SessionMemory | null>;
+  saveSessionMemory(memory: SessionMemory): Promise<void>;
 }
 
 export interface ConversationMessage {
@@ -43,7 +46,18 @@ export interface ConversationMessage {
   role: "user" | "assistant";
   text: string;
   createdAt: string;
+  seq?: number;
   meta?: TraceMeta;
+  /** Set on user turns when a large pasted body was saved separately as an AnalysisDocument. */
+  pastedDoc?: PastedDocMeta;
+}
+
+export interface SessionMemory {
+  sessionId: string;
+  compactedThroughSeq: number;
+  summary: string;
+  structured?: Record<string, unknown> | null;
+  updatedAt: string;
 }
 
 export class InMemoryAnalysisStore implements AnalysisStore {
@@ -106,9 +120,25 @@ export class InMemoryAnalysisStore implements AnalysisStore {
       .map(e => structuredClone(e));
   }
   private messages: ConversationMessage[] = [];
-  async appendMessage(message: ConversationMessage) { this.messages.push(structuredClone(message)); }
+  private msgSeq = new Map<string, number>();
+  private memories = new Map<string, SessionMemory>();
+  async appendMessage(message: ConversationMessage) {
+    const next = (this.msgSeq.get(message.sessionId) ?? 0) + 1;
+    const seq = typeof message.seq === "number" && message.seq > 0 ? Math.max(next, message.seq) : next;
+    this.msgSeq.set(message.sessionId, seq);
+    this.messages.push(structuredClone({ ...message, seq }));
+  }
   async listMessages(sessionId: string, limit: number) {
     return this.messages.filter(m => m.sessionId === sessionId).slice(-limit).map(m => structuredClone(m));
+  }
+  async getSessionMemory(sessionId: string) {
+    const mem = this.memories.get(sessionId);
+    return mem ? structuredClone(mem) : null;
+  }
+  async saveSessionMemory(memory: SessionMemory) {
+    const existing = this.memories.get(memory.sessionId);
+    if (existing && existing.compactedThroughSeq > memory.compactedThroughSeq) return;
+    this.memories.set(memory.sessionId, structuredClone(memory));
   }
 }
 
@@ -179,6 +209,13 @@ CREATE TABLE IF NOT EXISTS analysis_links (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (session_id, url_key)
 );
+CREATE TABLE IF NOT EXISTS analysis_session_memory (
+  session_id TEXT PRIMARY KEY REFERENCES analysis_sessions(id) ON DELETE CASCADE,
+  compacted_through_seq BIGINT NOT NULL DEFAULT 0,
+  summary TEXT NOT NULL,
+  structured JSONB,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `;
 
 export class PostgresAnalysisStore implements AnalysisStore {
@@ -187,9 +224,21 @@ export class PostgresAnalysisStore implements AnalysisStore {
   async migrate(): Promise<void> {
     for (const statement of ANALYSIS_SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await this.db.query(statement);
   }
+  /**
+   * Runs still marked as working long after their last update were cut off (server restart, crash): they are closed as
+   * incomplete with the reason, so no run stays "assessing" for ever. Returns how many were closed.
+   */
+  async closeStaleRuns(minutes = 30): Promise<number> {
+    const { rows } = await this.db.query(`UPDATE analysis_runs SET status = 'incomplete',
+        payload = payload || jsonb_build_object('status', 'incomplete', 'stopReason', 'interrupted: the check stopped before it finished',
+          'openWork', jsonb_build_array('The check was interrupted before it finished; rules without a result were not checked'))
+      WHERE status IN ('created', 'scoping', 'assessing') AND updated_at < now() - ($1::text || ' minutes')::interval
+      RETURNING id`, [String(minutes)]);
+    return rows.length;
+  }
   async createSession(ownerUserId: string) {
     const id = `sess-${crypto.randomUUID()}`;
-    await this.db.query("INSERT INTO analysis_sessions (id, owner_user_id) VALUES ($1, $2)", [id, ownerUserId]);
+    await this.db.query("INSERT INTO analysis_sessions (id, owner_user_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING", [id, ownerUserId]);
     return id;
   }
   async sessionOwner(sessionId: string) {
@@ -260,15 +309,52 @@ export class PostgresAnalysisStore implements AnalysisStore {
     return rows.map(r => parse<LedgerEntry>(r.payload));
   }
   async appendMessage(message: ConversationMessage) {
-    await this.db.query("INSERT INTO analysis_messages (session_id, id, role, text, meta, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-      [message.sessionId, message.id, message.role, message.text, message.meta ? JSON.stringify(message.meta) : null, message.createdAt]);
+    const storedMeta = message.meta || message.pastedDoc
+      ? JSON.stringify({ ...(message.meta ?? {}), ...(message.pastedDoc ? { pastedDoc: message.pastedDoc } : {}) })
+      : null;
+    await this.db.query("INSERT INTO analysis_messages (session_id, id, role, text, meta, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (session_id, id) DO NOTHING",
+      [message.sessionId, message.id, message.role, message.text, storedMeta, message.createdAt]);
   }
   async listMessages(sessionId: string, limit: number) {
-    const { rows } = await this.db.query(`SELECT id, role, text, meta, created_at FROM (SELECT * FROM analysis_messages WHERE session_id = $1
+    const { rows } = await this.db.query(`SELECT seq, id, role, text, meta, created_at FROM (SELECT * FROM analysis_messages WHERE session_id = $1
       ORDER BY seq DESC LIMIT $2) recent ORDER BY seq`, [sessionId, limit]);
-    return rows.map(r => ({ id: r.id, sessionId, role: r.role, text: r.text,
-      ...(r.meta ? { meta: parse<TraceMeta>(r.meta) } : {}),
-      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at) }));
+    return rows.map(r => {
+      const rawMeta = r.meta ? parse<Partial<TraceMeta> & { pastedDoc?: PastedDocMeta }>(r.meta) : null;
+      const pastedDoc = rawMeta?.pastedDoc;
+      const meta = rawMeta && Array.isArray(rawMeta.traceSteps) ? (rawMeta as TraceMeta) : undefined;
+      return {
+        id: r.id, sessionId, role: r.role, text: r.text, seq: Number(r.seq),
+        ...(meta ? { meta } : {}),
+        ...(pastedDoc ? { pastedDoc } : {}),
+        createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      };
+    });
+  }
+  async getSessionMemory(sessionId: string) {
+    const { rows } = await this.db.query(
+      "SELECT session_id, compacted_through_seq, summary, structured, updated_at FROM analysis_session_memory WHERE session_id = $1",
+      [sessionId]);
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      sessionId: String(r.session_id),
+      compactedThroughSeq: Number(r.compacted_through_seq),
+      summary: String(r.summary),
+      structured: r.structured ? parse<Record<string, unknown>>(r.structured) : null,
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    };
+  }
+  async saveSessionMemory(memory: SessionMemory) {
+    await this.db.query(`INSERT INTO analysis_session_memory (session_id, compacted_through_seq, summary, structured, updated_at)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (session_id) DO UPDATE
+        SET compacted_through_seq = EXCLUDED.compacted_through_seq,
+            summary = EXCLUDED.summary,
+            structured = EXCLUDED.structured,
+            updated_at = EXCLUDED.updated_at
+      WHERE analysis_session_memory.compacted_through_seq <= EXCLUDED.compacted_through_seq`,
+    [memory.sessionId, memory.compactedThroughSeq, memory.summary,
+      memory.structured ? JSON.stringify(memory.structured) : null, memory.updatedAt]);
   }
 }
 

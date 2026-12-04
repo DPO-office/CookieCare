@@ -1,11 +1,13 @@
 import type { MastraModelConfig } from "@mastra/core/llm";
 import { createLeadAgent } from "../agents/lead-agent.js";
+import { ANALYSIS_MODELS, doReasoningOptions } from "../agents/model/index.js";
 import type { RuleCatalog } from "../catalog.js";
 import { newId } from "../schemas/common.js";
 import type { LinkedDocument } from "../schemas/ledger.js";
-import type { TraceStep } from "../schemas/trace.js";
+import type { PastedDocMeta, TraceStep } from "../schemas/trace.js";
 import { finalizeTraceSteps, formatTraceSummary, joinShort, makeTraceStep, upsertTraceStep } from "../schemas/trace.js";
 import type { ComplianceDeps } from "../specialists/compliance/run-compliance-check.js";
+import type { AnalysisDocument } from "../schemas/document.js";
 import type { AnalysisStore } from "../storage.js";
 import { linkKey } from "../tools/document-tools.js";
 import type { LeadContext } from "../tools/lead-tools.js";
@@ -19,7 +21,12 @@ import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
 import { buildFactsPacket } from "../utils/facts-packet.js";
 import type { PacketInput } from "../utils/facts-packet.js";
 import { runWriter } from "./run-writer.js";
+import { buildDocument } from "../utils/build-document.js";
+import { COMPACTION_DEFAULTS, compactSessionIfNeeded } from "../utils/compaction.js";
+import { buildHistoryWindow, extractGiantPaste } from "../utils/history-window.js";
 import { createStepGuard } from "../utils/step-guard.js";
+import { noProgress, turnStatus } from "../orchestration/turn-controller.js";
+import { estimateTokens, workingContextBudget } from "../utils/tokens.js";
 import { editorSuggestion } from "../utils/redline.js";
 import { buildAuditTrail, skillForWriter, sourcesSection } from "../utils/deliverables.js";
 import type { AuditTrail } from "../utils/deliverables.js";
@@ -34,8 +41,21 @@ export interface LeadDeps {
   catalog: RuleCatalog;
   leadModel: MastraModelConfig;
   specialistModel: MastraModelConfig;
-  /** Assessor, Locator, Verifier and profiler calls. */
+  /** Assessor, Locator, Verifier and playbook extraction calls. */
   assessor: ModelCall;
+  /** Low-cost call for document profiling (defaults to assessor when omitted). */
+  profiler?: ModelCall;
+  /** Low-cost call for cross-turn and skill compaction (defaults to profiler ?? assessor when omitted). */
+  compactor?: ModelCall;
+  /** Optional compaction and working-budget tuning (principally for deterministic tests). */
+  compaction?: {
+    workingTokens?: number;
+    asyncTriggerTokens?: number;
+    asyncTriggerMessages?: number;
+    syncTriggerTokens?: number;
+    keepTail?: number;
+    awaitBackground?: boolean;
+  };
   fetchReference?: (url: string) => Promise<FetchResult>;
   /** Lead-agent tool rounds for one message. */
   maxSteps?: number;
@@ -313,11 +333,14 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   for (const d of documents) if (d.fetched) addLink({ url: d.fetched.url, linkedFrom: d.fetched.linkedFrom,
     status: "fetched", docId: d.id, reason: null, fetchedAt: d.fetched.fetchedAt, sha256: d.fetched.sha256 });
   const links = [...linkMap.values()];
+  const { leadUserMessage, userMessageForBrief, pastedDoc } = await saveGiantPasteIfNeeded(
+    deps.store, input.sessionId, input.message, documents, emitTrace);
+
   const ctx: LeadContext = { actorId: input.actorId, sessionId: input.sessionId, catalog: deps.catalog, store: deps.store, documents,
     cards: new Map(), fetcher: deps.fetchReference ?? (url => fetchReference(url)),
     links: { list: links, save: () => deps.store.saveLinks(input.sessionId, links) },
     onTrace: emitTrace,
-    userMessage: input.message, runsTouched: [] };
+    userMessage: userMessageForBrief, runsTouched: [] };
 
   const unprofiled = ctx.documents.filter(d => !d.profile && !d.derivedFrom && !d.fetched);
   if (unprofiled.length) {
@@ -328,7 +351,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       { stage: "documents", detail: "Identifying document type, parties, and governing law" },
     ));
   }
-  const profiled = await ensureProfiles(ctx, deps.assessor);
+  const profiled = await ensureProfiles(ctx, deps.profiler ?? deps.assessor);
   if (unprofiled.length) {
     const detail = unprofiled.length === 1
       ? [
@@ -346,10 +369,22 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       { stage: "documents", ...(detail ? { detail: withoutBlockRefs(detail) } : {}) },
     ));
   }
-  const history = await deps.store.listMessages(input.sessionId, deps.historyLimit ?? 20);
+  const compactorCall = deps.compactor ?? deps.profiler ?? deps.assessor;
+  const workingTokens = deps.compaction?.workingTokens ?? workingContextBudget(deps.leadModel);
+  const keepTail = deps.compaction?.keepTail ?? COMPACTION_DEFAULTS.keepTailMessages;
+  const syncTriggerTokens = deps.compaction?.syncTriggerTokens ?? Math.floor(workingTokens * COMPACTION_DEFAULTS.syncTriggerRatio);
+  const asyncTriggerTokens = deps.compaction?.asyncTriggerTokens ?? COMPACTION_DEFAULTS.asyncTriggerTokens;
+  const asyncTriggerMessages = deps.compaction?.asyncTriggerMessages ?? COMPACTION_DEFAULTS.asyncTriggerMessages;
+  const reportCompactorUsage = (u: { inputTokens: number; outputTokens: number; cachedInputTokens?: number }) =>
+    deps.onAgentStep?.({ ...u, agent: "compactor" });
+
+  const { memory, history, window } = await prepareHistoryWindow(
+    deps, input.sessionId, leadUserMessage, compactorCall, emitTrace, keepTail, syncTriggerTokens, reportCompactorUsage);
+
   // A skill the user picked: the lead hands the work to the skill runner (run_skill) instead of doing it itself.
   if (input.skill) ctx.skillTurn = { loaded: input.skill, state: newSkillRunState(), stopReason: null, ran: false };
-  const skillTool = ctx.skillTurn ? createRunSkillTool({ ctx, model: deps.skillModel ?? deps.specialistModel, loaded: ctx.skillTurn.loaded,
+  const skillTool = ctx.skillTurn ? createRunSkillTool({ ctx, model: deps.skillModel ?? deps.leadModel, loaded: ctx.skillTurn.loaded,
+    compactor: compactorCall, workingTokens: workingContextBudget(deps.skillModel ?? deps.leadModel),
     compliance: { specialistModel: deps.specialistModel, assessor: deps.assessor, onTrace: emitTrace,
       ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
       ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
@@ -362,7 +397,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
     ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...(input.notes ?? []), ...skillNotes], { writer: !!deps.writerModel,
-    ...(skillTool ? { extraTools: { run_skill: skillTool } } : {}) });
+    sessionMemory: memory?.summary ?? null, ...(skillTool ? { extraTools: { run_skill: skillTool } } : {}) });
 
   const toolsCalled: string[] = [];
   const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set() };
@@ -371,14 +406,13 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     quotesFound: 0, quotesMissing: 0, ledgerCount: 0, pastedCount: 0, whatIfCount: 0,
   };
   let lastText = "";
-  const messages = [...history.map(m => m.role === "user" ? { role: "user" as const, content: m.text } : { role: "assistant" as const, content: m.text }),
-    { role: "user" as const, content: input.message }];
+  const messages = [...window.replay, { role: "user" as const, content: leadUserMessage }];
   /** What an answer is checked against, read fresh each time (a check may have just recorded results). */
   const sources = async (): Promise<AnswerSources> => ({
     documents: ctx.documents,
     lawTexts: [...ctx.cards.values()].flat().flatMap(c => [c.text, c.parentText ?? "", ...c.linked.map(l => l.text),
       ...c.definitions.map(d => d.text), ...(c.positions ? [c.positions.preferred, c.positions.fallback ?? "", c.positions.unacceptable ?? ""] : [])]),
-    userTexts: [input.message, ...history.filter(m => m.role === "user").map(m => m.text)],
+    userTexts: [input.message, ...history.filter(m => m.role === "user").slice(-10).map(m => m.text)],
     ledger: await deps.store.listLedger(input.sessionId), runsThisTurn: ctx.runsTouched,
   });
   // The answer check: one chance to fix what it finds, then the user is told what could not be confirmed.
@@ -390,19 +424,29 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   const openTasks = () => (ctx.tasks ?? []).filter(t => t.status === "open");
   // Step guard: near the end, name the parts of the request still open; on the last step, hand over the notes.
   const guard = createStepGuard({ maxSteps,
-    stateKey: () => `${ctx.runsTouched.length}|${(ctx.tasks ?? []).map(t => t.status).join("")}|${turnFacts.quotes.length}`,
-    decide: view => openTasks().length && view.step >= maxSteps - 3
-      ? { message: `Parts of the request are still open: ${openTasks().map(t => t.deliverable).join("; ")}. Finish them, or mark them ` +
-        "blocked with the reason, before handing over." } : null });
+    contextBudget: { workingTokens, maskAtRatio: 0.55 },
+    stateKey: () => `${ctx.runsTouched.length}|${(ctx.tasks ?? []).map(t => t.status).join("")}|${turnFacts.quotes.length}|${(ctx.checkpoints ?? []).length}`,
+    decide: view => {
+      // Code decides that work is going round in circles; the lead then hands over what was done.
+      if (noProgress(ctx)) return { stop: "no progress: a check reported the same state twice" };
+      const status = turnStatus(ctx);
+      const open = openTasks().length && view.step >= maxSteps - 3
+        ? `Parts of the request are still open: ${openTasks().map(t => t.deliverable).join("; ")}. Finish them, or mark them ` +
+          "blocked with the reason, before handing over." : null;
+      const message = [status, open].filter(Boolean).join("\n\n");
+      return message ? { message } : null;
+    } });
+  // The lead's generate options, kept so the writer can send work back for one more pass with the same tools and state.
+  let leadOptions: Record<string, unknown> | null = null;
   try {
-    const result = await agent.generate(messages, {
+    leadOptions = {
       maxSteps,
       prepareStep: guard.prepareStep as never,
       // The lead agent routes, reads and hands notes to the writer; compliance verdicts come from the assessor.
-      // Matching specialist and writer at low reasoning avoids burning thousands of hidden thinking tokens per step.
-      providerOptions: { digitalocean: { reasoningEffort: process.env.ANALYSIS_LEAD_REASONING ?? "low" } },
+      // Only send DigitalOcean reasoningEffort on models that accept it (omitted automatically on Claude models).
+      ...doReasoningOptions(deps.leadModel, ANALYSIS_MODELS.leadReasoning),
       ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
-      onStepFinish: step => {
+      onStepFinish: (step: any) => {
         leadSteps++;
         for (const call of step.toolCalls ?? []) {
           const name = toolName(call);
@@ -415,12 +459,15 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
         if (step.text) lastText = step.text;
         deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, cachedInputTokens: (step.usage as { cachedInputTokens?: number } | undefined)?.cachedInputTokens ?? 0, agent: "lead", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
       },
-      onIterationComplete: async ({ isFinal, text: draft }) => {
+      onIterationComplete: async ({ isFinal, text: draft }: { isFinal: boolean; text: string }) => {
         if (!isFinal) return;
         if (openTasks().length && taskNudges < 1) {
           taskNudges++;
           return { continue: true, feedback: `You have not finished: ${openTasks().map(t => `${t.id} (${t.deliverable})`).join(", ")} ` +
-            "is still open. Do it, or mark it blocked with the reason, then hand over." };
+            "is still open. Do it with the cheapest step (continue an existing check, never repeat one), or mark it blocked with the " +
+            `reason, then hand over.${turnStatus(ctx) ? `
+
+${turnStatus(ctx)}` : ""}` };
         }
         if (revisions >= MAX_REVISIONS || !draft.trim()) return;
         const found = validateAnswer(draft, await sources());
@@ -433,7 +480,8 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
           `results and found:\n${problems.map(p => `- ${p.detail}`).join("\n")}\nFix these (verify quotes, use the recorded verdicts, ` +
           "or run the check) and give the whole answer again." };
       },
-    });
+    };
+    const result = await agent.generate(messages, leadOptions as never);
     text = lastText || result.text;
   } catch (error) {
     if (!deps.abortSignal?.aborted) throw error;
@@ -450,25 +498,44 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       stage: "writer", detail: "Organizing verified findings, quotes, and citations",
     }));
     try {
-      const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
-      const packet = buildFactsPacket({ userMessage: input.message, history, appNotes: [...(input.notes ?? []), ...redlineNotes(changes, ctx), ...(input.skill ? [
-        `The user picked the skill "${input.skill.root.name}": the deliverables and format it asks for (described in the analyst's notes) are the format the user chose.`] : [])],
-        documents: ctx.documents,
-        analystNotes: text, verifiedQuotes: turnFacts.quotes, lawTexts: turnFacts.lawTexts, links, notDone: await notDoneFor(ctx),
-        ledger: await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts) });
-      const written = await runWriter({ model: deps.writerModel,
-        skills: [...(deps.presentationSkills ?? PRESENTATION_SKILLS), ...(input.skill ? skillForWriter(input.skill.root) : [])],
-        ...(deps.onToken ? { onToken: deps.onToken } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
-        ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
-      packet, async draft => {
-        const base = await sources();
-        return validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text),
-          ...changes.map(c => c.insertText).filter(Boolean)] });
-      });
+      const writeOnce = async (allowSendBack: boolean) => {
+        const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
+        const answerLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
+        const packet = buildFactsPacket({ userMessage: leadUserMessage, history: history.slice(-4), appNotes: [...(input.notes ?? []), ...redlineNotes(changes, ctx, answerLedger), ...(input.skill ? [
+          `The user picked the skill "${input.skill.root.name}": the deliverables and format it asks for (described in the analyst's notes and the picked skill files) are the format the user chose.`] : [])],
+          documents: ctx.documents,
+          analystNotes: text, verifiedQuotes: turnFacts.quotes, lawTexts: turnFacts.lawTexts, links, notDone: await notDoneFor(ctx),
+          ledger: answerLedger });
+        return runWriter({ model: deps.writerModel!, allowSendBack,
+          skills: [...(deps.presentationSkills ?? PRESENTATION_SKILLS), ...(input.skill ? skillForWriter(input.skill.root) : [])],
+          ...(deps.onToken ? { onToken: deps.onToken } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
+          ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
+        packet, async draft => {
+          const base = await sources();
+          return validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text),
+            ...changes.map(c => c.insertText).filter(Boolean)] });
+        });
+      };
+      // The writer may send work back ONCE (it does so before writing): the lead does only that gap, reusing recorded
+      // work, then the writer writes again and cannot send back a second time.
+      let written = await writeOnce(!!leadOptions);
+      if (written.sendBack && leadOptions && !deps.abortSignal?.aborted) {
+        emitTrace(makeTraceStep("writer-sendback", "Completing a missing part before answering", "running", {
+          stage: "lead", detail: written.sendBack.what.slice(0, 140) }));
+        const more = await agent.generate([...messages, { role: "assistant" as const, content: text },
+          { role: "user" as const, content: `Before answering, the writer found a part of the request with no facts: ${written.sendBack.what} ` +
+            `(${written.sendBack.why}). Do only that part, with the cheapest step (continue an existing check, never repeat one), ` +
+            "then hand over complete notes covering the whole request." }], { ...leadOptions, maxSteps: 8 } as never);
+        text = lastText || more.text || text;
+        emitTrace(makeTraceStep("writer-sendback", "Completed the missing part", "done", { stage: "lead" }));
+        written = await writeOnce(false);
+      }
       if (written.text.trim()) {
         text = written.text;
         problems = written.problems;
         presented = true;
+      } else {
+        console.warn("[analysis] writer returned empty output; falling back to analyst summary");
       }
       writer = { skills: written.skills, revisions: written.revisions, failed: !written.text.trim(), stopReason: written.stopReason };
       emitTrace(makeTraceStep(
@@ -486,6 +553,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       ));
     } catch (error) {
       if (deps.abortSignal?.aborted) throw error;
+      console.warn("[analysis] writer failed, falling back to analyst summary:", error);
       writer = { skills: [], revisions: 0, failed: true };
       emitTrace(makeTraceStep("writer", "Prepared response from analyst findings", "warn", {
         stage: "writer", detail: "Fell back to analyst summary",
@@ -543,16 +611,103 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     name: ctx.skillTurn.loaded.root.name, ran: ctx.skillTurn.state.ran.map(x => ({ name: x.name, version: x.version, depth: x.depth })),
     phases: ctx.skillTurn.state.phases, stopReason: ctx.skillTurn.stopReason } : undefined;
   const now = new Date().toISOString();
-  await deps.store.appendMessage({ id: newId("m"), sessionId: input.sessionId, role: "user", text: input.message, createdAt: now });
+  await deps.store.appendMessage({
+    id: newId("m"), sessionId: input.sessionId, role: "user", text: input.message, createdAt: now,
+    ...(pastedDoc ? { pastedDoc } : {}),
+  });
   await deps.store.appendMessage({
     id: newId("m"), sessionId: input.sessionId, role: "assistant", text, createdAt: new Date().toISOString(),
-    meta: { traceSteps: finalSteps, durationMs, traceSummary, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}), ...(auditTrail ? { auditTrail } : {}) },
+    meta: {
+      traceSteps: finalSteps, durationMs, traceSummary,
+      ...(uniqueRunIds.length ? { runIds: uniqueRunIds } : {}),
+      ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}), ...(auditTrail ? { auditTrail } : {}),
+    },
   });
+  const turnTokens = estimateTokens(leadUserMessage) + estimateTokens(text);
+  if (window.uncompacted.length + 2 > keepTail &&
+    (window.uncompactedTokens + turnTokens >= asyncTriggerTokens || window.uncompacted.length + 2 >= asyncTriggerMessages)) {
+    const bg = compactSessionIfNeeded({
+      store: deps.store,
+      call: compactorCall,
+      sessionId: input.sessionId,
+      triggerTokens: asyncTriggerTokens,
+      triggerMessages: asyncTriggerMessages,
+      keepTail,
+      onUsage: reportCompactorUsage,
+    }).catch(error => console.warn("[analysis] background compaction failed:", error));
+    if (deps.compaction?.awaitBackground) await bg;
+  }
   return {
     text, toolsCalled, runIds: uniqueRunIds, profiled: profiled.calls, check: { revisions, problems }, writer, stops,
     traceSteps: finalSteps, durationMs, traceSummary, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
     ...(auditTrail ? { auditTrail } : {}),
   };
+}
+
+/** Automatically extracts and indexes large pasted blocks (>3,000 chars) while leaving original message intact for the UI. */
+async function saveGiantPasteIfNeeded(
+  store: LeadDeps["store"],
+  sessionId: string,
+  message: string,
+  documents: AnalysisDocument[],
+  emitTrace: (step: TraceStep) => void,
+): Promise<{ leadUserMessage: string; userMessageForBrief: string; pastedDoc: PastedDocMeta | null }> {
+  const pasted = extractGiantPaste(message);
+  if (!pasted) return { leadUserMessage: message, userMessageForBrief: message, pastedDoc: null };
+  const pastedDoc = buildDocument({
+    id: newId("doc"),
+    sessionId,
+    name: `${pasted.title} (${documents.length + 1})`,
+    order: (documents.at(-1)?.order ?? documents.length) + 1,
+    text: pasted.pastedText,
+  });
+  await store.saveDocument(pastedDoc);
+  documents.push(pastedDoc);
+  emitTrace(makeTraceStep("docs-paste", `Prepared ${pastedDoc.name}`, "done", {
+    stage: "documents", detail: "Indexed pasted text as a reviewable document",
+  }));
+  const pastedMeta: PastedDocMeta = {
+    docId: pastedDoc.id,
+    name: pastedDoc.name,
+    instruction: pasted.instruction,
+    chars: pasted.pastedText.length,
+  };
+  const leadUserMessage = `${pasted.instruction}\n\n[Long pasted text (${pasted.pastedText.length} chars) was automatically saved as document ${pastedDoc.id} (${pastedDoc.name}). Read or check it using document tools.]`;
+  return { leadUserMessage, userMessageForBrief: pasted.instruction, pastedDoc: pastedMeta };
+}
+
+/** Loads persisted session memory + history window and triggers sync safety compaction if uncompacted backlog spikes. */
+async function prepareHistoryWindow(
+  deps: LeadDeps,
+  sessionId: string,
+  leadUserMessage: string,
+  compactorCall: ModelCall,
+  emitTrace: (step: TraceStep) => void,
+  keepTail: number,
+  syncTriggerTokens: number,
+  onUsage: (u: { inputTokens: number; outputTokens: number; cachedInputTokens?: number }) => void,
+) {
+  let memory = await deps.store.getSessionMemory(sessionId);
+  const history = await deps.store.listMessages(sessionId, deps.historyLimit ?? 200);
+  const maxHistoryTokens = Math.max(syncTriggerTokens, 2_000);
+  let window = buildHistoryWindow({
+    messages: history, memory, currentUserMessage: leadUserMessage, maxHistoryTokens, verbatimTail: keepTail,
+  });
+  if (window.uncompactedTokens >= syncTriggerTokens && window.uncompacted.length > keepTail && !deps.abortSignal?.aborted) {
+    emitTrace(makeTraceStep("lead-compact", "Condensing earlier conversation context", "running", { stage: "lead" }));
+    const synced = await compactSessionIfNeeded({
+      store: deps.store, call: compactorCall, sessionId, force: true, keepTail,
+      ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}), onUsage,
+    });
+    if (synced.compacted && synced.memory) {
+      memory = synced.memory;
+      window = buildHistoryWindow({
+        messages: history, memory, currentUserMessage: leadUserMessage, maxHistoryTokens, verbatimTail: keepTail,
+      });
+    }
+    emitTrace(makeTraceStep("lead-compact", "Condensed earlier conversation context", synced.compacted ? "done" : "warn", { stage: "lead" }));
+  }
+  return { memory, history, window };
 }
 
 /** What the user asked for that this answer does not deliver: open or blocked parts, and work a check left undone. */
@@ -581,15 +736,27 @@ async function proposedRedlines(store: AnalysisStore, sessionId: string, touched
   return (await store.listRedlines(sessionId)).filter(r => touched.has(r.docId) && r.status === "proposed");
 }
 
-/** What the writer is told about the changes: clause, words removed and added, and why (it summarises; code delivers them). */
-function redlineNotes(changes: Redline[], ctx: LeadContext): string[] {
+/** What the writer is told about the changes: exact count, ids, clauses, wording and reasons (code builds the DOCX). */
+function redlineNotes(changes: Redline[], ctx: LeadContext, ledger: { id: string; citationLabel: string }[] = []): string[] {
   if (!changes.length) return [];
+  const citeOf = new Map(ledger.map(e => [e.id, e.citationLabel]));
   const byDoc = new Map<string, Redline[]>();
   for (const c of changes) byDoc.set(c.docId, [...(byDoc.get(c.docId) ?? []), c]);
-  return [...byDoc].map(([docId, list]) => `Suggested changes to ${ctx.documents.find(d => d.id === docId)?.name ?? docId} ` +
-    `(${list.length}; the full marked-up document is delivered separately, so summarise them, do not reproduce the document):\n` +
-    list.slice(0, 40).map(c => `- clause ${c.clauseRef}: ${c.deleteText ? `delete "${c.deleteText.slice(0, 200)}"` : ""}` +
-      `${c.deleteText && c.insertText ? ", " : ""}${c.insertText ? `insert "${c.insertText.slice(0, 300)}"` : ""} (reason: ${c.reason.slice(0, 200)})`).join("\n"));
+  return [...byDoc].map(([docId, list]) => {
+    const shown = list.slice(0, 80);
+    const omitted = list.length - shown.length;
+    return `Suggested changes to ${ctx.documents.find(d => d.id === docId)?.name ?? docId} ` +
+      `(EXACT COUNT: ${list.length} proposed change${list.length === 1 ? "" : "s"}; the full marked-up Word/HTML document is delivered separately, ` +
+      "so report this exact count, reconcile every listed change with its clause and finding, and ensure every summary matches the exact inserted/deleted wording below):\n" +
+      shown.map(c => {
+        const linked = c.ledgerEntryIds.map(id => citeOf.get(id)).filter((x): x is string => !!x);
+        return `- [${c.id}] clause ${c.clauseRef} (${c.kind}${linked.length ? `; linked findings: ${linked.join("; ")}` : ""}): ` +
+          `${c.deleteText ? `delete "${c.deleteText.slice(0, 1_200)}"` : ""}` +
+          `${c.deleteText && c.insertText ? ", " : ""}${c.insertText ? `insert "${c.insertText.slice(0, 1_500)}"` : ""} ` +
+          `(reason: ${c.reason.slice(0, 600)})`;
+      }).join("\n") +
+      (omitted > 0 ? `\n- (${omitted} additional proposed change${omitted === 1 ? "" : "s"} omitted for length)` : "");
+  });
 }
 
 /** For each document with changes: a working copy for the app's editor (when the app provides one) and the count. */

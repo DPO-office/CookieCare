@@ -44,9 +44,15 @@ export interface AnalysisTurnServices {
   catalog: RuleCatalog;
   leadModel: MastraModelConfig;
   specialistModel: MastraModelConfig;
+  /** Runs user-selected skills (defaults to leadModel if omitted). */
+  skillModel?: MastraModelConfig;
   /** Presents every answer; omit to show the lead agent's own text. */
   writerModel?: MastraModelConfig;
   assessor: ModelCall;
+  /** Fast model call for document profiling (defaults to assessor if omitted). */
+  profiler?: ModelCall;
+  /** Fast model call for cross-turn and skill compaction (defaults to profiler ?? assessor if omitted). */
+  compactor?: ModelCall;
   /** Reads one upload the user may see; null when it does not exist or is not theirs. */
   loadFile: (userId: string, fileId: string) => Promise<StoredFile | null>;
   extract: (buffer: Buffer, mimeType: string) => Promise<{ text: string; pageBreaks?: number[];
@@ -171,6 +177,9 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
   let lastMessage = "";
   const result = await runLeadAgent({ store, catalog: services.catalog, leadModel: services.leadModel,
     specialistModel: services.specialistModel, assessor: services.assessor,
+    ...(services.skillModel ? { skillModel: services.skillModel } : {}),
+    ...(services.profiler ? { profiler: services.profiler } : {}),
+    ...(services.compactor ? { compactor: services.compactor } : {}),
     startedAt,
     initialTraceSteps: preSteps,
     ...(hooks.onStep ? { onTrace: hooks.onStep } : {}),

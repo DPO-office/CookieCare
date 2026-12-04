@@ -1,4 +1,5 @@
 import { useState, useCallback } from "react";
+import { fetchJob } from "../../../shared/utils/jobStatus";
 import {
   fetchAnalysisHistory,
   fetchAnalysisSession,
@@ -110,9 +111,10 @@ export function useAnalysisHistory(authToken: string) {
       }
 
       // Fallback when snapshot is unavailable — use cached renderedOutput from history item
-      if (item.renderedOutput?.trim()) {
+      const output = item.renderedOutput ?? (await fetchJob(authToken, item.jobId).catch(() => null))?.result?.renderedOutput;
+      if (typeof output === "string" && output.trim()) {
         return {
-          messages: snapshotToMessages(item.title, item.renderedOutput),
+          messages: snapshotToMessages(item.title, output),
           docName,
           sessionId: item.sessionId,
         };

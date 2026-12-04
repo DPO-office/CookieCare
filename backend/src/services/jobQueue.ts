@@ -1,16 +1,13 @@
-import { pool } from "../config/database.js";
+import { pool, withDbRetry } from "../config/database.js";
 import { AgentOrchestrator } from "../agents/legalAgent.js";
 import { ScannerService } from "./scannerService.js";
 import { WebsiteScannerService } from "./websiteScanner/index.js";
 import { chunkAndIndexDocument } from "../RAG/ragService.js";
 import { encryptData, decryptData } from "../utils/crypto.js";
+import { extractText } from "../utils/extractText.js";
 import { withRetry } from "../utils/retry.js";
 import { withTransaction } from "../utils/dbUtils.js";
 import crypto from "crypto";
-import {
-  buildDocumentGraph,
-  persistDocumentGraph,
-} from "../modules/analysis/capabilities/ingest/document-structure/index.js";
 import { executeTemplateDrafting } from "./jobs/handlers/drafting-handler.js";
 import { executePlaybookIngestionJob } from "./jobs/handlers/playbook-handler.js";
 import { executeClauseIngestionJob } from "./jobs/handlers/clause-handler.js";
@@ -19,13 +16,20 @@ import { executeAnalysisPac } from "./jobs/handlers/analysis-handler.js";
 import { executeContractComparison } from "./jobs/handlers/compare-handler.js";
 
 export async function updateJobProgress(jobId: string, userId: string, progress: number, message?: string) {
-  await withTransaction(userId, 'USER', async (client) => {
-    await client.query(
-      "UPDATE jobs SET progress = $1, message = $2 WHERE id = $3",
-      [progress, message, jobId]
-    );
-  });
   jobRegistry.broadcast(userId, { id: jobId, progress, message });
+  try {
+    await withTransaction(userId, 'USER', async (client) => {
+      await client.query(
+        "UPDATE jobs SET progress = $1, message = $2 WHERE id = $3",
+        [progress, message, jobId]
+      );
+    });
+  } catch (err) {
+    console.warn(
+      "[JobRunner] Non-fatal progress DB update failed:",
+      err instanceof Error ? err.message : err
+    );
+  }
 }
 
 export async function updateJobState(jobId: string, userId: string, updates: Partial<Job>) {
@@ -40,22 +44,38 @@ export async function updateJobState(jobId: string, userId: string, updates: Par
   const values = Object.values(updates).map(v =>
     v !== null && typeof v === 'object' ? JSON.stringify(v) : v
   );
-  await withTransaction(userId, 'USER', async (client) => {
-    await client.query(
-      `UPDATE jobs SET ${fields} WHERE id = $${values.length + 1}`,
-      [...values, jobId]
-    );
-  });
+  await withDbRetry(
+    () =>
+      withTransaction(userId, 'USER', async (client) => {
+        await client.query(
+          `UPDATE jobs SET ${fields} WHERE id = $${values.length + 1}`,
+          [...values, jobId]
+        );
+      }),
+    { attempts: 3, baseDelayMs: 400, label: "updateJobState" }
+  );
+}
+
+/** Strips large inline file blobs before persisting job metadata in Postgres (workers keep full payload in memory). */
+function sanitizePayloadForDb(payload: any): any {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (k === "fileBufferBase64" || k === "fileUrl") continue;
+    copy[k] = v;
+  }
+  return copy;
 }
 
 export async function addJobToQueue(userId: string, type: JobType, payload: any): Promise<{ id: string }> {
   const jobId = crypto.randomUUID();
+  const dbPayload = sanitizePayloadForDb(payload);
 
   await withTransaction(userId, 'USER', async (client) => {
     await client.query(
       `INSERT INTO jobs (id, user_id, type, status, progress, payload)
        VALUES ($1, $2, $3, 'queued', 0, $4)`,
-      [jobId, userId, type, JSON.stringify(payload)]
+      [jobId, userId, type, JSON.stringify(dbPayload)]
     );
   });
 
@@ -244,25 +264,39 @@ class BackgroundJobRegistry {
 
   public addClient(userId: string, res: any): string {
     const id = "client_" + crypto.randomUUID();
-    res.write(`data: ${JSON.stringify({ event: "ping", timestamp: new Date().toISOString() })}\n\n`);
+    try {
+      res.write(`data: ${JSON.stringify({ event: "ping", timestamp: new Date().toISOString() })}\n\n`);
+    } catch {
+      return id;
+    }
 
     const heartbeatInterval = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        this.removeClient(id);
+        return;
+      }
       try {
         res.write(`:ping\n\n`);
-      } catch (err) {
-        clearInterval(heartbeatInterval);
+      } catch {
+        this.removeClient(id);
       }
     }, 15000);
+    if (typeof heartbeatInterval.unref === "function") heartbeatInterval.unref();
 
     const client: SseClient = {
       id,
       userId,
       heartbeat: heartbeatInterval,
       send: (data: string) => {
+        if (res.writableEnded || res.destroyed) {
+          this.removeClient(id);
+          return;
+        }
         try {
           res.write(data);
-        } catch (err) {
+        } catch {
           console.warn("[JobRegistry SSE] Failed to push data for client:", id);
+          this.removeClient(id);
         }
       },
     };
@@ -315,31 +349,20 @@ class BackgroundJobRegistry {
 export const jobRegistry = new BackgroundJobRegistry();
 
 async function executeFileProcessing(jobId: string, userId: string, payload: any): Promise<any> {
-  const { fileId, fileTitle, fileBufferBase64, mimeType, isEphemeral, forAnalysis, expectedIdentity } = payload;
+  const { fileId, fileBufferBase64, mimeType, isEphemeral } = payload;
 
-  const initialMsg = forAnalysis
-    ? "Extracting document structure graph & relations..."
-    : "Extracting document structure...";
-  await updateJobProgress(jobId, userId, 15, initialMsg);
+  await updateJobProgress(jobId, userId, 25, "Extracting document text...");
 
   const buffer = Buffer.from(fileBufferBase64, "base64");
   const versionId = "ver_" + crypto.randomUUID();
-  const graph = await buildDocumentGraph({
-    artifactId: "dsa_" + crypto.randomUUID(),
-    fileId,
-    documentVersionId: versionId,
-    fileName: String(fileTitle || fileId),
-    mimeType: String(mimeType || "application/octet-stream"),
-    buffer,
-    expectedIdentity: typeof expectedIdentity === "string" ? expectedIdentity : undefined,
-  });
-  if (!graph.canonicalText.trim()) {
+  const extracted = await extractText(buffer, String(mimeType || "application/octet-stream"));
+  const content = (extracted.text || "").replace(/\0/g, "");
+  if (!content.trim()) {
     throw new Error("Could not extract readable text from the uploaded file.");
   }
-  const content = graph.canonicalText.replace(/\0/g, "");
   const encryptedContent = encryptData(content);
 
-  await updateJobProgress(jobId, userId, 65, "Validating & storing structural nodes in Vault...");
+  await updateJobProgress(jobId, userId, 75, "Saving document...");
 
   const rowCount = await withTransaction(userId, 'USER', async (client) => {
     const result = await client.query(
@@ -356,21 +379,17 @@ async function executeFileProcessing(jobId: string, userId: string, payload: any
   });
 
   if (rowCount === 0) throw new Error(`File record ${fileId} not found.`);
-  await persistDocumentGraph(userId, graph);
 
   // Skip RAG chunking/indexing for ephemeral uploads - they are used directly
   // by the analysis engine via DB content and do not need vector search.
   if (!isEphemeral) {
-    await updateJobProgress(jobId, userId, 85, "Indexing document chunks and vector embeddings...");
+    await updateJobProgress(jobId, userId, 88, "Indexing document chunks and vector embeddings...");
     await chunkAndIndexDocument(fileId, content, userId);
   }
 
   return {
     fileId,
     content,
-    structureArtifactId: graph.artifactId,
-    structureStatus: graph.quality.status,
-    structureQuality: graph.quality,
   };
 }
 

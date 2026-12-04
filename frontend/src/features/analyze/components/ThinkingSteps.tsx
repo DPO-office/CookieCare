@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, ChevronDown, Loader2 } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Loader2 } from "lucide-react";
 import type { AnalysisTraceStep } from "../types";
 
 export interface ThinkingStepsProps {
@@ -101,67 +101,66 @@ export function ThinkingSteps({
         aria-expanded={canToggle ? isOpen : undefined}
         className="analyze-thinking-trigger"
       >
-        <span className="analyze-thinking-icon" aria-hidden="true">
-          {isRunning ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4F5BD9]" strokeWidth={2} />
-          ) : hasWarnings ? (
-            <AlertTriangle className="h-3.5 w-3.5 text-[#D97706]" strokeWidth={2} />
-          ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 text-[#4F5BD9]" strokeWidth={2} />
-          )}
-        </span>
+        {!isRunning && hasWarnings && (
+          <AlertTriangle
+            className="h-3.5 w-3.5 shrink-0 text-[#B45309]"
+            strokeWidth={1.9}
+            aria-hidden="true"
+          />
+        )}
 
         <span className={`analyze-thinking-title${isRunning ? " analyze-status-shimmer" : ""}`}>
-          {headerLabel}
+          {isRunning && runningBadge ? `${headerLabel} · ${runningBadge}` : headerLabel}
         </span>
 
-        <span className="analyze-thinking-meta">
-          {isRunning && steps.length > 0 && isStreamingText && (
-            <span className="analyze-thinking-pill">
-              {steps.length} {steps.length === 1 ? "step" : "steps"}
-            </span>
-          )}
-          {runningBadge && <span className="analyze-thinking-timer">{runningBadge}</span>}
-          {canToggle && (
+        {canToggle && (
+          <span className="analyze-thinking-meta">
             <ChevronDown
               className={`analyze-thinking-chevron${isOpen ? " is-open" : ""}`}
-              strokeWidth={2}
+              strokeWidth={1.9}
             />
-          )}
-        </span>
+          </span>
+        )}
       </button>
 
-      {isOpen && steps.length > 0 && (
-        <ol className="analyze-thinking-list" aria-label="Analysis work steps">
-          {steps.map((step) => (
-            <li
-              key={step.id}
-              className={`analyze-thinking-step is-${step.status}`}
-            >
-              <span className="analyze-thinking-step-dot" aria-hidden="true">
-                {step.status === "running" ? (
-                  <Loader2 className="h-3 w-3 animate-spin text-[#4F5BD9]" strokeWidth={2.2} />
-                ) : step.status === "warn" ? (
-                  <AlertTriangle className="h-3 w-3 text-[#D97706]" strokeWidth={2.2} />
-                ) : (
-                  <Check className="h-3 w-3 text-[#16A34A]" strokeWidth={2.4} />
-                )}
-              </span>
-              <div className="analyze-thinking-step-body">
-                <p className="analyze-thinking-step-label">{step.label}</p>
-                {step.detail && (
-                  <p
-                    className={`analyze-thinking-step-detail${
-                      step.status === "warn" ? " is-warn" : ""
-                    }`}
-                  >
-                    {step.detail}
-                  </p>
-                )}
-              </div>
-            </li>
-          ))}
-        </ol>
+      {steps.length > 0 && (
+        <div
+          className={`analyze-thinking-collapse${isOpen ? " is-open" : ""}`}
+          aria-hidden={!isOpen}
+        >
+          <div className="analyze-thinking-collapse-inner">
+            <ol className="analyze-thinking-list" aria-label="Analysis work steps">
+              {steps.map((step) => (
+                <li
+                  key={step.id}
+                  className={`analyze-thinking-step is-${step.status}`}
+                >
+                  <span className="analyze-thinking-step-dot" aria-hidden="true">
+                    {step.status === "running" ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-[#6B7280]" strokeWidth={2} />
+                    ) : step.status === "warn" ? (
+                      <AlertTriangle className="h-3 w-3 text-[#B45309]" strokeWidth={2} />
+                    ) : (
+                      <Check className="h-3 w-3 text-[#6B7280]" strokeWidth={2.2} />
+                    )}
+                  </span>
+                  <div className="analyze-thinking-step-body">
+                    <p className="analyze-thinking-step-label">{step.label}</p>
+                    {step.detail && (
+                      <p
+                        className={`analyze-thinking-step-detail${
+                          step.status === "warn" ? " is-warn" : ""
+                        }`}
+                      >
+                        {step.detail}
+                      </p>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </div>
       )}
     </div>
   );

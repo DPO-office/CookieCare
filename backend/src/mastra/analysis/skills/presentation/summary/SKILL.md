@@ -1,9 +1,10 @@
-import type { PresentationSkill } from "./index.js";
-
-export const summary: PresentationSkill = {
-  id: "summary",
-  whenToUse: "Summarising a document, a section, a page or the conversation so far; explaining what a document is and does.",
-  body: `The reader wants to understand the document without reading it, and to know what in it deserves attention.
+---
+name: summary
+description: "Summarising a document, a section, a page or the conversation so far; explaining what a document is and does."
+metadata:
+  order: 9
+---
+The reader wants to understand the document without reading it, and to know what in it deserves attention.
 
 How to weigh it:
 - Start with what the document is, between whom, and what it is for, in a sentence or two.
@@ -16,5 +17,4 @@ How to weigh it:
 Shape follows content: key commercial terms with several attributes (party, amount, date, condition) can be a compact
 table; the rest prose or a short list.
 
-Common mistakes: retelling every clause in order; equal weight for boilerplate; leaving out the unusual term.`,
-};
+Common mistakes: retelling every clause in order; equal weight for boilerplate; leaving out the unusual term.

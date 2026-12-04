@@ -1,4 +1,15 @@
-import { DeletedTextRun, Document, InsertedTextRun, Packer, Paragraph, TextRun } from "docx";
+import {
+  CommentRangeEnd,
+  CommentRangeStart,
+  CommentReference,
+  DeletedTextRun,
+  Document,
+  InsertedTextRun,
+  Packer,
+  Paragraph,
+  TextRun,
+  type ICommentOptions,
+} from "docx";
 import type { AnalysisDocument } from "../schemas/document.js";
 import { findSection, sectionLabel } from "./render.js";
 
@@ -59,6 +70,17 @@ function locate(text: string, needle: string, from: number, to: number): { start
 const overlaps = (a: { start: number; end: number }, b: { start: number; end: number }) =>
   a.start < b.end && b.start < a.end || (a.start === a.end && a.start > b.start && a.start < b.end) || (b.start === b.end && b.start > a.start && b.start < a.end);
 
+const isWordChar = (ch: string | undefined) => !!ch && /[\p{L}\p{N}]/u.test(ch);
+
+/** Surrounding word containing index `pos` (for clear error messages when a redline slices mid-word). */
+function wordAround(text: string, pos: number): string {
+  let s = pos;
+  let e = pos;
+  while (s > 0 && isWordChar(text[s - 1])) s--;
+  while (e < text.length && isWordChar(text[e])) e++;
+  return text.slice(s, e);
+}
+
 /** Checks one proposed change against the document and the changes already proposed. */
 export function verifyProposal(doc: AnalysisDocument, p: RedlineProposal, existing: Redline[], knownLedgerIds: Set<string>):
   { ok: true; change: Pick<Redline, "kind" | "deleteText" | "insertText" | "start" | "end" | "anchor" | "clauseRef"> } | { ok: false; error: string } {
@@ -78,6 +100,20 @@ export function verifyProposal(doc: AnalysisDocument, p: RedlineProposal, existi
     if (!hits.length) return { ok: false, error: `"${del.slice(0, 80)}" is not in clause ${p.clauseRef} word for word. Copy the words exactly (read_section).` };
     if (hits.length > 1) return { ok: false, error: `"${del.slice(0, 80)}" appears ${hits.length} times in clause ${p.clauseRef}; include more words so it is one place.` };
     at = hits[0]!;
+    if (at.start > 0 && isWordChar(doc.text[at.start - 1]) && isWordChar(doc.text[at.start])) {
+      return { ok: false, error: `deleteText starts in the middle of the word "${wordAround(doc.text, at.start)}". Include the whole word.` };
+    }
+    if (at.end < doc.text.length && isWordChar(doc.text[at.end - 1]) && isWordChar(doc.text[at.end])) {
+      return { ok: false, error: `deleteText ends in the middle of the word "${wordAround(doc.text, at.end)}". Include the whole word.` };
+    }
+    if (ins) {
+      if (at.start > 0 && isWordChar(doc.text[at.start - 1]) && isWordChar(ins[0])) {
+        return { ok: false, error: `Inserting "${ins.slice(0, 40)}" right after "${wordAround(doc.text, at.start - 1)}" would join two words together. Include the whole word in deleteText.` };
+      }
+      if (at.end < doc.text.length && isWordChar(ins[ins.length - 1]) && isWordChar(doc.text[at.end])) {
+        return { ok: false, error: `Inserting "${ins.slice(-40)}" right before "${wordAround(doc.text, at.end)}" would join two words together. Include the whole word in deleteText.` };
+      }
+    }
   } else {
     anchor = (p.insertAfter ?? "").trim();
     if (!anchor) return { ok: false, error: "For a pure insertion, give insertAfter: the exact words in the clause the new text follows." };
@@ -85,6 +121,9 @@ export function verifyProposal(doc: AnalysisDocument, p: RedlineProposal, existi
     if (hits.length !== 1) return { ok: false, error: hits.length ? `insertAfter appears ${hits.length} times in clause ${p.clauseRef}; include more words.`
       : `insertAfter "${anchor.slice(0, 80)}" is not in clause ${p.clauseRef} word for word.` };
     at = { start: hits[0]!.end, end: hits[0]!.end };
+    if (at.end < doc.text.length && isWordChar(doc.text[at.end - 1]) && isWordChar(doc.text[at.end])) {
+      return { ok: false, error: `insertAfter ends in the middle of the word "${wordAround(doc.text, at.end)}". End on a complete word or punctuation.` };
+    }
   }
   const clash = existing.find(r => r.status === "proposed" && r.docId === doc.id && overlaps(r, at));
   if (clash) return { ok: false, error: `This overlaps an earlier change in clause ${clash.clauseRef} ("${(clash.deleteText || clash.insertText).slice(0, 60)}"). Withdraw it or change different words.` };
@@ -92,7 +131,14 @@ export function verifyProposal(doc: AnalysisDocument, p: RedlineProposal, existi
     insertText: ins, start: at.start, end: at.end, anchor, clauseRef: section.ref ?? sectionLabel(section).slice(0, 40) } };
 }
 
-export interface Segment { kind: "same" | "del" | "ins"; text: string }
+export interface Segment {
+  kind: "same" | "del" | "ins";
+  text: string;
+  /** Present on del/ins segments produced by applyRedlines: lets DOCX attach margin comments and HTML show reasons. */
+  redlineId?: string;
+  clauseRef?: string;
+  reason?: string;
+}
 
 /** The original text with the proposed changes applied in order: unchanged, deleted and inserted pieces. */
 export function applyRedlines(text: string, redlines: Redline[]): Segment[] {
@@ -102,12 +148,18 @@ export function applyRedlines(text: string, redlines: Redline[]): Segment[] {
   for (const r of live) {
     if (r.start < pos) continue; // never happens after verifyProposal; kept as a guard
     if (r.start > pos) out.push({ kind: "same", text: text.slice(pos, r.start) });
-    if (r.end > r.start) out.push({ kind: "del", text: text.slice(r.start, r.end) });
-    if (r.insertText) out.push({ kind: "ins", text: (r.kind === "insert" ? " " : "") + r.insertText });
+    const meta = { redlineId: r.id, clauseRef: r.clauseRef, reason: r.reason };
+    if (r.end > r.start) out.push({ kind: "del", text: text.slice(r.start, r.end), ...meta });
+    if (r.insertText) out.push({ kind: "ins", text: (r.kind === "insert" ? " " : "") + r.insertText, ...meta });
     pos = r.end;
   }
   if (pos < text.length) out.push({ kind: "same", text: text.slice(pos) });
   return out;
+}
+
+/** Plain text produced when every proposed change is accepted (useful for verifying grammar/spacing and tests). */
+export function acceptRedlines(text: string, redlines: Redline[]): string {
+  return applyRedlines(text, redlines).filter(s => s.kind !== "del").map(s => s.text).join("");
 }
 
 /** Chat / Markdown: ~~deleted~~ **inserted**. */
@@ -118,37 +170,87 @@ export function renderMarkdown(segments: Segment[]): string {
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-/** A standalone HTML page: deletions red and struck through, insertions green and bold. */
+/** A standalone HTML page: deletions red and struck through, insertions green and bold, with hover reasons. */
 export function renderHtml(title: string, segments: Segment[]): string {
   const body = segments.map(s => {
     const t = escape(s.text).replace(/\n/g, "<br>\n");
-    return s.kind === "same" ? t : s.kind === "del" ? `<del style="color:#b91c1c">${t}</del>` : `<ins style="color:#15803d;font-weight:bold;text-decoration:none">${t}</ins>`;
+    const tip = s.reason ? ` title="${escape(`${s.clauseRef ? `Clause ${s.clauseRef}: ` : ""}${s.reason}`)}"` : "";
+    return s.kind === "same" ? t : s.kind === "del" ? `<del style="color:#b91c1c"${tip}>${t}</del>` : `<ins style="color:#15803d;font-weight:bold;text-decoration:none"${tip}>${t}</ins>`;
   }).join("");
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(title)}</title></head>` +
     `<body style="font-family:Georgia,serif;line-height:1.6;max-width:820px;margin:40px auto">\n<h1 style="font-size:20px">${escape(title)}</h1>\n${body}\n</body></html>`;
 }
 
-/** A Word document with real tracked changes (accept or reject each one in Word). */
+/** A Word document with real tracked changes and margin drafting comments (accept or reject each one in Word). */
 export async function renderDocx(title: string, segments: Segment[], author = "LORA"): Promise<Buffer> {
-  const date = new Date().toISOString();
-  let id = 1;
+  const now = new Date();
+  const date = now.toISOString();
+  const initials = author.replace(/[^a-z0-9]/gi, "").slice(0, 2).toUpperCase() || "LO";
+  let revId = 1;
+  let nextCommentId = 0;
   const paragraphs: Paragraph[] = [];
-  let runs: (TextRun | InsertedTextRun | DeletedTextRun)[] = [];
+  const comments: ICommentOptions[] = [];
+  type ParaChild = TextRun | InsertedTextRun | DeletedTextRun | CommentRangeStart | CommentRangeEnd | CommentReference;
+  let runs: ParaChild[] = [];
+  let activeComment: { redlineId: string; id: number } | null = null;
+
+  const closeComment = () => {
+    if (!activeComment) return;
+    runs.push(new CommentRangeEnd(activeComment.id));
+    runs.push(new CommentReference(activeComment.id));
+    activeComment = null;
+  };
+
+  const openCommentIfNeeded = (s: Segment) => {
+    if (s.kind === "same" || !s.reason?.trim()) {
+      closeComment();
+      return;
+    }
+    const key = s.redlineId ?? `anon-${nextCommentId + 1}`;
+    if (activeComment && activeComment.redlineId === key) return;
+    closeComment();
+    const cid = ++nextCommentId;
+    activeComment = { redlineId: key, id: cid };
+    runs.push(new CommentRangeStart(cid));
+    const heading = [s.clauseRef ? `Clause ${s.clauseRef}` : null, s.redlineId ? `[${s.redlineId}]` : null].filter(Boolean).join(" ");
+    comments.push({
+      id: cid,
+      author,
+      initials,
+      date: now,
+      children: [
+        new Paragraph({
+          children: heading
+            ? [new TextRun({ text: `${heading}: `, bold: true }), new TextRun(s.reason.trim())]
+            : [new TextRun(s.reason.trim())],
+        }),
+      ],
+    });
+  };
+
   const push = (kind: Segment["kind"], text: string) => {
     if (!text) return;
     if (kind === "same") runs.push(new TextRun(text));
-    else if (kind === "ins") runs.push(new InsertedTextRun({ text, id: id++, author, date }));
-    else runs.push(new DeletedTextRun({ text, id: id++, author, date }));
+    else if (kind === "ins") runs.push(new InsertedTextRun({ text, id: revId++, author, date }));
+    else runs.push(new DeletedTextRun({ text, id: revId++, author, date }));
   };
+
   for (const s of segments) {
+    openCommentIfNeeded(s);
     const lines = s.text.split("\n");
     lines.forEach((line, i) => {
       if (i > 0) { paragraphs.push(new Paragraph({ children: runs })); runs = []; }
       push(s.kind, line);
     });
   }
+  closeComment();
   paragraphs.push(new Paragraph({ children: runs }));
-  const doc = new Document({ title, sections: [{ children: paragraphs }] });
+  const doc = new Document({
+    title,
+    features: { trackRevisions: true },
+    ...(comments.length ? { comments: { children: comments } } : {}),
+    sections: [{ children: paragraphs }],
+  });
   return Buffer.from(await Packer.toBuffer(doc));
 }
 

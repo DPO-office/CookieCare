@@ -16,6 +16,8 @@ import { buildDocument } from "../utils/build-document.js";
 import { writerPrompt } from "../prompts/writer.js";
 import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
 import { RUNNER_RULES } from "../specialists/skill/runner-prompt.js";
+import { COMPACTION_SYSTEM_PROMPT, SKILL_CHECKPOINT_PROMPT } from "../prompts/compaction.js";
+import { SessionMemoryStructuredSchema, SkillCheckpointSchema } from "../utils/compaction.js";
 
 /**
  * R1: everything a model reads from code — prompts, tool descriptions, schema descriptions — is domain-neutral. The
@@ -33,9 +35,11 @@ function texts(): [string, string][] {
     ["PROFILER_PROMPT", PROFILER_PROMPT], ["PLAYBOOK_READER_PROMPT", PLAYBOOK_READER_PROMPT], ["RUNNER_RULES", RUNNER_RULES],
     ["writer prompt", writerPrompt(PRESENTATION_SKILLS)],
     ["lead agent prompt (with writer)", leadAgentPrompt([], [], [], { writer: true })],
+    ["COMPACTION_SYSTEM_PROMPT", COMPACTION_SYSTEM_PROMPT],
+    ["SKILL_CHECKPOINT_PROMPT", SKILL_CHECKPOINT_PROMPT],
     ...PRESENTATION_SKILLS.map(s => [`skill ${s.id}`, `${s.whenToUse} ${s.whenNotToUse ?? ""} ${s.body}`] as [string, string])];
   for (const [name, schema] of Object.entries({ BriefSchema, DocumentProfileSchema, AssessorOutputSchema, VerifierOutputSchema,
-    LocatorOutputSchema, PlaybookExtractionSchema }))
+    LocatorOutputSchema, PlaybookExtractionSchema, SessionMemoryStructuredSchema, SkillCheckpointSchema }))
     out.push([name, JSON.stringify(z.toJSONSchema(schema as z.ZodType))]);
   for (const [id, tool] of Object.entries(allTools())) {
     out.push([`tool ${id}`, tool.description ?? ""]);

@@ -6,6 +6,7 @@ import type { Pool } from "pg";
 import { KbArtifactStore, type ArtifactObjectStore } from "../storage/artifact-store.js";
 import { KbJobStore, LostJobLeaseError } from "../storage/job-store.js";
 import { runMigrations } from "../storage/migrate.js";
+import { KbIngestionWorker } from "../worker.js";
 
 class MemoryArtifacts implements ArtifactObjectStore {
   readonly objects = new Map<string, { bytes: Uint8Array; contentType: string }>();
@@ -148,4 +149,28 @@ test("artifact checkpoints verify hashes and reuse an orphan after lease loss", 
     assert.equal(objects.writes, 2);
     await assert.rejects(db.query("DELETE FROM kb_job_artifacts WHERE id = $1", [recovered.id]));
   } finally { await db.close(); }
+});
+
+test("worker survives transient DB errors and throttles sweep queries when idle", async () => {
+  const calls: boolean[] = [];
+  const controller = new AbortController();
+  const fakeJobs = {
+    async claimNext(_owner: string, _lease: number, _types: readonly string[], sweep = true) {
+      calls.push(sweep);
+      if (calls.length === 1) throw new Error("Connection terminated unexpectedly");
+      if (calls.length >= 3) controller.abort();
+      return null;
+    },
+  } as unknown as KbJobStore;
+  const fakeWorkflow = { createRun: async () => { throw new Error("not expected"); } } as never;
+  const worker = new KbIngestionWorker(fakeJobs, { intake: fakeWorkflow }, 2, {
+    idlePollMs: 10,
+    sweepIntervalMs: 60_000,
+    maxErrorBackoffMs: 15,
+  });
+  await worker.runUntilStopped(controller.signal);
+  assert.ok(calls.length >= 3, `expected worker to recover after transient DB error, saw ${calls.length} calls`);
+  assert.equal(calls[0], true, "first poll runs sweep");
+  assert.equal(calls[1], false, "subsequent polls within sweepIntervalMs skip sweep UPDATEs");
+  assert.equal(calls[2], false, "idle polls continue skipping sweep UPDATEs");
 });

@@ -40,7 +40,11 @@ export function createRedlineTools(ctx: LeadContext) {
         reason: input.reason.trim(), ledgerEntryIds: input.ledgerEntryIds ?? [], proposedBy: proposedBy(), createdAt: new Date().toISOString(), status: "proposed" };
       await ctx.store.saveRedline(redline);
       (ctx.redlinesTouched ??= new Set()).add(doc.id);
-      return { redlineId: redline.id, clause: redline.clauseRef, kind: redline.kind, deleted: redline.deleteText, inserted: redline.insertText };
+      const inserted = redline.kind === "insert" ? ` ${redline.insertText}` : redline.insertText;
+      const before = doc.text.slice(Math.max(0, redline.start - 60), redline.start);
+      const after = doc.text.slice(redline.end, Math.min(doc.text.length, redline.end + 60));
+      const resultingText = `${before}${inserted}${after}`.replace(/\s+/g, " ").trim();
+      return { redlineId: redline.id, clause: redline.clauseRef, kind: redline.kind, deleted: redline.deleteText, inserted: redline.insertText, resultingText };
     },
   });
 

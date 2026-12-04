@@ -125,9 +125,8 @@ export const getHistoryController = async (req: Request, res: Response): Promise
            j.id                                AS job_id,
            j.status,
            j.created_at,
-           j.payload->>'instruction'           AS instruction,
-           j.result->>'sessionId'              AS session_id,
-           j.result->>'renderedOutput'         AS rendered_output
+           left(split_part(j.payload->>'instruction', chr(10), 1), 120) AS instruction,
+           j.result->>'sessionId'              AS session_id
          FROM jobs j
          WHERE j.user_id = current_setting('app.current_user_id', true)
            AND j.type    = 'analysis_pac'
@@ -148,7 +147,6 @@ export const getHistoryController = async (req: Request, res: Response): Promise
       title: string;
       status: string;
       createdAt: any;
-      renderedOutput: string | null;
     }>();
     for (const row of rows as any[]) {
       const key = row.session_id ? String(row.session_id) : String(row.job_id);
@@ -163,7 +161,6 @@ export const getHistoryController = async (req: Request, res: Response): Promise
           title,
           status: row.status,
           createdAt: row.created_at,
-          renderedOutput: row.rendered_output ?? null,
         });
       } else if (title && title !== "Untitled analysis") {
         // Older rows arrive later (ORDER BY created_at DESC), so updating title preserves the opening prompt.

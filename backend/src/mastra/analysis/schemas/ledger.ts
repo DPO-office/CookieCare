@@ -39,6 +39,8 @@ export interface LedgerEntry {
   };
   status: "verified" | "disputed" | "needs_review" | "superseded";
   supersedes: string | null;
+  /** Set when this result was copied from an earlier check in the session (same rule, document and side). */
+  reusedFrom?: string;
   createdAt: string;
 }
 
@@ -95,6 +97,10 @@ export interface ComplianceRun {
   openWork?: string[];
   /** Why the specialist stopped: finished, step limit, stalled, scope could not be resolved, aborted. */
   stopReason?: string;
+  /** What the scope was estimated to cost before assessing (utils/estimate.ts), and whether it needed confirmation. */
+  estimate?: { modelCalls: number; usd: number; minutes: number; batches: number; needsConfirmation: boolean };
+  /** Results copied from earlier checks in this session instead of being assessed again. */
+  reused?: number;
   /** Links the agent followed: fetched snapshots (now reference documents) and failures. Absent on older runs. */
   linked?: LinkedDocument[];
   summary: string | null;

@@ -75,7 +75,7 @@ test("a picked skill runs through run_skill: phases, a reference read on demand,
   assert.ok(leadSeen[0]!.includes('picked the skill \\"smart-review\\"'), "the lead is told the user picked the skill");
   assert.ok(runnerSeen[0]!.includes(RUNNER_RULES.slice(0, 60)) && runnerSeen[0]!.includes("1. Orient: read the agreement."),
     "the runner gets its fixed rules and the skill's instructions");
-  assert.ok(!runnerOffered[0]!.includes("skill") && !runnerOffered[0]!.includes("skill_search") && runnerOffered[0]!.includes("skill_read"));
+  assert.ok(!runnerOffered[0]!.includes("skill") && runnerOffered[0]!.includes("skill_search") && runnerOffered[0]!.includes("skill_read"), "search and read, not activation");
   assert.ok(runnerSeen[2]!.includes("Gate 2. Anything else is escalated."), "skill_read returned the reference file");
 
   assert.equal(result.runIds.length, 1);

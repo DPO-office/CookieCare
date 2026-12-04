@@ -6,6 +6,7 @@ import SideDrawer from "./components/SideDrawer";
 import ReportView from "./components/ReportView";
 import { AnalysisComposer } from "./components/AnalysisComposer";
 import { VaultPickerSheet } from "./components/VaultPickerSheet";
+import { SkillPickerSheet } from "./components/SkillPickerSheet";
 import { AnalysisStarters } from "./components/AnalysisStarters";
 import { AnalysisHistoryPanel } from "./components/AnalysisHistoryPanel";
 import { useAnalyzeData } from "./hooks/useAnalyzeData";
@@ -20,7 +21,7 @@ import { toPromptLibraryId } from "./api/analysisJobs";
 import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLandingStyles";
 import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { ensureAnalyzeStyles } from "./ensureAnalyzeStyles";
-import { useApprovedSkillOptions } from "../skills/useApprovedSkillOptions";
+import { useAnalyzeSkills } from "../skills/useApprovedSkillOptions";
 
 export default function InteractAnalyze() {
   useStyleSheet("premium-chat-landing", PREMIUM_CHAT_LANDING_STYLES);
@@ -55,7 +56,8 @@ export default function InteractAnalyze() {
   const [analysisDepth, setAnalysisDepth] = useState<AnalysisDepth>("lite");
   const [playbookDocId, setPlaybookDocId] = useState<string | null>(null);
   const [skillId, setSkillId] = useState("");
-  const skillOptions = useApprovedSkillOptions();
+  const { skills, options: skillOptions, draftCount: draftSkillCount, refresh: refreshSkills } = useAnalyzeSkills();
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
   const [validationMessage, setValidationMessage] = useState("");
 
   // ── Modal open flags ─────────────────────────────────────────────────────
@@ -66,6 +68,8 @@ export default function InteractAnalyze() {
   const [promptModalOpen, setPromptModalOpen] = useState(false);
   const [questionModalOpen, setQuestionModalOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sentSelectionKeys, setSentSelectionKeys] = useState<Set<string>>(() => new Set());
+  const [followUpPlaybookDocId, setFollowUpPlaybookDocId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -74,8 +78,24 @@ export default function InteractAnalyze() {
   }, []);
 
   const selectedDocuments = getSelectedDocuments(folders, savedDrafts, ephemeralFiles);
+  const followUpDocuments = selectedDocuments.filter(
+    (doc) => !sentSelectionKeys.has(`${doc.type}:${doc.id}`)
+  );
   const hasPrompt = customPromptText.trim().length > 0;
   const canAnalyze = hasPrompt;
+
+  const collectDocumentIds = (docs: typeof selectedDocuments): string[] => {
+    const ids: string[] = [];
+    for (const doc of docs) {
+      if (doc.type === "folder") {
+        const folder = folders.find((f) => f.id === doc.id);
+        for (const f of folder?.files ?? []) ids.push(f.id);
+      } else {
+        ids.push(doc.id);
+      }
+    }
+    return [...new Set(ids)];
+  };
 
   const handleOpenHistory = () => {
     setHistoryOpen(true);
@@ -86,6 +106,8 @@ export default function InteractAnalyze() {
     const restored = await history.loadSession(item);
     if (!restored) return;
     setHistoryOpen(false);
+    setSentSelectionKeys(new Set(selectedDocuments.map((d) => `${d.type}:${d.id}`)));
+    setFollowUpPlaybookDocId(null);
     analysis.restoreSession(
       restored.messages,
       restored.docName,
@@ -114,6 +136,8 @@ export default function InteractAnalyze() {
       return;
     }
     setValidationMessage("");
+    setSentSelectionKeys(new Set(selectedDocuments.map((d) => `${d.type}:${d.id}`)));
+    setFollowUpPlaybookDocId(null);
     analysis.handleStartAnalysis(
       folders,
       savedDrafts,
@@ -127,14 +151,37 @@ export default function InteractAnalyze() {
     );
   };
 
+  const handleRemoveDocument = (doc: (typeof selectedDocuments)[number]) => {
+    if (playbookDocId === doc.id) setPlaybookDocId(null);
+    if (followUpPlaybookDocId === doc.id) setFollowUpPlaybookDocId(null);
+    if (doc.type === "ephemeral") {
+      removeEphemeralFile(doc.id);
+    } else {
+      deselectDocument(doc.id, doc.type, doc.folderId);
+    }
+  };
+
   const handleSendFollowUp = (text: string) => {
+    const extraDocIds = collectDocumentIds(followUpDocuments);
+    const pbId = followUpPlaybookDocId;
+    if (followUpDocuments.length > 0) {
+      setSentSelectionKeys((prev) => {
+        const next = new Set(prev);
+        for (const doc of followUpDocuments) next.add(`${doc.type}:${doc.id}`);
+        return next;
+      });
+      setFollowUpPlaybookDocId(null);
+    }
     analysis.handleSendChatMessage(
       text,
       folders,
       savedDrafts,
       answerStyle,
       analysisDepth,
-      ephemeralFiles
+      ephemeralFiles,
+      skillId || null,
+      extraDocIds,
+      pbId
     );
   };
 
@@ -193,7 +240,11 @@ export default function InteractAnalyze() {
           activeReportDocName={analysis.activeReportDocName}
           chatMessages={analysis.chatMessages}
           showCopyToast={analysis.showCopyToast}
-          onBack={() => analysis.setViewMode("form")}
+          onBack={() => {
+            setSentSelectionKeys(new Set());
+            setFollowUpPlaybookDocId(null);
+            analysis.setViewMode("form");
+          }}
           onCopy={analysis.handleCopyReport}
           onDownload={analysis.handleDownloadReport}
           onPrint={analysis.handlePrintReport}
@@ -205,11 +256,65 @@ export default function InteractAnalyze() {
           progressMessage={analysis.analysisProgress}
           streamingStore={analysis.streamingStore}
           activeTraceSteps={analysis.activeTraceSteps}
+          onStop={analysis.isAnalyzing ? () => { void analysis.stopAnalysis(); } : undefined}
           turnStartedAt={analysis.turnStartedAt}
           onSendFollowUp={handleSendFollowUp}
           questionsLibrary={questionsLibrary}
           onOpenHistory={handleOpenHistory}
+          followUpDocuments={followUpDocuments}
+          onRemoveFollowUpDocument={handleRemoveDocument}
+          followUpPlaybookDocId={followUpPlaybookDocId}
+          onToggleFollowUpPlaybook={(doc) =>
+            setFollowUpPlaybookDocId((prev) => (prev === doc.id ? null : doc.id))
+          }
+          onAttachFiles={() => fileInputRef.current?.click()}
+          onOpenVault={() => setVaultPickerOpen(true)}
+          isUploading={upload.isUploading}
+          pendingUploads={upload.pendingFiles}
+          isDragging={upload.isDraggingFile}
+          onDragOver={upload.handleDragOver}
+          onDragLeave={upload.handleDragLeave}
+          onDrop={handleComposerDrop}
+          analysisDepth={analysisDepth}
+          onSetAnalysisDepth={setAnalysisDepth}
+          skillOptions={skillOptions}
+          skillId={skillId}
+          draftSkillCount={draftSkillCount}
+          onSetSkill={setSkillId}
+          onOpenSkills={() => {
+            void refreshSkills();
+            setSkillPickerOpen(true);
+          }}
+          validationMessage={validationMessage}
         />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_UPLOAD_ACCEPT_STRING}
+          multiple
+          className="hidden"
+          onChange={handleFileInputChange}
+        />
+        {vaultPickerOpen && (
+          <VaultPickerSheet
+            folders={folders}
+            savedDrafts={savedDrafts}
+            onToggleFolderSelection={toggleFolderSelection}
+            onToggleFolderExpanded={toggleFolderExpanded}
+            onToggleFileSelection={toggleFileSelection}
+            onToggleDraftSelection={toggleDraftSelection}
+            onClose={() => setVaultPickerOpen(false)}
+          />
+        )}
+        {skillPickerOpen && (
+          <SkillPickerSheet
+            skills={skills}
+            selectedSkillId={skillId}
+            onSelectSkill={setSkillId}
+            onRefreshSkills={refreshSkills}
+            onClose={() => setSkillPickerOpen(false)}
+          />
+        )}
         {historyOpen && (
           <AnalysisHistoryPanel
             history={history.history}
@@ -218,6 +323,7 @@ export default function InteractAnalyze() {
             error={history.error}
             onClose={() => setHistoryOpen(false)}
             onSelectSession={handleSelectHistorySession}
+            onDeleteEntry={history.deleteEntry}
           />
         )}
       </>
@@ -288,14 +394,7 @@ export default function InteractAnalyze() {
               onOpenPrompts={() => setPromptModalOpen(true)}
               onOpenQuestions={() => setQuestionModalOpen(true)}
               documents={selectedDocuments}
-              onRemoveDocument={(doc) => {
-                if (playbookDocId === doc.id) setPlaybookDocId(null);
-                if (doc.type === "ephemeral") {
-                  removeEphemeralFile(doc.id);
-                } else {
-                  deselectDocument(doc.id, doc.type, doc.folderId);
-                }
-              }}
+              onRemoveDocument={handleRemoveDocument}
               playbookDocId={playbookDocId}
               onTogglePlaybook={(doc) =>
                 setPlaybookDocId((prev) => (prev === doc.id ? null : doc.id))
@@ -305,11 +404,17 @@ export default function InteractAnalyze() {
               onSetAnswerStyle={setAnswerStyle}
               skillOptions={skillOptions}
               skillId={skillId}
+              draftSkillCount={draftSkillCount}
               onSetSkill={setSkillId}
+              onOpenSkills={() => {
+                void refreshSkills();
+                setSkillPickerOpen(true);
+              }}
               onSetAnalysisDepth={setAnalysisDepth}
               canAnalyze={canAnalyze}
               isAnalyzing={analysis.isAnalyzing}
               isUploading={upload.isUploading}
+              pendingUploads={upload.pendingFiles}
               uploadProgress={upload.uploadProgress}
               validationMessage={validationMessage}
               isDragging={upload.isDraggingFile}
@@ -350,6 +455,16 @@ export default function InteractAnalyze() {
             onToggleFileSelection={toggleFileSelection}
             onToggleDraftSelection={toggleDraftSelection}
             onClose={() => setVaultPickerOpen(false)}
+          />
+        )}
+
+        {skillPickerOpen && (
+          <SkillPickerSheet
+            skills={skills}
+            selectedSkillId={skillId}
+            onSelectSkill={setSkillId}
+            onRefreshSkills={refreshSkills}
+            onClose={() => setSkillPickerOpen(false)}
           />
         )}
 

@@ -36,7 +36,8 @@ export const ReportMessageContent = React.memo(function ReportMessageContent({
  */
 export function StreamingPlainText({ store }: { store: StreamingStore }) {
   const text = useSyncExternalStore(store.subscribe, store.getText, store.getText);
-  const html = useMemo(() => markdownToHtml(text), [text]);
+  const html = useMemo(() => (text ? markdownToHtml(text) : ""), [text]);
+  if (!text) return null;
   return React.createElement("div", {
     className: "md-content",
     dangerouslySetInnerHTML: { __html: html },

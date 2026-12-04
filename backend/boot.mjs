@@ -36,6 +36,10 @@ const server = http.createServer((req, res) => {
 
   sendJson(res, 503, { error: "Application is starting" });
 });
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 70_000;
 
 server.on("error", (err) => {
   console.error("[boot] HTTP server error:", err);

@@ -52,11 +52,21 @@ test("verdicts: a sentence about one rule must say what the record says; mixed o
   assert.equal(statedVerdict("Section 4 is not met."), "not_met");
   assert.equal(statedVerdict("Section 4 is partially met."), "partial");
   assert.equal(statedVerdict("Section 4 is met."), "met");
+  assert.equal(statedVerdict("Section 4: Present."), "met");
+  assert.equal(statedVerdict("| Section 4 | Gap |"), "not_met");
+  assert.equal(statedVerdict("Section 4 requires review."), "needs_review");
+  assert.equal(statedVerdict("| Section 4 | Not applicable |"), "not_applicable");
+  assert.equal(statedVerdict("Article 28(3)(g): deletion is present, but no return option is given."), null);
+  assert.equal(statedVerdict("Article 28(3)(a) has one gap on notifications."), null);
   assert.equal(statedVerdict("Partial: rent is met but notice is not addressed."), null);
   const ledger = [entry("Section 4", "partial"), entry("Section 4(a)", "met")];
   assert.deepEqual(validateAnswer("Section 4 is partially met. Section 4(a) is met.", sources(ledger)), []);
+  assert.deepEqual(validateAnswer("| Section 4 | Partial |\n| Section 4(a) | ✅ Present |", sources(ledger)), []);
   const wrong = validateAnswer("Section 4 is fully met.\n| Section 4(a) | not met |", sources(ledger));
   assert.deepEqual(wrong.map(p => p.detail), ["Section 4 is recorded as partial, but the answer says met",
+    "Section 4(a) is recorded as met, but the answer says not_met"]);
+  const wrongLegal = validateAnswer("| Section 4 | Present |\n| Section 4(a) | Gap |", sources(ledger));
+  assert.deepEqual(wrongLegal.map(p => p.detail), ["Section 4 is recorded as partial, but the answer says met",
     "Section 4(a) is recorded as met, but the answer says not_met"]);
   assert.deepEqual(validateAnswer("Section 4 and Section 4(a) are met.", sources(ledger)), [], "two rules in one sentence: not judged");
 });
@@ -87,10 +97,10 @@ test("report writer: copied from the record, gaps first, quotes with pages, sour
   const ledger = [entry("Section 5", "met"), entry("Section 4", "not_met", { elements: [{ elementId: "x", description: "Notice of at least two months",
     status: "not_met", quotes: [quote], note: null }] }), entry("Act X (unverified)", "partial", { ruleSource: "unverified_law" })];
   const full = renderReport(ledger, [doc], "full");
-  assert.ok(full.indexOf("## Section 4: not met") < full.indexOf("## Section 5: met"), "gaps first");
+  assert.ok(full.indexOf("## Section 4: gap") < full.indexOf("## Section 5: present"), "gaps first");
   assert.match(full, /> "Either party may end this lease on three" \(lease\.pdf, p\. 2\)/);
   assert.match(full, /Source: UNVERIFIED: law not in the knowledge base/);
   const gaps = renderReport(ledger, [doc], "gaps");
   assert.doesNotMatch(gaps, /## Section 5/);
-  assert.match(renderReport(ledger, [doc], "summary"), /^Results: 1 not met, 1 partial, 1 met\./);
+  assert.match(renderReport(ledger, [doc], "summary"), /^Results: 1 gap, 1 partial, 1 present\./);
 });

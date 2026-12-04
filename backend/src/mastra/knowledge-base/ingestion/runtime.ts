@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import { Mastra } from "@mastra/core/mastra";
-import { PostgresStore } from "@mastra/pg";
+import { PostgresStore, type PoolInstanceConfig } from "@mastra/pg";
 import { KbIngestionWorker } from "./worker.js";
 import { KbJobStore } from "./storage/job-store.js";
 import { KbArtifactStore, S3ArtifactObjectStore } from "./storage/artifact-store.js";
@@ -33,7 +33,7 @@ export async function startKnowledgeBaseWorker(pool: Pool): Promise<void> {
   const gateway = new PostgresPublicationGateway(pool);
   const publish = createPublishApprovedWorkflow(() => ({ pool, jobs, artifacts, embedding, gateway }));
   const mastra = new Mastra({
-    storage: new PostgresStore({ id: "cookiecare-kb-worker", connectionString: process.env.DATABASE_URL }),
+    storage: new PostgresStore({ id: "cookiecare-kb-worker", pool: pool as unknown as PoolInstanceConfig["pool"] }),
     workflows: { processIngestionWorkflow: intake, prepareSourceWorkflow: prepare, publishApprovedWorkflow: publish },
   });
   const worker = new KbIngestionWorker(jobs, {
@@ -52,7 +52,6 @@ export async function startKnowledgeBaseWorker(pool: Pool): Promise<void> {
   });
   void worker.runUntilStopped(controller.signal).catch(error => {
     clearInterval(reconcile);
-    console.error("Knowledge Base worker stopped:", error);
-    process.exit(1);
+    console.error("Knowledge Base worker stopped unexpectedly (API server stays up):", error);
   });
 }

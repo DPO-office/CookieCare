@@ -15,7 +15,7 @@ import { createSessionTools } from "../tools/session-tools.js";
  * tools can only reach this session.
  */
 export function createLeadAgent(ctx: LeadContext, model: MastraModelConfig, compliance: Omit<ComplianceDeps, "store" | "catalog">,
-  runs: ComplianceRun[] = [], notes: string[] = [], options: { writer?: boolean; extraTools?: Record<string, unknown> } = {}): Agent {
+  runs: ComplianceRun[] = [], notes: string[] = [], options: { writer?: boolean; sessionMemory?: string | null; extraTools?: Record<string, unknown> } = {}): Agent {
   return new Agent({
     id: "lead-agent",
     name: "Legal analysis assistant",

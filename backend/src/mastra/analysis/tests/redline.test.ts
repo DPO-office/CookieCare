@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import JSZip from "jszip";
 import { InMemoryRuleCatalog } from "../catalog.js";
 import { runLeadAgent } from "../lead/run-lead-agent.js";
 import { SkillService } from "../skills/user/service.js";
@@ -8,7 +9,7 @@ import { InMemoryAnalysisStore } from "../storage.js";
 import type { ModelCall } from "../utils/assess.js";
 import { buildDocument } from "../utils/build-document.js";
 import type { Redline } from "../utils/redline.js";
-import { applyRedlines, editorSuggestion, renderDocx, renderHtml, renderMarkdown, verifyProposal } from "../utils/redline.js";
+import { acceptRedlines, applyRedlines, editorSuggestion, renderDocx, renderHtml, renderMarkdown, verifyProposal } from "../utils/redline.js";
 import { scriptedModel, textStep, toolStep } from "./helpers.js";
 
 const TEXT = "1. Term\n1.1 Either party may end this agreement on 30 days' notice.\n2. Liability\n2.1 Liability is unlimited.\n" +
@@ -107,4 +108,77 @@ test("a skill run's changes are delivered: verified ones kept, a wrong one refus
   const stored = await store.listRedlines(sessionId);
   assert.equal(stored.length, 1);
   assert.equal(stored[0]!.proposedBy, "skill:redline@1");
+});
+
+test("mid-word redlines are refused so accepting tracked changes never glues broken words together", () => {
+  const clauseDoc = buildDocument({
+    id: "d2",
+    sessionId: "s",
+    name: "msa.pdf",
+    order: 1,
+    text: "32.9 Any disputes arising out of this Agreement, including its validity, shall be resolved by arbitration.\n",
+  });
+  const midEnd = verifyProposal(clauseDoc, {
+    docId: "d2",
+    clauseRef: "32.9",
+    deleteText: "this Agreement, including i",
+    insertText: "this Agreement, including",
+    reason: "trim",
+  }, [], new Set());
+  assert.match(errorOf(midEnd), /ends in the middle of the word "its"/);
+
+  const midStart = verifyProposal(clauseDoc, {
+    docId: "d2",
+    clauseRef: "32.9",
+    deleteText: "alidity",
+    insertText: "alidity or scope",
+    reason: "expand",
+  }, [], new Set());
+  assert.match(errorOf(midStart), /starts in the middle of the word "validity"/);
+
+  const midAnchor = verifyProposal(clauseDoc, {
+    docId: "d2",
+    clauseRef: "32.9",
+    insertAfter: "including i",
+    insertText: "scope",
+    reason: "expand",
+  }, [], new Set());
+  assert.match(errorOf(midAnchor), /ends in the middle of the word "its"/);
+
+  const clean = verifyProposal(clauseDoc, {
+    docId: "d2",
+    clauseRef: "32.9",
+    deleteText: "including its validity",
+    insertText: "including its validity and scope",
+    reason: "clarify arbitration scope",
+  }, [], new Set());
+  assert.ok(clean.ok);
+  if (!clean.ok) return;
+  const accepted = acceptRedlines(clauseDoc.text, [make({ id: "R1", docId: "d2", reason: "clarify arbitration scope" }, clean.change)]);
+  assert.equal(accepted, "32.9 Any disputes arising out of this Agreement, including its validity and scope, shall be resolved by arbitration.\n");
+});
+
+test("renderDocx embeds real Word drafting comments once per redline and enables trackRevisions", async () => {
+  const a = verifyProposal(doc, { docId: "d1", clauseRef: "2.1", deleteText: "is unlimited", insertText: "is capped at 12 months' fees", reason: "Cap liability to trailing fees" }, [], new Set());
+  const b = verifyProposal(doc, { docId: "d1", clauseRef: "1.1", insertAfter: "30 days' notice", insertText: "in writing", reason: "Require written notice" }, [], new Set());
+  assert.ok(a.ok && b.ok);
+  if (!a.ok || !b.ok) return;
+  const segments = applyRedlines(TEXT, [
+    make({ id: "R1-aaa111", reason: "Cap liability to trailing fees" }, a.change),
+    make({ id: "R2-bbb222", reason: "Require written notice" }, b.change),
+  ]);
+  const buf = await renderDocx("Reviewed Agreement", segments);
+  const zip = await JSZip.loadAsync(buf);
+  const documentXml = await zip.file("word/document.xml")!.async("string");
+  const commentsXml = await zip.file("word/comments.xml")!.async("string");
+  const settingsXml = await zip.file("word/settings.xml")!.async("string");
+
+  assert.match(settingsXml, /<w:trackRevisions\b/);
+  assert.equal((documentXml.match(/<w:commentRangeStart\b/g) ?? []).length, 2, "one comment per redline (replace wraps del + ins together)");
+  assert.equal((documentXml.match(/<w:commentRangeEnd\b/g) ?? []).length, 2);
+  assert.equal((documentXml.match(/<w:commentReference\b/g) ?? []).length, 2);
+  assert.match(commentsXml, /Clause 2\.1 \[R1-aaa111\]:/);
+  assert.match(commentsXml, /Cap liability to trailing fees/);
+  assert.match(commentsXml, /Clause 1\.1 \[R2-bbb222\]:/);
+  assert.match(commentsXml, /Require written notice/);
 });

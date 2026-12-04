@@ -2,7 +2,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import multer from "multer";
 import { z } from "zod";
 import { authenticateToken } from "../middleware/auth.js";
-import { SkillAccessError, SkillPackageError, SkillStateError, skillService } from "../mastra/analysis/skills/user/index.js";
+import { expandUploadedSkillFiles, SkillAccessError, SkillPackageError, SkillStateError, skillService } from "../mastra/analysis/skills/user/index.js";
 import type { SkillActor, SkillVersion } from "../mastra/analysis/skills/user/index.js";
 import { doAssessorCall } from "../mastra/analysis/agents/model/index.js";
 
@@ -43,7 +43,8 @@ router.post("/", upload.array("files", 40), handle(async (req, res) => {
   // Browsers drop folder paths from file names; the client sends them alongside, in the same order.
   const paths = req.body.paths ? z.array(z.string().max(300)).length(files.length).parse(JSON.parse(String(req.body.paths))) : null;
   const scope = z.enum(["personal", "default"]).default("personal").parse(req.body.scope ?? undefined);
-  const result = await (await skillService()).upload(actor(req), files.map((f, i) => ({ path: paths?.[i] ?? f.originalname, content: f.buffer })), scope);
+  const uploaded = await expandUploadedSkillFiles(files.map((f, i) => ({ path: paths?.[i] ?? f.originalname, content: f.buffer })));
+  const result = await (await skillService()).upload(actor(req), uploaded, scope);
   res.status(201).json({ version: view(result.version), warnings: result.warnings });
 }));
 

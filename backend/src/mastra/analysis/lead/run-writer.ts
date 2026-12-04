@@ -1,4 +1,5 @@
 import type { MastraModelConfig } from "@mastra/core/llm";
+import { ANALYSIS_MODELS, doReasoningOptions } from "../agents/model/index.js";
 import { createWriterAgent } from "../agents/writer-agent.js";
 import type { PresentationSkill } from "../skills/presentation/index.js";
 import type { FactsPacket } from "../utils/facts-packet.js";
@@ -14,6 +15,8 @@ export interface WriterDeps {
   onToken?: (delta: string) => void;
   onAgentStep?: (usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number; agent?: string; tools?: string[] }) => void;
   abortSignal?: AbortSignal;
+  /** The writer may send work back to the lead once per answer (request_more_work); off for the second writing. */
+  allowSendBack?: boolean;
 }
 
 export interface WriterResult {
@@ -25,6 +28,8 @@ export interface WriterResult {
   sentBack: AnswerProblem[][];
   /** Why the writer's last call ended (finished, step limit, stalled…). */
   stopReason: string;
+  /** Set when the writer found a part of the request with no facts and sent it back to the lead (no text then). */
+  sendBack?: { what: string; why: string };
 }
 
 /** Times the writer may be sent back to fix what the truth check found. */
@@ -40,14 +45,18 @@ type Step = { text?: string; usage?: { inputTokens?: number; outputTokens?: numb
  */
 export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (text: string) => Promise<AnswerProblem[]>): Promise<WriterResult> {
   const loaded: string[] = [];
-  const agent = createWriterAgent(deps.model, deps.skills, loaded);
+  const sendBack = { request: null as { what: string; why: string } | null };
+  const agent = createWriterAgent(deps.model, deps.skills, loaded, deps.allowSendBack ? sendBack : undefined);
   const request = { role: "user" as const, content: `${packet.text}\n\nWrite the answer now.` };
+  const hasCustomSkill = deps.skills.some(s => s.custom);
+  const maxSkillLoads = hasCustomSkill ? 4 : 2;
+  const maxSteps = hasCustomSkill ? 6 : 4;
   let lastText = "";
   const options = {
-    maxSteps: 4,
-    // Writing is not a reasoning task: at the default effort the model spent ~30k hidden tokens on one answer (G3,
-    // 2026-12-01, $0.15). Low effort plus a hard cap keeps an answer to cents; the facts come from the packet anyway.
-    providerOptions: { digitalocean: { reasoningEffort: process.env.ANALYSIS_WRITER_REASONING ?? "low" } },
+    maxSteps,
+    // Writing is not a reasoning task: on GLM-5.3, low effort avoids burning hidden thinking tokens;
+    // on Claude models (such as anthropic-claude-sonnet-5.5), reasoningEffort is omitted automatically.
+    ...doReasoningOptions(deps.model, ANALYSIS_MODELS.writerReasoning),
     modelSettings: { maxOutputTokens: 12_000 },
     ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
     onStepFinish: (step: Step) => {
@@ -57,13 +66,14 @@ export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (t
     },
   };
 
-  // Step guard: at most two skill loads, then tools off, so the writer never spends its last step on a tool.
-  let guard = createStepGuard({ maxSteps: 4 });
+  // Step guard: cap skill loads (2 normally, up to 4 when a multi-file custom skill is active), then tools off,
+  // so the writer never spends its last step on a tool.
+  let guard = createStepGuard({ maxSteps });
   let stepsThisCall = 0;
   const guarded = () => {
     stepsThisCall = 0;
     guard = createStepGuard({ maxSteps: options.maxSteps,
-      decide: view => view.step >= 2 || loaded.length >= 2 ? { activeTools: [], message: "Write the answer now from the facts given." } : null });
+      decide: view => view.step >= maxSkillLoads || loaded.length >= maxSkillLoads ? { activeTools: [], message: "Write the answer now from the facts given." } : null });
     return { ...options, prepareStep: guard.prepareStep };
   };
 
@@ -79,6 +89,8 @@ export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (t
     const out = await agent.generate([request], guarded() as never);
     raw = lastText || out.text;
   }
+  if (sendBack.request) return { text: "", problems: [], revisions: 0, skills: [...new Set(loaded)], sentBack: [], sendBack: sendBack.request,
+    stopReason: "sent back to the analyst" };
 
   const review = async (draft: string) => {
     const { text, unknown } = expandMarkers(draft, packet.facts);

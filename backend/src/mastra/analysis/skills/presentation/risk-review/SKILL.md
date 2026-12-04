@@ -1,11 +1,11 @@
-import type { PresentationSkill } from "./index.js";
-
-export const riskReview: PresentationSkill = {
-  id: "risk-review",
-  whenToUse: "Questions like 'is this safe to sign', 'what are the red flags', 'is this fair to us', 'what should worry me' " +
-    "about a document or a clause.",
-  whenNotToUse: "checks against a named law or playbook (use compliance-findings).",
-  body: `The reader is deciding whether to accept, push back, or escalate. Give them a view, from their side of the deal.
+---
+name: risk-review
+description: "Questions like 'is this safe to sign', 'what are the red flags', 'is this fair to us', 'what should worry me' about a document or a clause."
+metadata:
+  order: 3
+  when_not_to_use: "checks against a named law or playbook (use compliance-findings)."
+---
+The reader is deciding whether to accept, push back, or escalate. Give them a view, from their side of the deal.
 
 How to weigh it:
 - Rank by how much a point could cost the reader and how likely it is to bite, not by clause order. A small number of
@@ -24,5 +24,4 @@ change you would ask for. Lesser points can be a compact table or list. A single
 answer, not a framework.
 
 Common mistakes: a flat list where every point looks equally serious; judging a clause without the clauses that
-modify it; generic "consider negotiating"; no overall view.`,
-};
+modify it; generic "consider negotiating"; no overall view.

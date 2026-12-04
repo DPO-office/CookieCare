@@ -102,13 +102,13 @@ function quoteIsReal(quote: string, sources: AnswerSources): boolean {
 }
 
 const VERDICT_WORDS: [Verdict, RegExp][] = [
-  ["needs_review", /\b(needs? (further )?review|could not be confirmed|cannot be confirmed|undetermined)\b/i],
-  // Only phrases that state a result. Words that describe a missing element ("absent", "is missing", "fails to") also
-  // fit a partial result, so reading them as "not met" raised false alarms on correct answers (G4b, 2026-12-01).
-  ["not_met", /\b(not met|not satisfied|does not (meet|comply with|satisfy) (the |this )?(requirement|article|section|provision|rule)|non-?compliant)\b/i],
-  ["partial", /\b(partial(ly)?( met)?|partly)\b/i],
+  ["needs_review", /\b(needs? (further )?review|requires? (further )?review|review required|verification (needed|required|incomplete)|pending review|could not be confirmed|cannot be confirmed|undetermined)\b/i],
+  // Only phrases that state a result. Standalone "gap" / "missing" / "absent" match only when acting as a status label
+  // (e.g. table cells "| Gap |" or "Clause X: Gap.") so prose about one sub-gap inside a partial clause is never flagged.
+  ["not_met", /\b(not met|not satisfied|not present|does not (meet|comply with|satisfy) (the |this )?(requirement|article|section|provision|rule)|non-?compliant)\b|(?:^|[|:—–]\s*|\s-\s*)(?:[❌⚠️🔍➖⚪✅]\s*)?(?:\*\*|\*)?(?:gap|missing|absent)(?:\*\*|\*)?(?:\s*\([^)]*\))?(?=\s*(?:\||[.;,]|$))/iu],
+  ["partial", /\b(partial(ly)?(\s+(met|present|covered|addressed))?|partly)\b/i],
   ["not_applicable", /\b(not applicable|n\/a)\b/i],
-  ["met", /\b(met|satisfied|fulfil?led|compliant|complies)\b/i],
+  ["met", /\b(met|satisfied|fulfil?led|compliant|complies)\b|(?:^|[|:—–]\s*|\s-\s*)(?:[❌⚠️🔍➖⚪✅]\s*)?(?:\*\*|\*)?present(?:\*\*|\*)?(?:\s*\([^)]*\))?(?=\s*(?:\||[.;,]|$))/iu],
 ];
 /**
  * The one verdict a sentence states, if it states exactly one. Matched phrases are taken out before weaker ones are

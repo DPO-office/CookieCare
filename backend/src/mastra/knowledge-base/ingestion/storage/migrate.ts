@@ -41,10 +41,14 @@ async function migrationSql(file: string): Promise<string> {
 /** A failed or edited migration fails startup. No best-effort schema changes. */
 export async function migrateKnowledgeBase(pool: Pool): Promise<void> {
   const client = await pool.connect();
+  let failed: unknown = null;
   try {
     await runMigrations(client);
+  } catch (error) {
+    failed = error;
+    throw error;
   } finally {
-    client.release();
+    client.release(failed instanceof Error ? failed : failed ? new Error(String(failed)) : undefined);
   }
 }
 

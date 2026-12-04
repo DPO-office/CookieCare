@@ -21,6 +21,10 @@ console.log(
 
 const app = express();
 const httpServer = http.createServer(app);
+httpServer.requestTimeout = 0;
+httpServer.timeout = 0;
+httpServer.keepAliveTimeout = 65_000;
+httpServer.headersTimeout = 70_000;
 
 // Get absolute path context for ES Modules safely
 const __filename = fileURLToPath(import.meta.url);

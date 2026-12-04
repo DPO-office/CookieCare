@@ -1,10 +1,10 @@
-import type { PresentationSkill } from "./index.js";
-
-export const negotiationMessage: PresentationSkill = {
-  id: "negotiation-message",
-  whenToUse: "Writing to the other side or to a colleague about changes: an email, a reply, redline talking points, a " +
-    "list of asks for a call.",
-  body: `The reader of this message is often the other party. It must be ready to send: polite, firm, specific, and
+---
+name: negotiation-message
+description: "Writing to the other side or to a colleague about changes: an email, a reply, redline talking points, a list of asks for a call."
+metadata:
+  order: 7
+---
+The reader of this message is often the other party. It must be ready to send: polite, firm, specific, and
 free of internal reasoning they should not see.
 
 How to weigh it:
@@ -26,5 +26,4 @@ the same reason, a review of part of the document cannot support a promise to si
 commitment is the user's to make after the rest has been looked at, so the message asks for the changes and stops there.
 
 Common mistakes: promising "no further comments" after a limited review; sending the internal review instead of the asks; vague asks ("please revisit liability"); too many
-minor points diluting the important ones; an apologetic or aggressive tone nobody asked for.`,
-};
+minor points diluting the important ones; an apologetic or aggressive tone nobody asked for.

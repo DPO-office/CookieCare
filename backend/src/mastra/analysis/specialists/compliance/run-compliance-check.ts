@@ -1,4 +1,6 @@
 import type { MastraModelConfig } from "@mastra/core/llm";
+import { ANALYSIS_MODELS, doReasoningOptions } from "../../agents/model/index.js";
+import { estimateUsdCost, workingContextBudget } from "../../utils/tokens.js";
 import type { RuleCatalog } from "../../catalog.js";
 import type { ComplianceRunState } from "../../context.js";
 import { cardsFor, pendingBatches, pendingFor } from "../../context.js";
@@ -12,13 +14,14 @@ const ASSESS_TOOLS = ["assess_batches", "progress", "reassess_rule", "fetch_refe
   // Another law may still need a scope (the brief can leave the choice of laws to the agent).
   "set_scope", "find_rules", "lookup_provision", "list_regimes"];
 import { createComplianceAgent } from "../../agents/compliance-agent.js";
+import { createComplianceTools } from "../../tools/compliance-tools.js";
 import { BriefDocumentSchema, BriefSchema, hypotheticalEdits } from "../../schemas/brief.js";
 import type { BriefInput } from "../../schemas/brief.js";
 import { newId } from "../../schemas/common.js";
 import type { AnalysisDocument } from "../../schemas/document.js";
 import type { ComplianceRun, LedgerEntry, LinkedDocument } from "../../schemas/ledger.js";
 import type { AnalysisStore } from "../../storage.js";
-import { buildTopicResolver } from "../../tools/compliance-tools.js";
+import { buildTopicResolver, complianceBudgetStatus } from "../../tools/compliance-tools.js";
 import { linkKey } from "../../tools/document-tools.js";
 import type { ModelCall } from "../../utils/assess.js";
 import { deriveHypotheticalMany } from "../../utils/build-document.js";
@@ -50,6 +53,9 @@ export interface ComplianceDeps {
   fetchReference?: (url: string) => Promise<FetchResult>;
   /** Stops the specialist mid-run; whatever is unassessed is then recorded as needs_review. */
   abortSignal?: AbortSignal;
+  /** Optional safety caps for one compliance run (defaults to generous $2.50 / 80 calls runaway protection). */
+  maxCostUsd?: number;
+  maxAssessorCalls?: number;
   /** Optional live user-facing trace step emitter (verified code-level work steps). */
   onTrace?: (step: TraceStep) => void;
   /** The approved skills being followed in this turn: a skill_rule criterion must be their exact words. */
@@ -180,6 +186,14 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
     if (!found) throw new Error("Run not found");
     run = found;
     if (input.confirmScope && run.status === "awaiting_scope_confirmation") { run.status = "assessing"; run.brief.confirmScope = false; }
+    // Continuing a check that stopped early: the rules it could not reach are assessed now (their "not checked"
+    // placeholders are replaced); everything already judged is kept.
+    if (input.confirmScope && run.status === "incomplete") {
+      const placeholders = (await deps.store.listLedger(input.sessionId, { runId: run.id }))
+        .filter(e => e.status !== "superseded" && e.verdict === "needs_review" && e.reasoning.startsWith("Not checked"));
+      for (const e of placeholders) await deps.store.supersede(input.sessionId, e.id);
+      if (placeholders.length) { run.status = "assessing"; run.notChecked = []; }
+    }
     for (const raw of input.addDocuments ?? []) {
       const entry = BriefDocumentSchema.parse(raw);
       if (run.brief.documents.some(d => d.docId === entry.docId)) continue;
@@ -226,12 +240,16 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   const followUpWords = "brief" in input ? null : input.userMessage ?? null;
   const recheckNote = "brief" in input ? null : input.note?.trim() || (input.recheck && input.userMessage?.trim() ? input.userMessage.trim() : null);
   const state: ComplianceRunState = { actorId: input.actorId, sessionId: input.sessionId, run, documents, subjects,
+    ...("confirmScope" in input && input.confirmScope ? { confirmedByUser: true } : {}),
     catalog, store: deps.store, assessor: deps.assessor, cards: new Map(), reassessed: new Set(), replaced: new Map(),
     recheckNote, followUpWords, evidence: new Map(),
     fetcher: deps.fetchReference ?? (url => fetchReference(url)),
     links: { list: linked, save: async () => { await deps.store.saveRun(run); await deps.store.saveLinks(input.sessionId, linked); } },
     ledger: await deps.store.listLedger(input.sessionId, { runId: run.id }),
     usage,
+    costUsd: 0,
+    ...(deps.maxCostUsd !== undefined ? { maxCostUsd: deps.maxCostUsd } : {}),
+    ...(deps.maxAssessorCalls !== undefined ? { maxAssessorCalls: deps.maxAssessorCalls } : {}),
     ...(deps.onTrace ? { onTrace: deps.onTrace } : {}),
     ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) };
 
@@ -311,6 +329,8 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   await deps.store.saveRun(run);
 
   const agent = createComplianceAgent(state, deps.specialistModel);
+  // The same tools, over the same run state, for the steps code runs itself (finishing pending batches).
+  const tools = createComplianceTools(state);
   const maxNudges = deps.maxNudges ?? 3;
   let nudges = 0;
   const noteText = !("brief" in input) && input.note ? ` User note: ${input.note}` : "";
@@ -331,8 +351,11 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   const unscopedNow = () => state.run.brief.regimes.filter(r => !scopedWithRules().some(x => x.regimeId === r.id)).map(r => r.id);
   // Step guard: scope first with light tools, then assess; two scopes that match nothing end the run honestly.
   const guard = createStepGuard({ maxSteps,
+    contextBudget: { workingTokens: workingContextBudget(deps.specialistModel), maskAtRatio: 0.55 },
     stateKey: () => `${state.run.scope.length}|${state.ledger.length}|${state.emptyScopes ?? 0}`,
     decide: view => {
+      const budgetStop = complianceBudgetStatus(state);
+      if (budgetStop) return { stop: budgetStop };
       if (state.run.status === "awaiting_scope_confirmation") return null;
       if ((state.emptyScopes ?? 0) >= 2) return { stop: "scope could not be resolved" };
       const pending = pendingBatches(state).length;
@@ -354,17 +377,18 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   const generate = agent.generate(message, {
     maxSteps,
     prepareStep: guard.prepareStep as never,
-    // The specialist plans and calls tools; verdicts come from the assessor. At default effort its steps spent 3-7k hidden
-    // tokens each (G3, 2026-12-01). Code corrects the scope it proposes, so low effort is enough.
-    providerOptions: { digitalocean: { reasoningEffort: process.env.ANALYSIS_SPECIALIST_REASONING ?? "low" } },
+    // The specialist plans and calls tools; verdicts come from the assessor. Low effort on GLM avoids excess hidden tokens.
+    ...doReasoningOptions(deps.specialistModel, ANALYSIS_MODELS.specialistReasoning),
     ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
     onStepFinish: step => {
       steps++;
       if (step.text) agentText = step.text;
-      deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0, cachedInputTokens: (step.usage as { cachedInputTokens?: number } | undefined)?.cachedInputTokens ?? 0, agent: "compliance", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
+      const u = step.usage as { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number } | undefined;
+      state.costUsd = (state.costUsd ?? 0) + estimateUsdCost(deps.specialistModel, u ?? {});
+      deps.onAgentStep?.({ inputTokens: u?.inputTokens ?? 0, outputTokens: u?.outputTokens ?? 0, cachedInputTokens: u?.cachedInputTokens ?? 0, agent: "compliance", tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
     },
     onIterationComplete: ({ isFinal }) => {
-      if (!isFinal || state.run.status === "awaiting_scope_confirmation" || nudges >= maxNudges || guard.stopped()) return;
+      if (!isFinal || state.run.status === "awaiting_scope_confirmation" || nudges >= maxNudges || guard.stopped() || complianceBudgetStatus(state)) return;
       if (!state.run.scope.length) { nudges++; return { continue: true, feedback: "No scope is set yet. Propose provisions with set_scope before finishing." }; }
       const unscoped = state.run.brief.regimes.filter(r => !state.run.scope.some(s => s.regimeId === r.id)).map(r => r.id);
       if (unscoped.length) { nudges++; return { continue: true, feedback: `No scope is set yet for: ${unscoped.join(", ")}. Propose provisions with set_scope for each.` }; }
@@ -377,8 +401,21 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   });
   // A stopped run (cap or cancel) still records what is left below instead of losing the verdicts already made.
   // The last step's text is the agent's closing message; result.text glues every step's narration together.
+  // Any failure (a model error, an exhausted fallback chain, a cancel) still closes the run below: it is never left
+  // "assessing" (live 2026-12-03: run-b37087bf stayed assessing after an error and was never closed).
+  let failure: string | null = null;
   try { const done = await generate; agentText ||= done.text; }
-  catch (error) { if (!deps.abortSignal?.aborted) throw error; }
+  catch (error) {
+    if (!deps.abortSignal?.aborted) failure = `error: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
+  }
+  // Batches the agent left while the check is still allowed to run are assessed by code (step 3 needs no agent turn).
+  if (!failure && !deps.abortSignal?.aborted && run.status === "assessing" && !complianceBudgetStatus(state)) {
+    const left = pendingBatches(state).map(b => b.batchKey);
+    if (left.length) {
+      try { await (tools.assess_batches as unknown as { execute: (i: { batchKeys: string[] }, c: unknown) => Promise<unknown> }).execute({ batchKeys: left }, {}); }
+      catch (error) { failure = `error: ${String((error as Error)?.message ?? error).slice(0, 200)}`; }
+    }
+  }
 
   // Whatever is still pending is recorded per document, never dropped.
   if (run.status !== "awaiting_scope_confirmation") {
@@ -403,8 +440,10 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
     ];
     run.status = !scopedWithRules().length ? "failed" : left.size || unscoped.length ? "incomplete" : "complete";
   }
-  run.stopReason = guard.stopReason({ steps, aborted: !!deps.abortSignal?.aborted });
+  run.stopReason = failure ?? guard.stopReason({ steps, aborted: !!deps.abortSignal?.aborted });
+  if (run.status === "incomplete" && run.stopReason === "finished" && state.lastError) run.stopReason = `error: ${state.lastError}`;
   run.summary = agentText || null;
+  if (state.reused) run.reused = (run.reused ?? 0) + state.reused;
   run.usage = { inputTokens: run.usage.inputTokens + state.usage.inputTokens, outputTokens: run.usage.outputTokens + state.usage.outputTokens,
     modelCalls: run.usage.modelCalls + state.usage.calls };
   run.updatedAt = new Date().toISOString();

@@ -21,6 +21,36 @@ export interface DoChatRequest {
   signal?: AbortSignal;
   timeoutMs?: number;
   retryOnTimeout?: boolean;
+  /** When true (e.g. a fallback model is waiting), skip multi-minute retry sleeps on 429/503/529 and throw immediately. */
+  failFastOnRateLimit?: boolean;
+}
+
+export class DigitalOceanHttpError extends Error {
+  readonly status: number;
+  readonly model: string;
+  readonly body: string;
+  readonly isDailyLimit: boolean;
+  readonly retryAfterSec: number | null;
+  readonly resetAtMs: number | null;
+
+  constructor(opts: {
+    status: number;
+    model: string;
+    body: string;
+    isDailyLimit: boolean;
+    retryAfterSec: number | null;
+    resetAtMs: number | null;
+  }) {
+    const suffix = opts.isDailyLimit ? " (tokens_per_day exhausted)" : opts.body ? `: ${opts.body.slice(0, 200)}` : "";
+    super(`DigitalOcean inference failed with HTTP ${opts.status} on ${opts.model}${suffix}`);
+    this.name = "DigitalOceanHttpError";
+    this.status = opts.status;
+    this.model = opts.model;
+    this.body = opts.body;
+    this.isDailyLimit = opts.isDailyLimit;
+    this.retryAfterSec = opts.retryAfterSec;
+    this.resetAtMs = opts.resetAtMs;
+  }
 }
 
 export interface DoChatResult {
@@ -71,16 +101,40 @@ export class DigitalOceanInferenceClient {
         });
 
         if (!response.ok) {
+          const bodyText = await response.text().catch(() => "");
+          const retryAfterRaw = Number(response.headers.get("retry-after"));
+          const retryAfterSec = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0 ? retryAfterRaw : null;
+          const resetDailyRaw = Number(response.headers.get("x-ratelimit-reset-tokens-per-day"));
+          const resetReqRaw = Number(response.headers.get("x-ratelimit-reset-requests"));
+          const resetEpochSec = Number.isFinite(resetDailyRaw) && resetDailyRaw > 0
+            ? resetDailyRaw
+            : Number.isFinite(resetReqRaw) && resetReqRaw > 0 ? resetReqRaw : null;
+          const resetAtMs = resetEpochSec ? (resetEpochSec > 1e12 ? resetEpochSec : resetEpochSec * 1000) : null;
+          const isDailyLimit = response.status === 429 && (
+            response.headers.get("x-ratelimit-remaining-tokens-per-day") === "0" ||
+            /tokens_per_day/i.test(bodyText)
+          );
+          const httpError = new DigitalOceanHttpError({
+            status: response.status,
+            model: input.model,
+            body: bodyText,
+            isDailyLimit,
+            retryAfterSec,
+            resetAtMs,
+          });
+          // Never sleep through 6 retries when daily quota is exhausted or when a caller has a fallback model ready.
+          if (isDailyLimit || (input.failFastOnRateLimit && [429, 502, 503, 504, 529].includes(response.status))) {
+            throw httpError;
+          }
           if ([429, 500, 502, 503, 504, 529].includes(response.status) && attempt < maxRetries) {
-            const retryAfter = Number(response.headers.get("retry-after"));
-            const delayMs = !isNaN(retryAfter) && retryAfter > 0
-              ? Math.min(retryAfter * 1000, 60000)
+            const delayMs = retryAfterSec !== null
+              ? Math.min(retryAfterSec * 1000, 60000)
               : Math.min(attempt * 4000, 30000);
-            process.stdout.write(`      ⚠ DigitalOcean returned HTTP ${response.status} (overload/transient); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
+            process.stdout.write(`      ⚠ DigitalOcean returned HTTP ${response.status} on ${input.model} (overload/transient); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
             await new Promise(resolve => setTimeout(resolve, delayMs));
             continue;
           }
-          throw new Error(`DigitalOcean inference failed with HTTP ${response.status}`);
+          throw httpError;
         }
 
         const raw = await response.json() as {

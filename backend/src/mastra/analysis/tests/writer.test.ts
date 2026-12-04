@@ -52,8 +52,8 @@ test("markers: every form fills in the exact fact; unknown ones are removed and 
   assert.match(text, /Cap: “capped at the fees paid in the 12 months before the claim” \(2\.1, p\. 1\)/);
   assert.match(text, /at \(2\.1, p\. 1\)\./);
   // Gaps come first in the packet: Rule 8 (not met) is F1, the unverified partial is F2.
-  assert.match(text, /Rule 8: Not met \(a second check disagreed; needs review\)/);
-  assert.match(text, /Partially met \(unverified\) \/ Rule 7 \/ unverified: law not in the knowledge base/);
+  assert.match(text, /Rule 8: Gap \(second check disagreed; requires review\)/);
+  assert.match(text, /Partial \(unverified\) \/ Rule 7 \/ unverified: law not in the knowledge base/);
   assert.match(text, /Law “A party must cap liability\.” \(Rule 7\)/);
   assert.deepEqual(unknown, ["{{Q9}}", "{{F1|colour}}", "{{Q 3}}"]);
   assert.doesNotMatch(text, /\{\{Q9\}\}/);
@@ -72,7 +72,7 @@ test("markers: places read as references, table cells stay whole, and a missing 
   assert.equal(expandMarkers("“a” ({{Q1|where}}; {{Q3|where}}).", facts).text, "“a” (2.5, p. 4; 9.2, p. 7).");
   assert.equal(expandMarkers("“a” {{Q1|where}} and later {{Q3|where}}.", facts).text, "“a” (2.5, p. 4) and later (9.2, p. 7).");
   assert.equal(expandMarkers("“at the choice” {{L1|cite}} and {{L1|cite}} says so", facts).text, "“at the choice” (Rule 3) and Rule 3 says so");
-  assert.equal(expandMarkers("| {{F1\\|cite}} | {{F1\\|verdict}} | {{Q1|text}} |", facts).text, "| Rule 3 | Partially met | “delete all data \\| copies” |");
+  assert.equal(expandMarkers("| {{F1\\|cite}} | {{F1\\|verdict}} | {{Q1|text}} |", facts).text, "| Rule 3 | Partial | “delete all data \\| copies” |");
   assert.deepEqual(expandMarkers("| {{F1\\|verdict}} |", facts).unknown, []);
   const ledger = [{ citationLabel: "Article 28(3)(a)", verdict: "partial", runId: "r", ruleSource: "law" } as LedgerEntry];
   const problems = validateAnswer("Also absent is the duty Article 28(3)(a) imposes to inform you first.",
@@ -103,7 +103,7 @@ test("facts packet: data, not a report; quotes deduplicated and located; no syst
     links: [{ url: "https://example.com/terms", linkedFrom: doc.id, status: "failed", docId: null, reason: "timeout", fetchedAt: "", sha256: null }] }));
   assert.equal(packet.facts.quotes.size, 1, "the same words verified and recorded are one quote");
   assert.ok(packet.text.indexOf("F1: Rule 3") < packet.text.indexOf("F2: Rule 2"), "most serious first");
-  assert.match(packet.text, /Cap stated: met \[Q1\]/);
+  assert.match(packet.text, /Cap stated: present \[Q1\]/);
   assert.match(packet.text, /suggested fix: Add a notice period/);
   assert.match(packet.text, /A linked page could not be read \(https:\/\/example\.com\/terms\): timeout/);
   assert.match(packet.text, /"""\nIs the liability capped\?\n"""/);
@@ -210,6 +210,40 @@ test("writer prompt and skills: judgement, not templates", () => {
     assert.doesNotMatch(s.body, /\b(at most|no more than|maximum of)\s+\d+\s+words?\b|^#{1,3} /m, `${s.id} has no word caps or section skeleton`);
   }
   assert.equal(new Set(PRESENTATION_SKILLS.map(s => s.id)).size, PRESENTATION_SKILLS.length);
+});
+
+test("markers: legal status labels and duplicate-verdict suppression stay identical across streams", () => {
+  const facts = emptyFacts();
+  facts.findings.set("F1", { id: "F1", citation: "Rule 1", verdict: "met", source: "law", disputed: false });
+  facts.findings.set("F2", { id: "F2", citation: "Rule 2", verdict: "met", source: "law", disputed: false });
+  facts.findings.set("F3", { id: "F3", citation: "Rule 3", verdict: "partial", source: "law", disputed: false });
+  facts.findings.set("F4", { id: "F4", citation: "Rule 4", verdict: "not_met", source: "law", disputed: false });
+  facts.findings.set("F5", { id: "F5", citation: "Rule 5", verdict: "needs_review", source: "law", disputed: false });
+  facts.findings.set("F6", { id: "F6", citation: "Rule 6", verdict: "not_applicable", source: "law", disputed: false });
+
+  assert.equal(
+    expandMarkers("{{F1|verdict}} / {{F3|verdict}} / {{F4|verdict}} / {{F5|verdict}} / {{F6|verdict}}", facts).text,
+    "Present / Partial / Gap / Requires review / Not applicable",
+  );
+  assert.equal(expandMarkers("| Present {{F1\\|verdict}} |", facts).text, "| Present |");
+  assert.equal(expandMarkers("| **Present** {{F1\\|verdict}} |", facts).text, "| **Present** |");
+  assert.equal(expandMarkers("| ✅ Present {{F1\\|verdict}} |", facts).text, "| ✅ Present |");
+  assert.equal(expandMarkers("{{F1|verdict}} {{F2|verdict}}", facts).text, "Present");
+  assert.equal(expandMarkers("Not Present {{F1|verdict}}", facts).text, "Not Present Present");
+  assert.equal(expandMarkers("This is present. {{F1|verdict}}", facts).text, "This is present. Present");
+
+  const streamedSample = [
+    "| Rule 1 | Present {{F1\\|verdict}} |",
+    "| Rule 2 | {{F1\\|verdict}} {{F2\\|verdict}} |",
+    "| Rule 3 | **Partial** {{F3\\|verdict}} |",
+  ].join("\n");
+  for (const size of [1, 2, 3, 7]) {
+    const s = new MarkerStream(facts);
+    let out = "";
+    for (let i = 0; i < streamedSample.length; i += size) out += s.push(streamedSample.slice(i, i + size));
+    out += s.flush();
+    assert.equal(out, expandMarkers(streamedSample, facts).text, `stream parity at chunk size ${size}`);
+  }
 });
 
 test("knowledge-base labels are recognised as people write them (G3: 'Article 28, 10.' vs 'Article 28(10)')", async () => {

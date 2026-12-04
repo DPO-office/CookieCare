@@ -199,3 +199,124 @@ test("profiler: claims without a real quote are dropped; a failure is a warning,
   assert.equal(attempts, 1);
   assert.match(failing.warnings.join(" "), /could not be profiled/);
 });
+
+test("a second check in the same message reuses what is recorded; an empty second request is refused with the checkpoint", async () => {
+  // Live 2026-12-03: an empty second request re-assessed the same 60 provisions. Now: a request naming more provisions
+  // runs, but a rule already recorded for the same document and side is copied, not assessed again.
+  const { turn, store, sessionId } = await setup();
+  const both = [...new Set([...batchKeysFor("Article 28(3)(a)"), ...batchKeysFor("Article 28(3)(b)")])];
+  const res = await turn("Check Article 28(3)(a), then (b) as well.", [
+    () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], regimes: [{ id: REGIME }], confirmScope: false,
+      scope: { mode: "explicit", include: ["Article 28(3)(a)"] } } }]),
+    () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], regimes: [{ id: REGIME }], confirmScope: false,
+      scope: { mode: "explicit", include: ["Article 28(3)(a)", "Article 28(3)(b)"] } } }]),
+    () => textStep("Both checked."),
+  ], [
+    () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [] } }]),
+    () => toolStep([{ name: "assess_batches", args: { batchKeys: batchKeysFor("Article 28(3)(a)") } }]),
+    () => textStep("Done."),
+    () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [] } }]),
+    () => toolStep([{ name: "assess_batches", args: { batchKeys: both } }]),
+    () => textStep("Done."),
+  ]);
+  assert.equal(res.runIds.length, 2, "a request that names something new runs");
+  const second = await store.listLedger(sessionId, { runId: res.runIds[1]! });
+  const reusedA = second.find(e => e.citationLabel === "Article 28(3)(a)");
+  assert.ok(reusedA?.reusedFrom, "28(3)(a) was copied from the first check, not assessed again");
+  assert.ok(second.some(e => e.citationLabel === "Article 28(3)(b)" && !e.reusedFrom), "28(3)(b) was assessed");
+
+  const { turn: turn2 } = await setup();
+  const seen: string[] = [];
+  const res2 = await turn2("Check Article 28(3)(a).", [
+    () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], regimes: [{ id: REGIME }], confirmScope: false,
+      scope: { mode: "explicit", include: ["Article 28(3)(a)"] } } }]),
+    () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], confirmScope: false } }]),
+    () => textStep("Done."),
+  ], [
+    () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [] } }]),
+    () => toolStep([{ name: "assess_batches", args: { batchKeys: batchKeysFor("Article 28(3)(a)") } }]),
+    () => textStep("Done."),
+  ], seen);
+  assert.equal(res2.runIds.length, 1, "an empty second request does not start a check");
+  assert.ok(seen.some(s => s.includes("names nothing new") && s.includes("checkpoint")), "the lead gets the existing check's checkpoint");
+});
+
+test("explicit scope.focus citations are included in the run instead of dropped", async () => {
+  const { turn, store, sessionId } = await setup();
+  const keys = [...new Set([...batchKeysFor("Article 28(3)(a)"), ...batchKeysFor("Article 28(3)(b)")])];
+  const res = await turn("Check 28(3)(a) with focus on 28(3)(b).", [
+    () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], regimes: [{ id: REGIME }], confirmScope: false,
+      scope: { mode: "explicit", include: ["Article 28(3)(a)"], focus: ["Article 28(3)(b)"] } } }]),
+    () => textStep("Checked both (a) and (b)."),
+  ], [
+    () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [] } }]),
+    () => toolStep([{ name: "assess_batches", args: { batchKeys: keys } }]),
+    () => textStep("Done."),
+  ]);
+
+  const ledger = await store.listLedger(sessionId, { runId: res.runIds[0]! });
+  assert.ok(ledger.some(e => e.citationLabel === "Article 28(3)(a)"));
+  assert.ok(ledger.some(e => e.citationLabel === "Article 28(3)(b)"), "explicit focus citation was included and assessed");
+});
+
+test("estimate before spending: a check above the threshold waits for the user, and the lead gets a checkpoint saying how to ask", async () => {
+  const before = process.env.ANALYSIS_CONFIRM_ABOVE_USD;
+  process.env.ANALYSIS_CONFIRM_ABOVE_USD = "0";
+  try {
+    const { turn, store, sessionId, calls } = await setup();
+    const seen: string[] = [];
+    const res = await turn("Check Article 28(3).", [
+      () => toolStep([{ name: "run_compliance_check", args: { documents: [{ docId: "d1" }], regimes: [{ id: REGIME }], confirmScope: false,
+        scope: { mode: "explicit", include: ["Article 28(3)(a)", "Article 28(3)(b)"] } } }]),
+      () => textStep("This check covers 2 provisions; shall I run it?"),
+    ], [
+      () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [] } }]),
+      () => textStep("Scope proposed."),
+    ], seen);
+    const run = await store.getRun(sessionId, res.runIds[0]!);
+    assert.equal(run!.status, "awaiting_scope_confirmation", "nothing is spent before the user's go");
+    assert.ok(run!.estimate?.needsConfirmation && run!.estimate.modelCalls > 0);
+    assert.equal(calls.assessor.length, 0);
+    const toolResult = seen.find(s => s.includes("\"needs_decision\""));
+    assert.ok(toolResult && toolResult.includes("ask_user") && toolResult.includes("~$"), "the checkpoint tells the lead to ask, with the estimate");
+  } finally {
+    if (before === undefined) delete process.env.ANALYSIS_CONFIRM_ABOVE_USD; else process.env.ANALYSIS_CONFIRM_ABOVE_USD = before;
+  }
+});
+
+test("turn controller: the same checkpoint twice means no progress, and the lead's turn status lists each check's next step", async () => {
+  const { complianceCheckpoint } = await import("../orchestration/checkpoint.js");
+  const { noProgress, turnStatus } = await import("../orchestration/turn-controller.js");
+  const run = { id: "run-1", status: "incomplete", scope: [{ items: [{}, {}] }], openWork: ["1 rule(s) in scope were not assessed"],
+    stopReason: "step limit", notChecked: [] } as never;
+  const ledger = [{ status: "verified", verdict: "met", reasoning: "Stated.", citationLabel: "Art 1" },
+    { status: "needs_review", verdict: "needs_review", reasoning: "Not checked: stopped.", citationLabel: "Art 2" }] as never;
+  const cp = complianceCheckpoint(run, ledger);
+  assert.equal(cp.status, "partial");
+  assert.deepEqual(cp.next, ["continue", "accept_partial", "ask_user"]);
+  assert.match(cp.how.continue!, /continue_compliance_check\(\{ runId: "run-1", confirmScope: true \}\).*Never start a new check/);
+  const ctx = { checkpoints: [cp] } as never;
+  assert.equal(noProgress(ctx), false);
+  assert.match(turnStatus(ctx)!, /run-1: partial; 1 of 2 rule\(s\) recorded.*1 left \(Art 2/);
+  (ctx as { checkpoints: unknown[] }).checkpoints.push(complianceCheckpoint(run, ledger));
+  assert.equal(noProgress(ctx), true, "the same state reported twice: code stops the work");
+});
+
+test("the writer can send work back once: the lead does only that part, then the writer writes from the new notes", async () => {
+  const { store, sessionId, assessor } = await setup();
+  const catalog = new InMemoryRuleCatalog([], {});
+  const leadSeen: string[] = [];
+  const res = await runLeadAgent({ store, catalog, assessor,
+    leadModel: scriptedModel([() => textStep("Notes: the notice period is 90 days (2.1)."),
+      () => textStep("Notes: notice is 90 days (2.1); clause 1.2 binds personnel to confidentiality.")], leadSeen) as never,
+    specialistModel: scriptedModel([], []) as never,
+    writerModel: scriptedModel([
+      () => toolStep([{ name: "request_more_work", args: { what: "the confidentiality part of the question", why: "no facts about it" } }]),
+      () => textStep("OK"),
+      () => textStep("Notice is **90 days** (2.1), and staff are bound to confidentiality (1.2)."),
+    ], []) as never,
+  }, { actorId: "alice", sessionId, message: "What is the notice period, and are staff bound to confidentiality?" });
+  assert.ok(leadSeen.some(s => s.includes("the writer found a part of the request with no facts: the confidentiality part")));
+  assert.match(res.text, /bound to confidentiality/);
+  assert.ok(res.traceSteps.some(s => s.id === "writer-sendback" && s.status === "done"));
+});

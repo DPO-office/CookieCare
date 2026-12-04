@@ -1,10 +1,10 @@
-import type { PresentationSkill } from "./index.js";
-
-export const whatIfAndAssumptions: PresentationSkill = {
-  id: "what-if-and-assumptions",
-  whenToUse: "Results for a changed version of a document (a what-if), results that rest on assumptions or facts the user " +
-    "stated, or results that conflict with what the user said.",
-  body: `The reader must never mistake a hypothetical or an assumption for the signed text or a checked fact.
+---
+name: what-if-and-assumptions
+description: "Results for a changed version of a document (a what-if), results that rest on assumptions or facts the user stated, or results that conflict with what the user said."
+metadata:
+  order: 8
+---
+The reader must never mistake a hypothetical or an assumption for the signed text or a checked fact.
 
 How to weigh it:
 - For a what-if, say at the start that the results are for the changed wording, and show what changed. The most
@@ -18,5 +18,4 @@ How to weigh it:
 Shape follows content: a before/after table works when several results changed; a sentence when one did.
 
 Common mistakes: presenting a what-if as the real document; burying assumptions at the end; resolving a conflict
-without telling the user.`,
-};
+without telling the user.

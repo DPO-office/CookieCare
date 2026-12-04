@@ -1,8 +1,8 @@
-import { pool } from "../../../config/database.js";
+import { createRetryingQueryable, pool } from "../../../config/database.js";
 import { randomUUID } from "node:crypto";
 import { decryptData, encryptData } from "../../../utils/crypto.js";
 import { withTransaction } from "../../../utils/dbUtils.js";
-import { ANALYSIS_MODELS, doAgentModel, doAssessorCall } from "../agents/model/index.js";
+import { ANALYSIS_MODELS, doAgentModel, doAssessorCall, doFastCall } from "../agents/model/index.js";
 import { KbRuleCatalog } from "../catalog.js";
 import { skillService } from "../skills/user/index.js";
 import { PostgresAnalysisStore } from "../storage.js";
@@ -24,13 +24,22 @@ export function analysisServices(options: { extract?: AnalysisTurnServices["extr
     registerPdfExtractor(options.extract);
   }
   ready ??= (async () => {
-    const store = new PostgresAnalysisStore(pool);
+    const db = createRetryingQueryable(pool, "analysis");
+    const store = new PostgresAnalysisStore(db);
     await store.migrate();
+    const closed = await store.closeStaleRuns().catch(() => 0);
+    if (closed) console.warn(`[analysis] closed ${closed} interrupted run(s) left in progress`);
     const extractor: AnalysisTurnServices["extract"] = (buffer, mimeType) =>
       (customExtract ?? fallbackExtract)(buffer, mimeType);
-    return { store, catalog: new KbRuleCatalog(pool), leadModel: doAgentModel(), specialistModel: doAgentModel(),
-      writerModel: doAgentModel(ANALYSIS_MODELS.writer),
-      assessor: doAssessorCall(), loadFile, extract: extractor,
+    return { store, catalog: new KbRuleCatalog(db),
+      leadModel: doAgentModel(ANALYSIS_MODELS.lead, { role: "lead" }),
+      specialistModel: doAgentModel(ANALYSIS_MODELS.specialist, { role: "specialist" }),
+      skillModel: doAgentModel(ANALYSIS_MODELS.skill, { role: "skill" }),
+      writerModel: doAgentModel(ANALYSIS_MODELS.writer, { role: "writer" }),
+      assessor: doAssessorCall(ANALYSIS_MODELS.assessor, ANALYSIS_MODELS.assessorReasoning, undefined, { role: "assessor" }),
+      profiler: doFastCall(ANALYSIS_MODELS.fast, ANALYSIS_MODELS.fastReasoning, undefined, { role: "fast" }),
+      compactor: doFastCall(ANALYSIS_MODELS.fast, ANALYSIS_MODELS.fastReasoning, undefined, { role: "fast" }),
+      loadFile, extract: extractor,
       // A skill the user picked runs at its newest approved version with its pinned chain (skills/user/service.ts).
       loadSkill: async (userId, skillId) => (await skillService()).forRun({ userId, isAdmin: false }, skillId), saveWorkingCopy };
   })();

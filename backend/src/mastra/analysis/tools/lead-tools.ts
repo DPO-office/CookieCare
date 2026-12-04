@@ -1,3 +1,5 @@
+import { complianceCheckpoint } from "../orchestration/checkpoint.js";
+import type { Checkpoint } from "../orchestration/checkpoint.js";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import type { SessionContext } from "../context.js";
@@ -12,6 +14,9 @@ export interface LeadContext extends SessionContext {
   userMessage: string;
   /** Compliance runs started or continued while answering this message. */
   runsTouched: string[];
+  /** Same-turn run fingerprints ("docIds|side|role|hypothetical") → runId, preventing duplicate full re-runs. */
+  /** Checkpoints received from specialists in this message, in order (the lead's turn status reads them). */
+  checkpoints?: Checkpoint[];
   /** The parts of a multi-part request (track_tasks); what is not done reaches the writer as unfinished. */
   tasks?: TrackedTask[];
   /** The skill the user picked for this message, and what its run did. */
@@ -24,15 +29,21 @@ export interface TrackedTask { id: string; deliverable: string; status: "open" |
 
 const MAX_RESULTS = 60;
 
+/** Keeps the checkpoint of a summary for the lead's turn status, and returns the summary unchanged. */
+function remember<T extends { checkpoint: Checkpoint }>(ctx: LeadContext, summary: T): T {
+  (ctx.checkpoints ??= []).push(summary.checkpoint);
+  return summary;
+}
+
 /** What the lead agent sees of a run: the recorded verdicts and verified quotes. The full record stays in the ledger. */
 export function summarizeRun(result: ComplianceResult) {
   const { run, ledger } = result;
   const counts: Record<string, number> = {};
   ledger.forEach(e => { counts[e.verdict] = (counts[e.verdict] ?? 0) + 1; });
+  const checkpoint = complianceCheckpoint(run, result.ledger);
   return {
-    runId: run.id, status: run.status,
-    ...(run.status === "awaiting_scope_confirmation" ? { next: "Show the user this scope and ask them to confirm or change it. " +
-      "When they confirm (or ask to add/remove rules), call continue_compliance_check with confirmScope: true and optional scopeChanges." } : {}),
+    runId: run.id, status: run.status, checkpoint,
+    ...(run.status === "awaiting_scope_confirmation" ? { next: checkpoint.how.ask_user } : {}),
     scope: run.scope.map(s => ({ regimeId: s.regimeId, rules: s.items.map(i => i.citationLabel),
       notFound: s.unmatched.map(u => `${u.citation}: ${u.reason}`), dropped: s.dropped.map(d => `${d.citationLabel}: ${d.reason}`), notes: s.notes })),
     counts,
@@ -93,11 +104,23 @@ export function createLeadTools(ctx: LeadContext, compliance: Omit<ComplianceDep
       const unknown = [...input.documents.map(d => d.docId), ...(input.criteria ?? []).flatMap(c => c.docId ? [c.docId] : []),
         ...(input.playbookDocId ? [input.playbookDocId] : [])].filter(id => !ctx.documents.some(x => x.id === id));
       if (unknown.length) return { error: `Unknown document(s): ${unknown.join(", ")}. Call documents_list.` };
+      // A second check in the same message that names no law, playbook, criteria or provisions can only repeat the first
+      // (live 2026-12-03: an empty second brief re-scoped and re-assessed the same 60 provisions). It is refused with the
+      // existing check's checkpoint. A check naming something (another law, other provisions) runs; recorded results are
+      // reused by code either way, so no rule is paid for twice.
+      const empty = !input.regimes?.length && !input.playbookDocId && !input.criteria?.length && !input.scope?.include?.length &&
+        !input.documents.some(d => d.role === "playbook");
+      const earlier = ctx.runsTouched.at(-1);
+      if (empty && earlier) {
+        const run = await ctx.store.getRun(ctx.sessionId, earlier);
+        if (run) return { error: "A check already ran for this message, and this request names nothing new (no law, playbook, criteria or provisions). " +
+          "Do not start another check: decide from its checkpoint.", checkpoint: complianceCheckpoint(run, await ctx.store.listLedger(ctx.sessionId, { runId: run.id })) };
+      }
       try {
         const result = await runComplianceCheck(deps, { actorId: ctx.actorId, sessionId: ctx.sessionId,
           brief: { ...input, verbatim: ctx.userMessage } });
         ctx.runsTouched.push(result.run.id);
-        return summarizeRun(result);
+        return remember(ctx, summarizeRun(result));
       } catch (error) {
         return { error: `The check could not run: ${String(error).slice(0, 300)}` };
       }
@@ -128,7 +151,7 @@ export function createLeadTools(ctx: LeadContext, compliance: Omit<ComplianceDep
           ...(confirmScope ? { confirmScope } : {}), ...(scopeChanges ? { scopeChanges } : {}),
           ...(addDocuments ? { addDocuments } : {}), ...(recheck ? { recheck } : {}), ...(note ? { note } : {}) });
         ctx.runsTouched.push(result.run.id);
-        return summarizeRun(result);
+        return remember(ctx, summarizeRun(result));
       } catch (error) {
         return { error: `The check could not continue: ${String(error).slice(0, 300)}` };
       }

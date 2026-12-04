@@ -1,8 +1,12 @@
 import { validateSkillContent } from "@mastra/core/skills";
+import JSZip from "jszip";
 import type { SkillFile, SkillUse } from "./types.js";
 import { SKILL_PACKAGE_LIMITS } from "./types.js";
 
 export interface UploadedSkillFile { path: string; content: string | Buffer }
+
+const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 120;
 
 export interface ParsedSkillPackage {
   name: string;
@@ -97,4 +101,51 @@ export function parseSkillPackage(uploaded: UploadedSkillFile[]): ParsedSkillPac
   const uses = [...new Set(readUses(skillMd, metadata).map(u => u.trim().replace(/^["']|["']$/g, "")).filter(Boolean))];
   if (uses.includes(name)) throw new SkillPackageError([`The skill lists itself under uses`]);
   return { name, description: String(metadata.description ?? ""), instructions, metadata, uses: uses.map(n => ({ name: n })), files, size, warnings };
+}
+
+function isZipUpload(file: UploadedSkillFile): boolean {
+  if (/\.zip$/i.test(file.path.trim())) return true;
+  if (Buffer.isBuffer(file.content) && file.content.length >= 4) {
+    return file.content[0] === 0x50 && file.content[1] === 0x4b &&
+      (file.content[2] === 0x03 || file.content[2] === 0x05) &&
+      (file.content[3] === 0x04 || file.content[3] === 0x06);
+  }
+  return false;
+}
+
+/**
+ * Unpacks a single `.zip` skill archive into individual files before validation.
+ * Folder uploads and plain `.md` files pass through unchanged.
+ */
+export async function expandUploadedSkillFiles(uploaded: UploadedSkillFile[]): Promise<UploadedSkillFile[]> {
+  if (uploaded.length !== 1 || !isZipUpload(uploaded[0]!)) return uploaded;
+  const raw = uploaded[0]!.content;
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, "utf8");
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buf);
+  } catch {
+    throw new SkillPackageError(["The uploaded .zip file could not be opened as a valid ZIP archive"]);
+  }
+  const files: UploadedSkillFile[] = [];
+  let totalBytes = 0;
+  let seen = 0;
+  for (const [entryPath, entry] of Object.entries(zip.files)) {
+    if (entry.dir) continue;
+    const clean = normalise(entryPath);
+    if (!clean) throw new SkillPackageError([`"${entryPath}" is not an allowed file path`]);
+    if (JUNK.test(clean)) continue;
+    seen++;
+    if (seen > MAX_ZIP_ENTRIES) {
+      throw new SkillPackageError([`The .zip archive has too many files (at most ${SKILL_PACKAGE_LIMITS.maxFiles})`]);
+    }
+    const content = await entry.async("nodebuffer");
+    totalBytes += content.byteLength;
+    if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new SkillPackageError(["The .zip archive is too large when unpacked (maximum 2 MB)"]);
+    }
+    files.push({ path: clean, content });
+  }
+  if (!files.length) throw new SkillPackageError(["The .zip archive is empty"]);
+  return files;
 }

@@ -17,14 +17,21 @@ export interface MarkerFacts { quotes: Map<string, FactQuote>; findings: Map<str
 
 export const emptyFacts = (): MarkerFacts => ({ quotes: new Map(), findings: new Map(), laws: new Map() });
 
-const VERDICT_LABEL: Record<Verdict, string> = { met: "Met", partial: "Partially met", not_met: "Not met",
-  not_applicable: "Not applicable", needs_review: "Needs review" };
+export const VERDICT_LABEL: Record<Verdict, string> = {
+  met: "Present",
+  partial: "Partial",
+  not_met: "Gap",
+  not_applicable: "Not applicable",
+  needs_review: "Requires review",
+};
 const SOURCE_LABEL: Record<RuleSource, string> = { law: "law (knowledge base)", playbook: "company playbook",
   custom: "requirement from the request", unverified_law: "unverified: law not in the knowledge base" };
 
 /** The recorded verdict as the reader sees it; results against a law outside the knowledge base always say so. */
 export function verdictLabel(f: FactFinding): string {
-  const base = f.disputed ? `${VERDICT_LABEL[f.verdict]} (a second check disagreed; needs review)` : VERDICT_LABEL[f.verdict];
+  const base = f.disputed
+    ? `${VERDICT_LABEL[f.verdict]} (second check disagreed; requires review)`
+    : VERDICT_LABEL[f.verdict];
   return f.source === "unverified_law" ? `${base} (unverified)` : base;
 }
 
@@ -65,16 +72,41 @@ function insideBracket(line: string): boolean {
   return depth > 0;
 }
 
+/** True when expanded text right before a verdict marker already ends with that same label. */
+function endsWithVerdictLabel(expandedBefore: string, value: string): boolean {
+  const tail = expandedBefore.replace(/[ \t]+$/, "");
+  if (!tail || /[.!?]$/.test(tail)) return false;
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:\\*{1,2})?${escaped}(?:\\*{1,2})?$`, "iu").exec(tail);
+  if (!match) return false;
+  const prefix = tail.slice(0, match.index);
+  if (/[\p{L}\p{N}_-]$/u.test(prefix)) return false;
+  if (/\bnot[ \t]+$/i.test(prefix)) return false;
+  return true;
+}
+
 /** Replaces every marker with its fact. Markers that name nothing in the packet are removed and reported. */
 export function expandMarkers(text: string, facts: MarkerFacts, context = ""): { text: string; unknown: string[] } {
   const unknown: string[] = [];
-  const out = text.replace(MARKER, (whole, id: string, escaped: string | undefined, part: string | undefined, offset: number) => {
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(MARKER)) {
+    const [whole, id, escaped, part] = match as unknown as [string, string, string | undefined, string | undefined];
+    const offset = match.index!;
+    out += text.slice(cursor, offset);
+    cursor = offset + whole.length;
     let value = expandOne(id, part, facts);
-    if (value === null) { unknown.push(whole); return ""; }
-    // What the writer wrote just before the marker (with the raw text before this piece, when streaming).
-    const preceding = context + text.slice(0, offset);
-    const before = preceding.trimEnd();
-    const line = preceding.slice(preceding.lastIndexOf("\n") + 1);
+    if (value === null) {
+      unknown.push(whole);
+      continue;
+    }
+    const expandedBefore = context + out;
+    const before = expandedBefore.trimEnd();
+    const line = expandedBefore.slice(expandedBefore.lastIndexOf("\n") + 1);
+    if (part === "verdict" && endsWithVerdictLabel(expandedBefore, value)) {
+      if (out.length > 0) out = out.replace(/[ \t]+$/, "");
+      continue;
+    }
     // A place reads as a reference: "(2.5, p. 4)", unless it already sits inside a bracket the writer opened
     // ("({{Q1|where}}, {{Q2|where}})" must not become "(2.5, (2.5))").
     if (part === "where" && !insideBracket(line)) value = `(${value})`;
@@ -82,8 +114,9 @@ export function expandMarkers(text: string, facts: MarkerFacts, context = ""): {
     if (part === "cite" && /[”"]$/.test(before) && !insideBracket(line)) value = `(${value})`;
     // Inside a table row, a bar in the fact would split the cell.
     if (escaped || line.trimStart().startsWith("|")) value = value.replace(/\|/g, "\\|").replace(/\n/g, " ");
-    return value;
-  });
+    out += value;
+  }
+  out += text.slice(cursor);
   // The writer sometimes puts its own quotation marks around a quote marker: keep one pair. Two quotes from the same
   // place give the same location twice in one bracket: "(2.5, p. 4, 2.5, p. 4)" reads as "(2.5, p. 4)".
   const cleaned = out.replace(/["“]\s*“/g, "“").replace(/”\s*["”]/g, "”")
@@ -99,7 +132,7 @@ export function expandMarkers(text: string, facts: MarkerFacts, context = ""): {
  */
 export class MarkerStream {
   private pending = "";
-  /** The raw text already emitted, back to the start of its line (what a marker's form depends on). */
+  /** The expanded text already emitted (trimmed to recent context, always including from the start of its line). */
   private context = "";
   constructor(private readonly facts: MarkerFacts) {}
 
@@ -109,6 +142,9 @@ export class MarkerStream {
     let cut = this.pending.length;
     if (open >= 0 && this.pending.indexOf("}}", open) < 0 && this.pending.length - open <= 60) cut = open;
     else if (this.pending.endsWith("{")) cut = this.pending.length - 1;
+    // Hold trailing spaces/tabs briefly until the next non-space token or marker arrives so duplicate-verdict suppression
+    // can drop a space before a skipped adjacent verdict without leaving phantom whitespace in the live stream.
+    while (cut > 0 && (this.pending[cut - 1] === " " || this.pending[cut - 1] === "\t")) cut--;
     return this.emit(this.pending.slice(0, cut), this.pending.slice(cut));
   }
 
@@ -119,8 +155,9 @@ export class MarkerStream {
   private emit(ready: string, rest: string): string {
     this.pending = rest;
     const out = expandMarkers(ready, this.facts, this.context).text;
-    const all = this.context + ready;
-    this.context = all.slice(Math.max(all.lastIndexOf("\n"), all.length - 400));
+    const all = this.context + out;
+    const lineStart = all.lastIndexOf("\n");
+    this.context = all.slice(lineStart >= 0 ? Math.min(lineStart, Math.max(0, all.length - 400)) : Math.max(0, all.length - 400));
     return out;
   }
 }

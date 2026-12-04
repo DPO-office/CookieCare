@@ -1,5 +1,6 @@
 import { Agent } from "@mastra/core/agent";
 import type { MastraModelConfig } from "@mastra/core/llm";
+import { ANALYSIS_MODELS, doReasoningOptions } from "../../agents/model/index.js";
 import { createSkill } from "@mastra/core/skills";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
@@ -14,6 +15,9 @@ import { createLeadTools } from "../../tools/lead-tools.js";
 import { createSessionTools } from "../../tools/session-tools.js";
 import { createRedlineTools } from "../../tools/redline-tools.js";
 import { createStepGuard } from "../../utils/step-guard.js";
+import type { ModelCall } from "../../utils/assess.js";
+import { summarizeSkillCheckpoint } from "../../utils/compaction.js";
+import { effectiveInputTokens, workingContextBudget } from "../../utils/tokens.js";
 import type { ComplianceDeps } from "../compliance/run-compliance-check.js";
 import { skillRunnerPrompt } from "./runner-prompt.js";
 import { outcomeLabels, rulebookDocument } from "../../skills/user/rulebook.js";
@@ -38,6 +42,10 @@ export interface SkillRunDeps {
   model: MastraModelConfig;
   compliance: Omit<ComplianceDeps, "store" | "catalog">;
   loaded: LoadedSkill;
+  /** Low-cost model call used for mid-run checkpoint summaries when context fills up. */
+  compactor?: ModelCall;
+  /** Working context budget in tokens for masking and checkpointing (defaults to model budget). */
+  workingTokens?: number;
   onTrace?: (step: TraceStep) => void;
   onAgentStep?: (usage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number; agent?: string; tools?: string[] }) => void;
   abortSignal?: AbortSignal;
@@ -135,51 +143,113 @@ export async function runSkill(deps: SkillRunDeps, skill: SkillVersion, task: st
     ...createRedlineTools(ctx),
     phase, save_note: saveNote, read_note: readNote, ...(pinned.length ? { use_skill: useSkill } : {}),
   };
-  // Mastra adds skill, skill_search and skill_read for the skill; the instructions are already in the prompt, so only
-  // skill_read (reference files on demand) is offered.
-  const offered = [...Object.keys(tools), "skill_read"];
+  // Mastra adds skill, skill_search and skill_read for the skill. The instructions are already in the prompt, so the
+  // runner gets search (find the rule it needs in a long reference file) and read (those lines only), not activation.
+  const offered = [...Object.keys(tools), "skill_search", "skill_read"];
   const agent = new Agent({ id: `skill-runner-${depth}`, name: "Skill runner", instructions: skillRunnerPrompt(skill, pinned, depth, { rulebook: rulebook ? { id: rulebook.id, name: rulebook.name, rules: skill.rulebook?.positions ?? 0 } : null,
       outcomes: outcomeLabels(skill) }),
     model: deps.model, tools, skills: [toMastraSkill(skill)] } as ConstructorParameters<typeof Agent>[0]);
 
-  const maxSteps = Math.max(1, state.stepsLeft);
-  const guard = createStepGuard({
-    maxSteps,
-    stateKey: () => `${state.phases.length}|${state.notes.size}|${ctx.runsTouched.length}`,
-    decide: () => state.stepsLeft <= 0 || state.inputTokensLeft <= 0
-      ? { stop: "the budget for this piece of work was used up" }
-      : { activeTools: offered },
-  });
-  let steps = 0;
+  const MAX_CHECKPOINT_ROUNDS = 3;
+  const workingTokens = deps.workingTokens ?? workingContextBudget(deps.model);
+  let promptContent = `${task}\n\nFollow the skill "${skill.name}" for this.`;
+  let previousCheckpoint: string | null = null;
+  let lastText = "";
+
   try {
-    const result = await agent.generate([{ role: "user", content: `${task}\n\nFollow the skill "${skill.name}" for this.` }], {
-      maxSteps,
-      prepareStep: guard.prepareStep as never,
-      providerOptions: { digitalocean: { reasoningEffort: process.env.ANALYSIS_SKILL_REASONING ?? "low" } },
-      ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
-      onStepFinish: (step: any) => {
-        steps++;
-        state.stepsLeft--;
-        state.inputTokensLeft -= step.usage?.inputTokens ?? 0;
-        deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0,
-          cachedInputTokens: step.usage?.cachedInputTokens ?? 0, agent: "skill",
-          tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
-      },
-    } as never);
-    const stopReason = guard.stopReason({ steps });
-    deps.onTrace?.(makeTraceStep(traceKey, `Followed the skill "${skill.name}"`, guard.stopped() ? "warn" : "done",
-      { stage: "skill", ...(guard.stopped() ? { detail: `Stopped: ${guard.stopped()}` } : {}) }));
-    return { text: (result as { text?: string }).text ?? "", stopReason };
+    let stopReason = "finished";
+    let stoppedBy: string | null = null;
+
+    for (let round = 0; round < MAX_CHECKPOINT_ROUNDS; round++) {
+      const maxSteps = Math.max(1, state.stepsLeft);
+      const guard = createStepGuard({
+        maxSteps,
+        contextBudget: { workingTokens, maskAtRatio: 0.55, maskStepRatio: 0.15, checkpointAtRatio: 0.80, keepRecentToolSteps: 3 },
+        stateKey: () => `${state.phases.length}|${state.notes.size}|${ctx.runsTouched.length}`,
+        decide: () => state.stepsLeft <= 0 || state.inputTokensLeft <= 0
+          ? { stop: "the budget for this piece of work was used up" }
+          : { activeTools: offered },
+      });
+      let roundSteps = 0;
+      const recordedRoundSteps: unknown[] = [];
+
+      const result = await agent.generate([{ role: "user", content: promptContent }], {
+        maxSteps,
+        prepareStep: guard.prepareStep as never,
+        ...doReasoningOptions(deps.model, ANALYSIS_MODELS.skillReasoning),
+        ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
+        onStepFinish: (step: any) => {
+          roundSteps++;
+          recordedRoundSteps.push(step);
+          state.stepsLeft--;
+          state.inputTokensLeft -= effectiveInputTokens(step.usage);
+          deps.onAgentStep?.({ inputTokens: step.usage?.inputTokens ?? 0, outputTokens: step.usage?.outputTokens ?? 0,
+            cachedInputTokens: step.usage?.cachedInputTokens ?? 0, agent: "skill",
+            tools: (step.toolCalls ?? []).map((c: any) => c?.toolName ?? c?.payload?.toolName).filter(Boolean) });
+        },
+      } as never);
+
+      lastText = (result as { text?: string }).text ?? lastText;
+      stoppedBy = guard.stopped();
+      stopReason = guard.stopReason({ steps: roundSteps });
+
+      const canResume = stoppedBy === "context_checkpoint" && round < MAX_CHECKPOINT_ROUNDS - 1 &&
+        state.stepsLeft > 2 && state.inputTokensLeft > 0 && !deps.abortSignal?.aborted;
+      if (!canResume) break;
+
+      const nextCheckpoint = await summarizeSkillCheckpoint(deps.compactor ?? deps.compliance.assessor, {
+        skillName: skill.name,
+        task,
+        previousCheckpoint,
+        steps: recordedRoundSteps,
+        phases: state.phases,
+        noteKeys: [...state.notes.keys()],
+        runIds: [...new Set(ctx.runsTouched)],
+        ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}),
+        onUsage: u => {
+          state.inputTokensLeft -= effectiveInputTokens(u);
+          deps.onAgentStep?.({ ...u, agent: "compactor" });
+        },
+      });
+      deps.onTrace?.(makeTraceStep(`${traceKey}-checkpoint-${round + 1}`, "Compacted working context to continue skill", "done", { stage: "skill" }));
+      if (previousCheckpoint && nextCheckpoint.trim() === previousCheckpoint.trim()) break;
+      previousCheckpoint = nextCheckpoint;
+      promptContent = `Continue following the skill "${skill.name}" for this task:\n${task}\n\n` +
+        `## Progress checkpoint from earlier steps\n${previousCheckpoint}\n\n` +
+        "Continue from where you left off. Do not repeat phases already marked done; use read_note for saved working notes.";
+    }
+
+    deps.onTrace?.(makeTraceStep(traceKey, `Followed the skill "${skill.name}"`, stoppedBy ? "warn" : "done",
+      { stage: "skill", ...(stoppedBy ? { detail: `Stopped: ${stoppedBy}` } : {}) }));
+    return { text: lastText, stopReason };
   } catch (error) {
     const aborted = deps.abortSignal?.aborted ?? false;
     deps.onTrace?.(makeTraceStep(traceKey, `Could not finish the skill "${skill.name}"`, "warn", { stage: "skill" }));
-    if (aborted) return { text: "", stopReason: guard.stopReason({ steps, aborted: true }) };
+    if (aborted) return { text: "", stopReason: "aborted (budget or cancel)" };
     throw error;
   }
 }
 
 /** What a turn keeps about the skill it ran (for the writer's "Not done" list, the answer record and the result). */
-export interface SkillTurn { loaded: LoadedSkill; state: SkillRunState; stopReason: string | null; ran: boolean }
+export interface SkillTurn { loaded: LoadedSkill; state: SkillRunState; stopReason: string | null; ran: boolean; resumed?: boolean }
+
+/** The checkpoint of a skill run: phases done and left, and what the lead can do next (built by code). */
+function skillCheckpoint(turn: SkillTurn, handOver: string) {
+  const finished = turn.stopReason === "finished";
+  const started = turn.state.phases.filter(p => p.status === "started").map(p => p.name);
+  const done = new Set(turn.state.phases.filter(p => p.status === "done").map(p => p.name));
+  const open = [...new Set(started.filter(n => !done.has(n)))];
+  const canResume = !finished && !turn.resumed && turn.stopReason !== "failed";
+  return {
+    status: finished ? "done" : turn.stopReason === "failed" ? "failed" : "partial",
+    done: [...done], remaining: open, stoppedBecause: finished ? undefined : turn.stopReason ?? undefined,
+    next: canResume ? ["continue", "accept_partial"] : ["accept_partial"],
+    how: canResume ? { continue: "Call run_skill again once with task \"continue\": it resumes from where it stopped (notes, steps and " +
+      "changes so far are kept).", accept_partial: "Hand over what was done; the answer lists the steps not done." }
+      : { accept_partial: "Hand over what was done; the answer lists the steps not done." },
+    handOverChars: handOver.length,
+  };
+}
 
 /**
  * The lead agent's tool for a skill the user picked. Only the picked skill can run (no silent auto-selection), once per
@@ -192,12 +262,24 @@ export function createRunSkillTool(deps: SkillRunDeps, turn: SkillTurn) {
       "the skill step by step, with verified checks. Returns its hand-over notes, the steps done and the steps not done.",
     inputSchema: z.object({ task: z.string().min(1).max(4_000).describe("The user's request in their words, with any specifics (side, focus, documents)") }),
     execute: async ({ task }) => {
-      if (turn.ran) return { error: "The skill already ran for this message; use its results." };
+      // A finished skill runs once per message. One that stopped early (budget, stall) can be resumed ONCE from its
+      // checkpoint, with a fresh half budget and everything it did so far (notes, steps, changes) kept.
+      let resumeTask: string | null = null;
+      if (turn.ran) {
+        if (turn.stopReason === "finished" || turn.stopReason === "failed" || turn.resumed)
+          return { error: "The skill already ran for this message; use its results." };
+        turn.resumed = true;
+        turn.state.stepsLeft = Math.max(turn.state.stepsLeft, Math.ceil(newSkillRunState().stepsLeft / 2));
+        turn.state.inputTokensLeft = Math.max(turn.state.inputTokensLeft, Math.ceil(newSkillRunState().inputTokensLeft / 2));
+        const done = turn.state.phases.filter(p => p.status === "done").map(p => p.name);
+        resumeTask = `Continue the skill from where it stopped. Already done: ${done.join(", ") || "nothing recorded"}. ` +
+          `Your working notes are saved (read_note). Do the remaining phases only.${task && task !== "continue" ? ` ${task}` : ""}`;
+      }
       turn.ran = true;
       try {
-        const result = await runSkill(deps, deps.loaded.root, task, turn.state);
+        const result = await runSkill(deps, deps.loaded.root, resumeTask ?? task, turn.state);
         turn.stopReason = result.stopReason;
-        return { handOver: result.text, stoppedBecause: result.stopReason,
+        return { handOver: result.text, stoppedBecause: result.stopReason, checkpoint: skillCheckpoint(turn, result.text),
           stepsDone: turn.state.phases.filter(p => p.status === "done").map(p => p.name),
           stepsNotDone: turn.state.phases.filter(p => p.status === "not_done").map(p => `${p.name}: ${p.note ?? "not done"}`) };
       } catch (error) {

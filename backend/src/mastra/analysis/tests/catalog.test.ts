@@ -234,8 +234,23 @@ test("analysis store keeps documents in upload order and the ledger append-only 
     const recent = await store.listMessages(session, 2);
     assert.deepEqual(recent.map(m => [m.role, m.text]), [["assistant", "message 1"], ["user", "message 2"]],
       "the most recent messages, oldest first");
+    assert.ok(typeof recent[0]?.seq === "number" && typeof recent[1]?.seq === "number" && recent[1]!.seq! > recent[0]!.seq!);
     assert.equal(recent[0]?.meta?.traceSummary, "Reviewed · 1s");
     assert.equal(recent[0]?.meta?.traceSteps[0]?.label, "Read first");
+
+    assert.equal(await store.getSessionMemory(session), null);
+    await store.saveSessionMemory({
+      sessionId: session, compactedThroughSeq: recent[0]!.seq!, summary: "### User side\n- Customer",
+      structured: { userSideAndPreferences: ["Customer"] }, updatedAt: "2026-12-02T10:00:00.000Z",
+    });
+    // Monotonic guard: an older compactedThroughSeq never overwrites a newer checkpoint.
+    await store.saveSessionMemory({
+      sessionId: session, compactedThroughSeq: recent[0]!.seq! - 1, summary: "stale",
+      structured: null, updatedAt: "2026-12-02T09:59:00.000Z",
+    });
+    const mem = await store.getSessionMemory(session);
+    assert.equal(mem?.compactedThroughSeq, recent[0]!.seq!);
+    assert.match(mem?.summary ?? "", /Customer/);
 
     await store.saveLinks(session, [
       { url: "https://example.com/policy", linkedFrom: "d1", status: "failed", docId: null, reason: "HTTP 404", fetchedAt: "2026-11-30T10:00:00.000Z", sha256: null },

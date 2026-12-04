@@ -36,16 +36,22 @@ export interface EnqueueJob {
 
 async function transaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  let failed: unknown = null;
   try {
     await client.query("BEGIN");
     const value = await work(client);
     await client.query("COMMIT");
     return value;
   } catch (error) {
-    await client.query("ROLLBACK");
+    failed = error;
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // Connection may already be terminated.
+    }
     throw error;
   } finally {
-    client.release();
+    client.release(failed instanceof Error ? failed : failed ? new Error(String(failed)) : undefined);
   }
 }
 
@@ -130,20 +136,27 @@ export class KbJobStore {
       [inserted.rows[0].id, intakeJobId]);
   }
 
-  async claimNext(workerId: string, leaseSeconds = 60, supportedTypes: readonly JobType[] = ["intake"]): Promise<IngestionJob | null> {
+  async claimNext(
+    workerId: string,
+    leaseSeconds = 60,
+    supportedTypes: readonly JobType[] = ["intake"],
+    sweep = true,
+  ): Promise<IngestionJob | null> {
     if (!workerId || leaseSeconds < 10 || leaseSeconds > 600) throw new Error("Invalid worker lease");
     if (!supportedTypes.length || supportedTypes.some(type => !JOB_TYPES.includes(type))) throw new Error("Invalid worker job types");
-    await this.pool.query(`UPDATE kb_ingestion_jobs SET status = 'failed', lease_owner = NULL,
-      lease_until = NULL, error_code = 'ATTEMPTS_EXHAUSTED', error_message = 'Retry limit reached',
-      completed_at = now()
-      WHERE status = 'running' AND lease_until < now() AND attempts >= max_attempts`);
-    await this.pool.query(`UPDATE kb_ingestion_jobs j SET status = 'failed',
-      waiting_reason = NULL, error_code = 'DEPENDENCY_FAILED',
-      error_message = 'Required job failed or was cancelled', completed_at = now()
-      WHERE j.status IN ('queued', 'waiting') AND EXISTS (
-        SELECT 1 FROM kb_job_dependencies d JOIN kb_ingestion_jobs required
-          ON required.id = d.required_job_id
-        WHERE d.job_id = j.id AND required.status IN ('failed', 'cancelled'))`);
+    if (sweep) {
+      await this.pool.query(`UPDATE kb_ingestion_jobs SET status = 'failed', lease_owner = NULL,
+        lease_until = NULL, error_code = 'ATTEMPTS_EXHAUSTED', error_message = 'Retry limit reached',
+        completed_at = now()
+        WHERE status = 'running' AND lease_until < now() AND attempts >= max_attempts`);
+      await this.pool.query(`UPDATE kb_ingestion_jobs j SET status = 'failed',
+        waiting_reason = NULL, error_code = 'DEPENDENCY_FAILED',
+        error_message = 'Required job failed or was cancelled', completed_at = now()
+        WHERE j.status IN ('queued', 'waiting') AND EXISTS (
+          SELECT 1 FROM kb_job_dependencies d JOIN kb_ingestion_jobs required
+            ON required.id = d.required_job_id
+          WHERE d.job_id = j.id AND required.status IN ('failed', 'cancelled'))`);
+    }
     const result = await this.pool.query<IngestionJob>(`
       WITH candidate AS (
         SELECT id FROM kb_ingestion_jobs

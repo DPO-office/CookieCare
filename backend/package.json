@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx scripts/setupDb.ts && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js && node server.js",
+    "dev:fast": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js && node server.js",
     "build": "node ../scripts/build-backend.mjs",
     "mastra:dev": "mastra dev",
     "mastra:build": "mastra build",
@@ -46,6 +47,7 @@
     "file-type": "^22.0.1",
     "firebase-admin": "^14.2.0",
     "jsonwebtoken": "^9.0.3",
+    "jszip": "^3.10.1",
     "mammoth": "^1.12.0",
     "multer": "^2.1.1",
     "nodemailer": "^8.0.10",

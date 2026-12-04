@@ -1,5 +1,6 @@
-import { FileText, FileCode, Folder, X } from "lucide-react";
+import { FileText, FileCode, Folder, Sparkles, X } from "lucide-react";
 import { SelectedDocument } from "../documentSelection";
+import type { PendingUpload } from "../types";
 
 function docIcon(type: SelectedDocument["type"]) {
   switch (type) {
@@ -12,6 +13,13 @@ function docIcon(type: SelectedDocument["type"]) {
   }
 }
 
+function fileBadgeLabel(title: string, type: SelectedDocument["type"]): string {
+  if (type === "folder") return "Folder";
+  if (type === "draft") return "Draft";
+  const match = /\.([a-z0-9]{2,5})$/i.exec(title.trim());
+  return match ? match[1]!.toUpperCase() : "Document";
+}
+
 interface ComposerDocumentCardProps {
   document: SelectedDocument;
   onRemove: () => void;
@@ -21,7 +29,7 @@ interface ComposerDocumentCardProps {
   showPlaybookToggle?: boolean;
 }
 
-/** Context chip — same visual language as Ask Lawyer ComposerBar chips. */
+/** ChatGPT-style compact file attachment card inside the Analyze composer. */
 export function ComposerDocumentCard({
   document: doc,
   onRemove,
@@ -30,21 +38,42 @@ export function ComposerDocumentCard({
   showPlaybookToggle = false,
 }: ComposerDocumentCardProps) {
   const Icon = docIcon(doc.type);
+  const subLabel = isPlaybook ? "Playbook" : fileBadgeLabel(doc.title, doc.type);
 
   return (
-    <span
-      className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md text-[11px] font-medium select-none max-w-[14rem]"
+    <div
+      className="group relative inline-flex items-center gap-2.5 pl-2 pr-2.5 py-1.5 rounded-[14px] select-none max-w-[240px] transition-colors"
       style={{
-        background: isPlaybook ? "#FEF3C7" : "#EBF2FD",
-        border: isPlaybook ? "1px solid #FCD34D" : "1px solid #BFDBFE",
-        color: isPlaybook ? "#92400E" : "#1A5BAD",
-        lineHeight: 1,
+        background: isPlaybook ? "#FFFBEB" : "#F8FAFC",
+        border: isPlaybook ? "1px solid #FDE68A" : "1px solid #E4E7EC",
       }}
     >
-      <Icon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-      <span className="truncate" title={doc.title}>
-        {doc.title}
+      <span
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px]"
+        style={{
+          background: isPlaybook ? "#FEF3C7" : "#EEF2FF",
+          color: isPlaybook ? "#B45309" : "#4F5BD9",
+        }}
+        aria-hidden="true"
+      >
+        <Icon className="h-4 w-4" strokeWidth={1.85} />
       </span>
+
+      <div className="min-w-0 flex-1 pr-0.5">
+        <p
+          className="m-0 truncate text-[12.5px] font-medium leading-[1.25] text-[#18181B]"
+          title={doc.title}
+        >
+          {doc.title}
+        </p>
+        <p
+          className="m-0 mt-0.5 truncate text-[10.5px] font-medium leading-none"
+          style={{ color: isPlaybook ? "#B45309" : "#71717A" }}
+        >
+          {subLabel}
+        </p>
+      </div>
+
       {showPlaybookToggle && onTogglePlaybook && (
         <button
           type="button"
@@ -58,16 +87,17 @@ export function ComposerDocumentCard({
               ? `Unmark ${doc.title} as playbook`
               : `Mark ${doc.title} as playbook/reference`
           }
-          className="px-1 py-0.5 rounded text-[10px] font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#2175D9]"
+          className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer border-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#4F5BD9]"
           style={{
-            background: isPlaybook ? "#F59E0B" : "transparent",
-            color: isPlaybook ? "#fff" : "#64748B",
+            background: isPlaybook ? "#D97706" : "#EEF2FF",
+            color: isPlaybook ? "#ffffff" : "#4F5BD9",
           }}
           title="Use as playbook / reference"
         >
           PB
         </button>
       )}
+
       <button
         type="button"
         onClick={(e) => {
@@ -75,17 +105,163 @@ export function ComposerDocumentCard({
           onRemove();
         }}
         aria-label={`Remove ${doc.title}`}
-        className="w-4 h-4 flex items-center justify-center rounded transition-colors duration-100 cursor-pointer ml-0.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#2175D9]"
-        style={{ color: isPlaybook ? "#D97706" : "#93C5FD" }}
-        onMouseEnter={(e) => {
-          (e.currentTarget as HTMLElement).style.color = "#DC2626";
-        }}
-        onMouseLeave={(e) => {
-          (e.currentTarget as HTMLElement).style.color = isPlaybook ? "#D97706" : "#93C5FD";
-        }}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-none bg-transparent text-[#98A2B3] transition-colors hover:bg-[#FEE2E2] hover:text-[#DC2626] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#4F5BD9]"
       >
-        <X className="h-2.5 w-2.5" strokeWidth={2} aria-hidden="true" />
+        <X className="h-3 w-3" strokeWidth={2.2} aria-hidden="true" />
       </button>
-    </span>
+    </div>
+  );
+}
+
+/**
+ * ChatGPT-style selected skill attachment card inside the Analyze composer,
+ * matching the exact geometry of ComposerDocumentCard.
+ */
+export function ComposerSkillCard({
+  label,
+  onRemove,
+  onClick,
+}: {
+  label: string;
+  onRemove: () => void;
+  onClick?: () => void;
+}) {
+  const isDefault = /\(default\)$/i.test(label);
+  const displayName = label
+    .replace(/\s*\(default\)$/i, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
+  return (
+    <div
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={onClick}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onClick();
+              }
+            }
+          : undefined
+      }
+      className={`group relative inline-flex items-center gap-2.5 pl-2 pr-2.5 py-1.5 rounded-[14px] select-none max-w-[240px] transition-colors ${
+        onClick ? "cursor-pointer hover:border-[#C7D2FE]" : ""
+      }`}
+      style={{
+        background: "#F5F3FF",
+        border: "1px solid #DDD6FE",
+      }}
+      title={displayName}
+    >
+      <span
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px]"
+        style={{ background: "#EDE9FE", color: "#5B21B6" }}
+        aria-hidden="true"
+      >
+        <Sparkles className="h-4 w-4" strokeWidth={1.85} />
+      </span>
+
+      <div className="min-w-0 flex-1 pr-0.5">
+        <p className="m-0 truncate text-[12.5px] font-medium leading-[1.25] text-[#18181B]">
+          {displayName}
+        </p>
+        <p className="m-0 mt-0.5 truncate text-[10.5px] font-medium leading-none text-[#6D28D9]">
+          {isDefault ? "Default skill" : "Skill"}
+        </p>
+      </div>
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove();
+        }}
+        aria-label={`Remove skill ${displayName}`}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-none bg-transparent text-[#8B5CF6] transition-colors hover:bg-[#FEE2E2] hover:text-[#DC2626] cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#4F5BD9]"
+      >
+        <X className="h-3 w-3" strokeWidth={2.2} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * In-flight file card shown immediately when a user attaches or drops a document,
+ * with a circular loading ring animation in place of the file icon (matching ChatGPT's upload UX).
+ */
+export function UploadingDocumentCard({ item }: { item: PendingUpload }) {
+  const statusText =
+    item.status === "processing"
+      ? "Ingesting…"
+      : item.status === "uploading"
+      ? "Uploading…"
+      : "Preparing…";
+
+  const pct =
+    typeof item.progress === "number" && item.progress > 0 && item.progress < 100
+      ? item.progress
+      : null;
+  const radius = 9;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = pct !== null ? circumference * (1 - pct / 100) : circumference * 0.72;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={`${item.file.name}: ${statusText}`}
+      className="inline-flex items-center gap-2.5 pl-2 pr-3 py-1.5 rounded-[14px] select-none max-w-[240px]"
+      style={{
+        background: "#F8FAFC",
+        border: "1px solid #E4E7EC",
+      }}
+    >
+      <span
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[#EEF2FF]"
+        aria-hidden="true"
+      >
+        <svg
+          className={`h-5 w-5 ${pct === null ? "animate-spin" : ""}`}
+          viewBox="0 0 24 24"
+          fill="none"
+          style={{ animationDuration: "0.9s" }}
+        >
+          <circle
+            cx="12"
+            cy="12"
+            r={radius}
+            stroke="#C7D2FE"
+            strokeWidth="2.4"
+          />
+          <circle
+            cx="12"
+            cy="12"
+            r={radius}
+            stroke="#4F5BD9"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            transform="rotate(-90 12 12)"
+            style={{ transition: "stroke-dashoffset 220ms ease" }}
+          />
+        </svg>
+      </span>
+
+      <div className="min-w-0 flex-1">
+        <p
+          className="m-0 truncate text-[12.5px] font-medium leading-[1.25] text-[#3F3F46]"
+          title={item.file.name}
+        >
+          {item.file.name}
+        </p>
+        <p className="m-0 mt-0.5 truncate text-[10.5px] font-medium leading-none text-[#4F5BD9]">
+          {statusText}
+        </p>
+      </div>
+    </div>
   );
 }

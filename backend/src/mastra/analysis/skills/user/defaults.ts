@@ -1,13 +1,13 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseSkillPackage } from "./parse.js";
+import { skillsRoot } from "../skill-files.js";
 import { sha } from "./service.js";
 import type { SkillService } from "./service.js";
 import type { SkillStore } from "./store.js";
 
 /** Default skills ship in this folder, one sub-folder per skill (each with its SKILL.md). */
-export const DEFAULT_SKILLS_DIR = fileURLToPath(new URL("../defaults/", import.meta.url));
+export const defaultSkillsDir = () => join(skillsRoot(), "defaults");
 
 const walk = (dir: string): string[] => readdirSync(dir).flatMap(f => {
   const p = join(dir, f);
@@ -19,7 +19,7 @@ const walk = (dir: string): string[] => readdirSync(dir).flatMap(f => {
  * is skipped; a changed one becomes a new approved version (earlier answers keep pointing at the version they used).
  * A shipped skill with a blocked flag is a bug in our own content and fails loudly.
  */
-export async function seedDefaultSkills(service: SkillService, store: SkillStore, dir = DEFAULT_SKILLS_DIR): Promise<string[]> {
+export async function seedDefaultSkills(service: SkillService, store: SkillStore, dir = defaultSkillsDir()): Promise<string[]> {
   let folders: string[];
   try { folders = readdirSync(dir).map(f => join(dir, f)).filter(p => statSync(p).isDirectory()); } catch { return []; }
   const system = { userId: "system", isAdmin: true };

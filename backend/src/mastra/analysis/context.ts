@@ -53,6 +53,20 @@ export interface ComplianceRunState extends SessionContext {
   evidence: Map<string, LocatedEvidence>;
   /** Assessor, Locator and Verifier calls made and their tokens, for cost reporting. */
   usage: { calls: number; inputTokens: number; outputTokens: number };
+  /** Estimated USD spend accumulated across specialist, assessor, locator, and verifier calls in this run. */
+  costUsd?: number;
+  /** Results copied from earlier checks in the session instead of being assessed again (utils/reuse.ts). */
+  reused?: number;
+  /** The user confirmed this run's scope: estimates no longer pause it. */
+  confirmedByUser?: boolean;
+  /** The last model error while assessing; a run that ends incomplete reports it as the reason. */
+  lastError?: string;
+  /** Optional hard USD cap for this compliance run (defaults to ANALYSIS_COMPLIANCE_BUDGET_USD or $0.80). */
+  maxCostUsd?: number;
+  /** Optional hard Assessor/Verifier/Locator call cap for this run (defaults to ANALYSIS_COMPLIANCE_MAX_CALLS or 35). */
+  maxAssessorCalls?: number;
+  /** Set when the run hits its cost or call safety budget so remaining batches stop immediately. */
+  budgetExceeded?: string;
   /** Running count of independent verifier checks across batches in this run. */
   verifierStats?: { total: number; agreed: number; disagreed: number };
   /** Cooperative abort signal so multi-batch assessment stops promptly when cancelled. */

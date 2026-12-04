@@ -1,3 +1,4 @@
+import { registerCancellable, unregisterCancellable } from "../cancellation.js";
 import crypto from "crypto";
 import { pool } from "../../../config/database.js";
 import { decryptData } from "../../../utils/crypto.js";
@@ -40,7 +41,9 @@ export async function executeAnalysisPac(
   // Feature flag: the Mastra lead agent answers the same screen (it asks its questions in the chat, never RESUME_ASK).
   if (mastraAnalysisEnabled()) {
     const services = await analysisServices({ extract: extractText });
-    return runAnalysisTurn(services, userId, {
+    const abortSignal = registerCancellable(jobId, userId);
+    try {
+    return await runAnalysisTurn(services, userId, {
       instruction: String(payload.instruction || ""),
       ...(Array.isArray(payload.documentIds) ? { documentIds: payload.documentIds.map(String) } : {}),
       ...(payload.sessionId ? { sessionId: String(payload.sessionId) } : {}),
@@ -50,7 +53,9 @@ export async function executeAnalysisPac(
       progress: (percent, message) => updateJobProgress(jobId, userId, percent, message),
       onToken: delta => jobRegistry.broadcastToken(userId, jobId, delta),
       onStep: step => jobRegistry.broadcastTraceStep(userId, jobId, step),
+      abortSignal,
     });
+    } finally { unregisterCancellable(jobId); }
   }
   return handleCreate(jobId, userId, payload);
 }

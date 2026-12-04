@@ -1,7 +1,11 @@
+import { reusableEntries, applyReuse } from "../utils/reuse.js";
+import { confirmAboveUsd, estimateBatches } from "../utils/estimate.js";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
+import { ANALYSIS_MODELS } from "../agents/model/index.js";
 import type { ComplianceRunState } from "../context.js";
 import { cardsFor, pendingBatches, pendingFor, referenceDocuments, subjectOf, unavailableLinks } from "../context.js";
+import { estimateUsdCost } from "../utils/tokens.js";
 import type { AnalysisDocument } from "../schemas/document.js";
 import type { RequestContext } from "../utils/assess.js";
 import { ledgerEntriesFor, notCheckedEntry } from "../utils/ledger.js";
@@ -40,6 +44,22 @@ export const SPECIALIST_READ_LIMIT = 6_000;
 
 /** Batches assessed at the same time inside one assess_batches call. */
 const PARALLEL_BATCHES = 4;
+/** Scopes larger than this auto-pause for user confirmation even when confirmScope was omitted/false. */
+const AUTO_CONFIRM_MAX_ITEMS = 40;
+const AUTO_CONFIRM_MAX_BATCHES = 18;
+
+export function complianceBudgetStatus(state: ComplianceRunState): string | null {
+  if (state.budgetExceeded) return state.budgetExceeded;
+  // Generous runaway safety ceiling (normal full checks finish well below this; prevents infinite loops).
+  const maxCost = state.maxCostUsd ?? (Number(process.env.ANALYSIS_COMPLIANCE_BUDGET_USD) || 2.5);
+  const maxCalls = state.maxAssessorCalls ?? (Number(process.env.ANALYSIS_COMPLIANCE_MAX_CALLS) || 80);
+  if ((state.costUsd ?? 0) >= maxCost) {
+    state.budgetExceeded = `compliance safety cap reached ($${(state.costUsd ?? 0).toFixed(2)} / $${maxCost.toFixed(2)})`;
+  } else if (state.usage.calls >= maxCalls) {
+    state.budgetExceeded = `compliance call safety cap reached (${state.usage.calls} / ${maxCalls} calls)`;
+  }
+  return state.budgetExceeded ?? null;
+}
 
 /** The brief's entry for a document; a what-if copy uses the entry of the document it was made from. */
 function briefEntry(state: ComplianceRunState, doc: AnalysisDocument) {
@@ -76,7 +96,19 @@ export function createComplianceTools(state: ComplianceRunState) {
       const documentTypes = state.subjects.map(d => d.profile?.documentType).filter((t): t is string => !!t);
       const resolveTopic = await buildTopicResolver(state, regimeId, cards, state.run.brief.scope);
       const decision = decideScope({ regimeId, cards, proposed: rules, brief: state.run.brief, documentTypes, resolveTopic });
+      const batchCount = new Set(decision.items.map(i => i.batchKey)).size;
       state.run.scope = [...state.run.scope.filter(s => s.regimeId !== regimeId), decision];
+      // Estimate before spending: results already recorded in the session are reused (free), the rest is priced. A check
+      // above the threshold (or very large) waits for the user's go instead of being cut off by a budget halfway.
+      const reusable = await reusableEntries(state);
+      const reusableKeys = new Set(reusable.map(e => `${e.documentIds[0]}|${e.ruleId}`));
+      const toAssess = pendingBatches(state).map(b => ({ ...b, ruleIds: b.ruleIds.filter(r => b.docIds.some(d => !reusableKeys.has(`${d}|${r}`))) }))
+        .filter(b => b.ruleIds.length);
+      const estimate = estimateBatches(state, toAssess);
+      const needsConfirmation = !state.run.brief.confirmScope && !state.confirmedByUser &&
+        (estimate.usd > confirmAboveUsd() || decision.items.length > AUTO_CONFIRM_MAX_ITEMS || batchCount > AUTO_CONFIRM_MAX_BATCHES);
+      if (needsConfirmation) state.run.brief.confirmScope = true;
+      state.run.estimate = { ...estimate, needsConfirmation };
       state.run.status = state.run.brief.confirmScope ? "awaiting_scope_confirmation" : "assessing";
       state.run.updatedAt = new Date().toISOString();
       await state.store.saveRun(state.run);
@@ -93,13 +125,14 @@ export function createComplianceTools(state: ComplianceRunState) {
           `labelled like: ${sample}. Use find_rules to locate the right ones once, then call set_scope again; if they ` +
           "still cannot be found, stop and say so.", notFound: decision.unmatched };
       }
-      const batchCount = new Set(decision.items.map(i => i.batchKey)).size;
       const scopeDetailParts = [
         decision.items.length <= 4
           ? joinShort(decision.items.map(i => i.citationLabel), 4)
           : `${batchCount} assessment ${batchCount === 1 ? "group" : "groups"}`,
         decision.dropped.length ? `skipped ${decision.dropped.length} not verifiable from text alone` : null,
         decision.unmatched.length ? `${decision.unmatched.length} not found` : null,
+        reusable.length ? `${reusable.length} already checked earlier (reused)` : null,
+        estimate.modelCalls ? `about ${estimate.modelCalls} model calls, ~$${estimate.usd.toFixed(2)}` : null,
         state.run.brief.confirmScope ? "awaiting your confirmation" : null,
       ].filter((x): x is string => !!x);
       state.onTrace?.(makeTraceStep(
@@ -112,6 +145,9 @@ export function createComplianceTools(state: ComplianceRunState) {
         rules: decision.items.map(i => `${i.citationLabel}${i.focus ? " (focus)" : ""} — ${i.group}`),
         notFound: decision.unmatched, dropped: decision.dropped.map(d => `${d.citationLabel}: ${d.reason}`), notes: decision.notes,
         batches: [...new Set(decision.items.map(i => i.batchKey))],
+        estimate: { modelCalls: estimate.modelCalls, usd: estimate.usd, minutes: estimate.minutes, reusedFromEarlierChecks: reusable.length },
+        ...(needsConfirmation ? { largeScopeNote: `This check covers ${decision.items.length} provisions (${batchCount} batches): about ` +
+          `${estimate.modelCalls} model calls, ~$${estimate.usd.toFixed(2)}, ~${estimate.minutes} min. It waits for the user's go before running.` } : {}),
         ...(state.run.brief.confirmScope ? { confirmationRequired: "The user must confirm this scope. Stop now and summarise it." } : {}),
       };
     },
@@ -123,6 +159,10 @@ export function createComplianceTools(state: ComplianceRunState) {
     inputSchema: z.object({ batchKeys: z.array(z.string()).min(1).max(12) }),
     execute: async ({ batchKeys }) => {
       if (state.run.status === "awaiting_scope_confirmation") return { error: "The scope is waiting for the user's confirmation." };
+      // Results already recorded in this session for the same rule, document and side are copied, not assessed again.
+      const reusedNow = await applyReuse(state);
+      if (reusedNow) state.onTrace?.(makeTraceStep(`comp-reuse-${state.run.id}`, `Reused ${state.reused} result${state.reused === 1 ? "" : "s"} from earlier checks`,
+        "done", { stage: "compliance", detail: "Same rule, document and side: not assessed again" }));
       const pending = new Map(pendingBatches(state).map(b => [b.batchKey, b]));
       const unknown = batchKeys.filter(k => !pending.has(k));
       const todo = batchKeys.filter(k => pending.has(k));
@@ -134,9 +174,9 @@ export function createComplianceTools(state: ComplianceRunState) {
       const groups = todo.length > 1 ? [todo.slice(0, 1)] : [];
       for (let i = groups.length; i < todo.length; i += PARALLEL_BATCHES) groups.push(todo.slice(i, i + PARALLEL_BATCHES));
       for (const group of groups) {
-        if (state.abortSignal?.aborted) break;
+        if (state.abortSignal?.aborted || complianceBudgetStatus(state)) break;
         await Promise.all(group.map(async key => {
-          if (state.abortSignal?.aborted) return;
+          if (state.abortSignal?.aborted || complianceBudgetStatus(state)) return;
           const batch = pending.get(key)!;
           const citations = batch.ruleIds.map(id => citationByRuleId.get(id)).filter((c): c is string => !!c);
           const batchLabel = citations.length ? joinShort(citations, 3) : `${batch.ruleIds.length} rules`;
@@ -153,13 +193,21 @@ export function createComplianceTools(state: ComplianceRunState) {
             state.onTrace?.(makeTraceStep(stepId, `Checked ${batchLabel}`, "done", { stage: "compliance", detail }));
           } catch (error) {
             results[key] = { error: `Assessment failed: ${String(error).slice(0, 200)}. Try this batch again.` };
+            state.lastError = String((error as Error)?.message ?? error).slice(0, 200);
             state.onTrace?.(makeTraceStep(stepId, `Could not finish checking ${batchLabel}`, "warn", {
               stage: "compliance", detail: "Will retry or mark remaining rules for review",
             }));
           }
         }));
       }
-      return { results, ...(unknown.length ? { notPending: unknown } : {}), stillPending: pendingBatches(state).length };
+      const budgetNote = complianceBudgetStatus(state);
+      return {
+        results,
+        ...(unknown.length ? { notPending: unknown } : {}),
+        ...(reusedNow ? { reusedFromEarlierChecks: reusedNow } : {}),
+        ...(budgetNote ? { stoppedBecause: budgetNote } : {}),
+        stillPending: pendingBatches(state).length,
+      };
     },
   });
 
@@ -296,6 +344,7 @@ async function assessRules(state: ComplianceRunState, ruleIds: string[], options
       const { elements, usage, verified } = await assessWithReading({ call: state.assessor, cards, subject: doc, references, unavailable,
         evidence: state.evidence, request, verify: true, ...(effectiveNote ? { note: effectiveNote } : {}) });
       state.usage.calls += usage.calls; state.usage.inputTokens += usage.inputTokens; state.usage.outputTokens += usage.outputTokens;
+      state.costUsd = (state.costUsd ?? 0) + estimateUsdCost(ANALYSIS_MODELS.assessor, usage);
       if (verified > 0) {
         const stats = state.verifierStats ??= { total: 0, agreed: 0, disagreed: 0 };
         stats.total += verified;

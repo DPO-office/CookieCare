@@ -3,8 +3,9 @@ import { checkQuote } from "./quote.js";
 import type { LedgerEntry, LinkedDocument } from "../schemas/ledger.js";
 import type { ConversationMessage } from "../storage.js";
 import type { FactFinding, FactLaw, FactQuote, MarkerFacts } from "./markers.js";
-import { emptyFacts, verdictLabel } from "./markers.js";
+import { emptyFacts, VERDICT_LABEL, verdictLabel } from "./markers.js";
 import { sectionLabel } from "./render.js";
+import { estimateTokens } from "./tokens.js";
 
 /**
  * Everything the writer may present, as data: the request, the analyst's notes, and the facts with marker ids. It is
@@ -27,6 +28,8 @@ export interface PacketInput {
   links: LinkedDocument[];
   /** What the user asked for that was not done (open or blocked parts, rule sets or rules a check did not reach). */
   notDone?: string[];
+  /** Soft token budget for the rendered packet (default 28,000); condenses passing items when large runs exceed it. */
+  maxPacketTokens?: number;
 }
 
 export interface FactsPacket { text: string; facts: MarkerFacts }
@@ -49,7 +52,18 @@ function shortPlace(section: Section): string {
   return label.length <= 48 ? label : `${label.slice(0, 45).replace(/\s+\S*$/, "")}…`;
 }
 
+const DEFAULT_MAX_PACKET_TOKENS = 28_000;
+const WANTS_ALL_CLAUSES = /\b(all clauses|every clause|every rule|clause[- ]by[- ]clause|full table|including (?:met|present)|passing)\b/i;
+
 export function buildFactsPacket(input: PacketInput): FactsPacket {
+  const maxTokens = input.maxPacketTokens ?? DEFAULT_MAX_PACKET_TOKENS;
+  const full = renderFactsPacket(input, false);
+  if (estimateTokens(full.text) <= maxTokens || input.ledger.length <= 25 || WANTS_ALL_CLAUSES.test(input.userMessage))
+    return full;
+  return renderFactsPacket(input, true);
+}
+
+function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsPacket {
   const facts = emptyFacts();
   const docs = new Map(input.documents.map(d => [d.id, d]));
   const several = new Set([...input.verifiedQuotes.map(q => q.docId), ...input.ledger.flatMap(e => e.documentIds)]).size > 1;
@@ -87,6 +101,10 @@ export function buildFactsPacket(input: PacketInput): FactsPacket {
     const id = `F${facts.findings.size + 1}`;
     const f: FactFinding = { id, citation: e.citationLabel, verdict: e.verdict, source: e.ruleSource, disputed: e.status === "disputed" };
     facts.findings.set(id, f);
+    if (condensePassing && (e.verdict === "met" || e.verdict === "not_applicable") && e.status !== "disputed") {
+      findingLines.push(`${id}: ${e.citationLabel} | result: ${verdictLabel(f)} | document: ${nameOf(e.documentIds[0]!)} (condensed)`);
+      continue;
+    }
     const doc = docs.get(e.documentIds[0]!);
     const lines = [`${id}: ${e.citationLabel} | result: ${verdictLabel(f)} | source: ${SOURCE[e.ruleSource]} | document: ${nameOf(e.documentIds[0]!)}` +
       `${e.hypothetical ? " (WHAT-IF version, not the signed text)" : ""}${e.position ? ` | playbook position matched: ${e.position.replace("_", " ")}` : ""}`];
@@ -94,7 +112,7 @@ export function buildFactsPacket(input: PacketInput): FactsPacket {
     lines.push(`  why: ${withoutBlockIds(e.reasoning)}`);
     for (const el of e.elements) {
       const ids = el.quotes.map(q => addQuote(q.docId, q.text, whereOf(docs.get(q.docId) ?? doc, q.start)));
-      lines.push(`  - ${el.description}: ${el.status.replace("_", " ")}${ids.length ? ` [${ids.join(", ")}]` : ""}${el.note ? ` (${el.note})` : ""}`);
+      lines.push(`  - ${el.description}: ${VERDICT_LABEL[el.status].toLowerCase()}${ids.length ? ` [${ids.join(", ")}]` : ""}${el.note ? ` (${el.note})` : ""}`);
     }
     if (e.suggestedFix) lines.push(`  suggested fix: ${withoutBlockIds(e.suggestedFix)}`);
     if (e.conflicts.length) lines.push(`  conflicts with what the user said: ${e.conflicts.join(" ")}`);
@@ -136,8 +154,9 @@ export function buildFactsPacket(input: PacketInput): FactsPacket {
     [...facts.quotes.values()].map(q => `${q.id} (${q.where}): “${q.text}”`).join("\n"));
   if (findingLines.length) parts.push("## Recorded results (place with {{Fn}}, {{Fn|verdict}}, {{Fn|cite}} or {{Fn|source}}; most serious first)",
     findingLines.join("\n"));
+  const lawCap = condensePassing ? 1_500 : 3_000;
   if (facts.laws.size) parts.push("## Law and playbook text read (place with {{Ln}}, {{Ln|text}} or {{Ln|cite}})",
-    [...facts.laws.values()].map(l => `${l.id} (${l.citation}): “${l.text.slice(0, 3_000)}”`).join("\n"));
+    [...facts.laws.values()].map(l => `${l.id} (${l.citation}): “${l.text.slice(0, lawCap)}”`).join("\n"));
   if (limits.length) parts.push("## Limits the reader must know", limits.map(l => `- ${l}`).join("\n"));
   if (input.notDone?.length) parts.push("## Not done (the reader must be told, with the reason)", input.notDone.map(l => `- ${l}`).join("\n"));
   return { text: parts.join("\n\n"), facts };

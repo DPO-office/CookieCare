@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import JSZip from "jszip";
 import { seedDefaultSkills } from "../skills/user/defaults.js";
-import { parseSkillPackage, SkillPackageError } from "../skills/user/parse.js";
+import { expandUploadedSkillFiles, parseSkillPackage, SkillPackageError } from "../skills/user/parse.js";
 import { scanSkill } from "../skills/user/safety.js";
 import { SkillAccessError, SkillService, SkillStateError } from "../skills/user/service.js";
 import { InMemorySkillStore } from "../skills/user/store.js";
@@ -171,4 +172,25 @@ test("shipped default skills are seeded approved once, and again only when their
     assert.equal(summary.scope, "default");
     assert.equal(summary.activeVersion, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("zip skill upload unpacks folder contents, ignores OS junk, and rejects corrupt archives", async () => {
+  const zip = new JSZip();
+  zip.file("clause-review/SKILL.md", skillMd("clause-review"));
+  zip.file("clause-review/references/playbook.md", "# Playbook\nAlways check indemnity.");
+  zip.file("__MACOSX/clause-review/._SKILL.md", "junk");
+  const buffer = await zip.generateAsync({ type: "nodebuffer" });
+
+  const expanded = await expandUploadedSkillFiles([{ path: "clause-review.zip", content: buffer }]);
+  const parsed = parseSkillPackage(expanded);
+  assert.equal(parsed.name, "clause-review");
+  assert.deepEqual(parsed.files.map(f => `${f.path}:${f.role}`).sort(), [
+    "SKILL.md:instructions",
+    "references/playbook.md:reference",
+  ]);
+
+  await assert.rejects(
+    expandUploadedSkillFiles([{ path: "broken.zip", content: Buffer.from("not a zip") }]),
+    SkillPackageError,
+  );
 });

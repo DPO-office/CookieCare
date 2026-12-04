@@ -56,7 +56,7 @@ export async function fetchAnalysisHistory(
   const res = await fetch(apiUrl(`/api/analysis/history?limit=${limit}`), {
     headers: { Authorization: `Bearer ${authToken}` },
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error("Failed to load analysis history");
   const data = await res.json();
   return data.history ?? [];
 }

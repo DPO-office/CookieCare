@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { config } from "../config/index.js";
-import { pool, isDatabaseQuotaError } from "../config/database.js";
+import { pool, isDatabaseQuotaError, withDbRetry } from "../config/database.js";
 import { PoolClient } from "pg";
 
 interface JwtPayload {
@@ -93,9 +93,12 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     let user = getCachedUser(decoded.id);
 
     if (!user) {
-      const { rows } = await pool.query(
-        "SELECT id, email, name, status, role FROM users WHERE id = $1",
-        [decoded.id]
+      const { rows } = await withDbRetry(
+        () =>
+          pool.query("SELECT id, email, name, status, role FROM users WHERE id = $1", [
+            decoded.id,
+          ]),
+        { label: "auth.user" }
       );
 
       if (rows.length === 0) {

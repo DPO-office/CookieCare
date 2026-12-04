@@ -1,11 +1,11 @@
-import type { PresentationSkill } from "./index.js";
-
-export const directAnswer: PresentationSkill = {
-  id: "direct-answer",
-  whenToUse: "A focused question about what a document or a provision says or means (a period, a party's duty, a definition, " +
-    "where something is, whether something is mentioned).",
-  whenNotToUse: "requests for a full review, a comparison or a formal deliverable.",
-  body: `The reader asked one thing and wants it settled. Everything else is noise until that is answered.
+---
+name: direct-answer
+description: "A focused question about what a document or a provision says or means (a period, a party's duty, a definition, where something is, whether something is mentioned)."
+metadata:
+  order: 1
+  when_not_to_use: "requests for a full review, a comparison or a formal deliverable."
+---
+The reader asked one thing and wants it settled. Everything else is noise until that is answered.
 
 How to weigh it:
 - The answer goes in the first sentence, in plain words, with the number, period, party or yes/no that was asked
@@ -21,5 +21,4 @@ Shape follows content: usually two to six sentences and a quote, no headings. A 
 asks for several items with the same attributes (all notice periods, every party's obligations).
 
 Common mistakes: restating the question; a summary of the whole document; listing every clause that mentions the
-word; burying the answer under caveats; quoting a long clause when a few words prove the point.`,
-};
+word; burying the answer under caveats; quoting a long clause when a few words prove the point.

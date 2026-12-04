@@ -7,7 +7,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { pool } from "../../../config/database.js";
-import { ANALYSIS_MODELS, doAgentModel, doAssessorCall } from "../agents/model/index.js";
+import { ANALYSIS_MODELS, doAgentModel, doAssessorCall, doFastCall, priceFor } from "../agents/model/index.js";
 import { KbRuleCatalog } from "../catalog.js";
 import { runLeadAgent } from "../lead/run-lead-agent.js";
 import { InMemoryAnalysisStore } from "../storage.js";
@@ -23,23 +23,33 @@ if (!docPath || !asks.length) throw new Error("--doc <pdf> and at least one --as
 const budget = Number(arg("--budget") ?? 0.6);
 const label = arg("--label") ?? "live";
 
-const PRICE = { input: 1.40, output: 4.40 };
-const usd = (i: number, o: number) => (i * PRICE.input + o * PRICE.output) / 1e6;
+const usd = (modelId: string, i: number, o: number) => {
+  const p = priceFor(modelId);
+  return (i * p.input + o * p.output) / 1e6;
+};
+const MODEL_BY_AGENT: Record<string, string> = {
+  lead: ANALYSIS_MODELS.lead,
+  compliance: ANALYSIS_MODELS.specialist,
+  skill: ANALYSIS_MODELS.skill,
+  writer: ANALYSIS_MODELS.writer,
+  compactor: ANALYSIS_MODELS.fast,
+};
 const RESERVE = 0.04;
 let spent = 0;
 /** Input tokens the provider reported as served from its prompt cache (still billed above at the full price). */
 let inputTotal = 0, cachedTotal = 0;
 const cachedNote = (c?: number) => c ? `  cached ${c}` : "";
 const stop = new AbortController();
-const realCall = doAssessorCall();
-const assessor: ModelCall = async input => {
+const wrapCall = (role: string, modelId: string, real: ModelCall): ModelCall => async input => {
   if (spent + RESERVE >= budget) throw new Error(`Budget $${budget} reached`);
-  const out = await realCall(input);
-  spent += usd(out.inputTokens, out.outputTokens);
+  const out = await real(input);
+  spent += usd(modelId, out.inputTokens, out.outputTokens);
   inputTotal += out.inputTokens; cachedTotal += out.cachedInputTokens ?? 0;
-  console.log(`    model call in ${out.inputTokens} out ${out.outputTokens}${cachedNote(out.cachedInputTokens)}  total $${spent.toFixed(3)}`);
+  console.log(`    ${role.padEnd(10)} (${modelId}) in ${out.inputTokens} out ${out.outputTokens}${cachedNote(out.cachedInputTokens)}  total $${spent.toFixed(3)}`);
   return out;
 };
+const assessor = wrapCall("assessor", ANALYSIS_MODELS.assessor, doAssessorCall());
+const profiler = wrapCall("profiler", ANALYSIS_MODELS.fast, doFastCall());
 
 const extractorPath = "../../../utils/extractText.js";
 const { extractText } = await import(extractorPath) as { extractText: (b: Buffer, m: string) => Promise<{ text: string; pageBreaks?: number[]; links?: { url: string; page: number; anchorText: string }[] }> };
@@ -60,12 +70,16 @@ for (const ask of asks) {
   const started = Date.now();
   const before = spent;
   try {
-    const result = await runLeadAgent({ store, catalog, assessor, leadModel: doAgentModel(), specialistModel: doAgentModel(),
+    const result = await runLeadAgent({ store, catalog, assessor, profiler,
+      leadModel: doAgentModel(ANALYSIS_MODELS.lead),
+      specialistModel: doAgentModel(ANALYSIS_MODELS.specialist),
+      skillModel: doAgentModel(ANALYSIS_MODELS.skill),
       writerModel: doAgentModel(ANALYSIS_MODELS.writer), abortSignal: stop.signal,
       onAgentStep: u => {
-        spent += usd(u.inputTokens, u.outputTokens);
+        const modelId = MODEL_BY_AGENT[u.agent ?? ""] ?? ANALYSIS_MODELS.lead;
+        spent += usd(modelId, u.inputTokens, u.outputTokens);
         inputTotal += u.inputTokens; cachedTotal += u.cachedInputTokens ?? 0;
-        console.log(`    ${(u.agent ?? "agent").padEnd(10)} in ${String(u.inputTokens).padStart(6)} out ${String(u.outputTokens).padStart(5)}${cachedNote(u.cachedInputTokens)}  ` +
+        console.log(`    ${(u.agent ?? "agent").padEnd(10)} (${modelId}) in ${String(u.inputTokens).padStart(6)} out ${String(u.outputTokens).padStart(5)}${cachedNote(u.cachedInputTokens)}  ` +
           `${(u.tools ?? []).join(",") || "(text)"}  total $${spent.toFixed(3)}`);
         if (spent + RESERVE >= budget) { console.log("  Budget reached: stopping."); stop.abort(); }
       } }, { actorId: actor, sessionId, message: ask });

@@ -103,4 +103,85 @@ test("a run uses the skill's rulebook as the playbook; the audit trail uses the 
   assert.ok(!result.text.includes("references/"), "no skill file names reach the reader");
   const meta = (await store.listMessages(sessionId, 5)).at(-1)!.meta!;
   assert.equal(meta.auditTrail?.entries.length, 1, "the audit trail is kept with the answer");
+  assert.equal(meta.auditTrail?.summary.totalFindings, 1);
+  assert.equal(meta.auditTrail?.summary.totalChanges, 0);
+  assert.equal(meta.auditTrail?.entries[0]!.escalationRequired, false);
+});
+
+test("multi-file custom skills let the writer load reporting references, pass full redlines with exact counts, and reconcile unlinked changes in auditTrail", async () => {
+  const service = new SkillService(new InMemorySkillStore());
+  const me = { userId: "alice", isAdmin: false };
+  const { version } = await service.upload(me, [
+    {
+      path: "full-review/SKILL.md",
+      content: "---\nname: full-review\ndescription: Reviews and redlines an agreement.\n---\n# Output\nFollow references/reporting-schema.md and references/checklists.md.\n",
+    },
+    { path: "full-review/references/reporting-schema.md", content: "# Schema\nInclude required JSON fields.\n" },
+    { path: "full-review/references/checklists.md", content: "# Checklists\nInclude action checklist.\n" },
+  ]);
+  await service.approve(me, version.skillId, 1);
+  const loaded = await service.forRun(me, version.skillId);
+  const store = new InMemoryAnalysisStore();
+  const sessionId = await store.createSession("alice");
+  await store.saveDocument(buildDocument({
+    id: "d1",
+    sessionId,
+    name: "contract.pdf",
+    order: 1,
+    text: "1. Term\n1.1 Either party may end this agreement on 30 days' notice.\n",
+  }));
+  const longInsert = "on 60 days' prior written notice delivered to the other party's legal department, " +
+    "provided that any accrued payment obligations and confidentiality commitments continue in effect " +
+    "following termination, and neither party waives any remedies available at law or in equity for " +
+    "material breach occurring prior to the effective date of termination (verified tail wording)";
+  assert.ok(longInsert.length > 320, "exceeds the old 300-char truncation cap");
+
+  const assessor: ModelCall = async () => ({
+    inputTokens: 1,
+    outputTokens: 1,
+    text: JSON.stringify({
+      documentType: "agreement",
+      title: null,
+      summary: "An agreement.",
+      parties: [],
+      governingLaw: null,
+      regimeSignals: [],
+      activities: [],
+      externalReferences: [],
+      language: "en",
+      isPlaybook: false,
+    }),
+  });
+  const writerSeen: string[] = [];
+  const result = await runLeadAgent({
+    store,
+    catalog: new InMemoryRuleCatalog([], {}),
+    assessor,
+    leadModel: scriptedModel([
+      () => toolStep([{ name: "run_skill", args: { task: "Review and mark up." } }]),
+      () => textStep("Drafted 1 change to clause 1.1."),
+    ], []) as never,
+    skillModel: scriptedModel([
+      () => toolStep([{ name: "propose_redline", args: { docId: "d1", clauseRef: "1.1", deleteText: "on 30 days' notice", insertText: longInsert, reason: "Extend termination notice window" } }]),
+      () => textStep("Done: 1 change proposed."),
+    ], []) as never,
+    specialistModel: scriptedModel([], []) as never,
+    writerModel: scriptedModel([
+      () => toolStep([{ name: "load_skill", args: { id: "picked-skill-full-review" } }]),
+      () => toolStep([{ name: "load_skill", args: { id: "full-review/reporting-schema.md" } }]),
+      () => toolStep([{ name: "load_skill", args: { id: "full-review/checklists.md" } }]),
+      () => textStep("Final report following schema and checklists (1 proposed change)."),
+    ], writerSeen) as never,
+  }, { actorId: "alice", sessionId, message: "Review this agreement.", skill: loaded });
+
+  assert.deepEqual(result.writer?.skills, [
+    "picked-skill-full-review",
+    "full-review/reporting-schema.md",
+    "full-review/checklists.md",
+  ], "writer loads main skill plus multiple reporting references without hitting the 2-load cap");
+  assert.ok(writerSeen[0]!.includes("EXACT COUNT: 1 proposed change"), "writer receives exact redline count");
+  assert.ok(writerSeen[0]!.includes("verified tail wording"), "long insertText is not truncated at 300 chars");
+  assert.equal(result.auditTrail?.summary.totalChanges, 1);
+  assert.equal(result.auditTrail?.unlinkedChanges.length, 1, "drafting-only changes are reconciled in auditTrail");
+  assert.equal(result.auditTrail?.unlinkedChanges[0]!.clause, "1.1");
 });

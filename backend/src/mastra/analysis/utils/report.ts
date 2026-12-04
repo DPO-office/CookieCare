@@ -1,5 +1,6 @@
 import type { AnalysisDocument } from "../schemas/document.js";
 import type { LedgerEntry } from "../schemas/ledger.js";
+import { VERDICT_LABEL } from "./markers.js";
 
 /**
  * The report writer, in code: recorded results rendered as text, so the facts in a report (verdicts, quotes, sources,
@@ -11,6 +12,7 @@ export type ReportMode = "full" | "gaps" | "summary";
 const SOURCE: Record<LedgerEntry["ruleSource"], string> = { law: "law (knowledge base)", playbook: "company playbook",
   custom: "requirement from the request", unverified_law: "UNVERIFIED: law not in the knowledge base" };
 const ORDER = ["not_met", "partial", "needs_review", "met", "not_applicable"] as const;
+const label = (verdict: LedgerEntry["verdict"]): string => VERDICT_LABEL[verdict].toLowerCase();
 
 export function renderReport(entries: LedgerEntry[], documents: AnalysisDocument[], mode: ReportMode = "full"): string {
   const name = (id: string) => documents.find(d => d.id === id)?.name ?? id;
@@ -21,7 +23,7 @@ export function renderReport(entries: LedgerEntry[], documents: AnalysisDocument
   const shown = (mode === "gaps" ? entries.filter(e => e.verdict !== "met" && e.verdict !== "not_applicable") : entries)
     .slice().sort((a, b) => ORDER.indexOf(a.verdict as never) - ORDER.indexOf(b.verdict as never));
   const counts = ORDER.map(v => [v, entries.filter(e => e.verdict === v).length] as const).filter(([, n]) => n);
-  const lines = [`Results: ${counts.map(([v, n]) => `${n} ${v.replace("_", " ")}`).join(", ") || "none recorded"}.`];
+  const lines = [`Results: ${counts.map(([v, n]) => `${n} ${label(v)}`).join(", ") || "none recorded"}.`];
   const docs = [...new Set(entries.map(e => e.documentIds[0]!))];
   if (docs.length) lines.push(`Documents checked: ${docs.map(name).join("; ")}.`);
   const fetched = [...new Set(entries.flatMap(e => e.externalDependencies))];
@@ -29,16 +31,16 @@ export function renderReport(entries: LedgerEntry[], documents: AnalysisDocument
   if (entries.some(e => e.hypothetical)) lines.push("Some results are for a what-if version of a document, not the signed text.");
   if (mode === "summary") {
     for (const e of shown.filter(x => x.verdict !== "met" && x.verdict !== "not_applicable"))
-      lines.push(`- ${e.citationLabel} (${SOURCE[e.ruleSource]}), ${name(e.documentIds[0]!)}: ${e.verdict.replace("_", " ")}`);
+      lines.push(`- ${e.citationLabel} (${SOURCE[e.ruleSource]}), ${name(e.documentIds[0]!)}: ${label(e.verdict)}`);
     return lines.join("\n");
   }
   for (const e of shown) {
-    lines.push("", `## ${e.citationLabel}: ${e.verdict.replace("_", " ")}${e.position ? ` (playbook position: ${e.position.replace("_", " ")})` : ""}`,
+    lines.push("", `## ${e.citationLabel}: ${label(e.verdict)}${e.position ? ` (playbook position: ${e.position.replace("_", " ")})` : ""}`,
       `Document: ${name(e.documentIds[0]!)}${e.hypothetical ? " (what-if version)" : ""}. Source: ${SOURCE[e.ruleSource]}.` +
-      `${e.status === "disputed" ? " A second check disagreed: needs review." : ""}`);
+      `${e.status === "disputed" ? " A second check disagreed: requires review." : ""}`);
     if (e.perspective) lines.push(`Read from the side of: ${e.perspective}.`);
     for (const el of e.elements) {
-      lines.push(`- ${el.description}: ${el.status.replace("_", " ")}`);
+      lines.push(`- ${el.description}: ${label(el.status)}`);
       for (const q of el.quotes) {
         const p = page(q.docId, q.start);
         lines.push(`  > "${q.text}" (${name(q.docId)}${p ? `, p. ${p}` : ""})`);

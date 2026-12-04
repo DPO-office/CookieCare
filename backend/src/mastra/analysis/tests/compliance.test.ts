@@ -135,17 +135,44 @@ test("specialist: scopes, assesses, records verdicts in the ledger; the end chec
   assert.equal((await store.listLedger(sessionId)).length, result.ledger.length, "the ledger is persisted");
 });
 
-test("specialist: rules left unchecked when steps run out are recorded as needs_review, never dropped", async () => {
+test("specialist: batches the agent leaves are assessed by code; a stopped check records what is left, never drops it", async () => {
   const { store, sessionId, catalog, assessor } = await setup();
-  const model = scriptedModel([
+  const scopeOnly = () => scriptedModel([
     () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [{ citation: "Article 28(3)(a)", reason: "x" }] } }]),
     () => textStep("Stopping."), () => textStep("Stopping."), () => textStep("Stopping."), () => textStep("Stopping."),
   ], []);
-  const result = await runComplianceCheck({ store, catalog, assessor, specialistModel: model as never, maxNudges: 1 },
+  // The agent scoped and stopped: assessing needs no agent turn, so code does it (step 3 of the check).
+  const finished = await runComplianceCheck({ store, catalog, assessor, specialistModel: scopeOnly() as never, maxNudges: 1 },
     { actorId: "alice", sessionId, brief: brief() });
-  assert.equal(result.run.status, "incomplete");
-  assert.deepEqual(result.ledger.map(e => [e.citationLabel, e.verdict]), [["Article 28(3)(a)", "needs_review"]]);
-  assert.match(result.ledger[0]!.reasoning, /Not checked/);
+  assert.equal(finished.run.status, "complete");
+  assert.notEqual(finished.ledger[0]!.verdict, "needs_review");
+
+  // Stopped by the user: what is left is recorded as not checked and the run is closed as incomplete.
+  const { store: s2, sessionId: id2, catalog: c2, assessor: a2 } = await setup();
+  const stop = new AbortController();
+  const aborting = scriptedModel([
+    () => { stop.abort(); return toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [{ citation: "Article 28(3)(a)", reason: "x" }] } }]); },
+    () => textStep("Stopping."),
+  ], []);
+  const stopped = await runComplianceCheck({ store: s2, catalog: c2, assessor: a2, specialistModel: aborting as never, abortSignal: stop.signal },
+    { actorId: "alice", sessionId: id2, brief: brief() });
+  assert.notEqual(stopped.run.status, "assessing", "a stopped run is always closed");
+  assert.ok(stopped.ledger.every(e => e.verdict === "needs_review"), "nothing is judged after the stop");
+});
+
+test("specialist: an error during the check closes the run as incomplete with the reason (never left 'assessing')", async () => {
+  const { store, sessionId, catalog } = await setup();
+  const failing: ModelCall = async () => { throw new Error("HTTP 429 tokens_per_day"); };
+  const model = scriptedModel([
+    () => toolStep([{ name: "set_scope", args: { regimeId: REGIME, rules: [{ citation: "Article 28(3)(a)", reason: "x" }] } }]),
+    () => textStep("Done."),
+  ], []);
+  const result = await runComplianceCheck({ store, catalog, assessor: failing, specialistModel: model as never },
+    { actorId: "alice", sessionId, brief: brief() });
+  const saved = await store.getRun(sessionId, result.run.id);
+  assert.notEqual(saved!.status, "assessing");
+  assert.equal(saved!.status, "incomplete");
+  assert.match(saved!.stopReason ?? "", /error: .*429/);
 });
 
 test("specialist: with scope confirmation it stops for the user, then continues on confirm", async () => {

@@ -1,10 +1,10 @@
-import type { PresentationSkill } from "./index.js";
-
-export const comparison: PresentationSkill = {
-  id: "comparison",
-  whenToUse: "Comparing two or more documents, versions, clauses, positions or options (what changed, which is better, how " +
-    "they differ, does one match the other).",
-  body: `The reader wants to see the differences that matter and which side they favour, without reading both texts.
+---
+name: comparison
+description: "Comparing two or more documents, versions, clauses, positions or options (what changed, which is better, how they differ, does one match the other)."
+metadata:
+  order: 4
+---
+The reader wants to see the differences that matter and which side they favour, without reading both texts.
 
 How to weigh it:
 - Choose the points of comparison from the question and the content, not from a standard list. If the user asked
@@ -21,5 +21,4 @@ put short exact wording in the cells and the meaning in its own column. A single
 with what the reader should do about the differences only if they asked or it is obvious.
 
 Common mistakes: comparing everything; tables with long pasted clauses in every cell; "both have pros and cons";
-missing deleted text.`,
-};
+missing deleted text.
