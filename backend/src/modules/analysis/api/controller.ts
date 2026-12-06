@@ -1,9 +1,9 @@
 import { Request, Response } from "express";
 import { addJobToQueue } from "../../../services/jobQueue.js";
-import { AnalysisRequestSchema, ResumeAskRequestSchema } from "./schema.js";
+import { AnalysisRequestSchema, AnalysisSettingsSchema, ResumeAskRequestSchema } from "./schema.js";
 import { withTransaction } from "../../../utils/dbUtils.js";
 import type { AnalysisState } from "../models/analysis-state.js";
-import { analysisSessionSnapshot } from "../../../mastra/analysis/app/analysis-turn.js";
+import { analysisSessionSnapshot, analysisSourcePassage } from "../../../mastra/analysis/app/analysis-turn.js";
 import { analysisServices } from "../../../mastra/analysis/app/services.js";
 import { applyRedlines, renderDocx, renderHtml, renderMarkdown } from "../../../mastra/analysis/utils/redline.js";
 
@@ -47,6 +47,53 @@ export const resumeAskController = async (req: Request, res: Response): Promise<
     res.status(202).json({ success: true, job_id: job.id });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+};
+
+export const updateSessionSettingsController = async (req: Request, res: Response): Promise<void> => {
+  const patch = AnalysisSettingsSchema.safeParse(req.body);
+  if (!patch.success || !Object.keys(patch.data).length) {
+    res.status(400).json({ error: "Provide at least one valid review setting." });
+    return;
+  }
+  try {
+    const sessionId = String(req.params.sessionId);
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) {
+      res.status(404).json({ error: "No analysis session found" });
+      return;
+    }
+    const playbookId = patch.data.playbookDocId;
+    if (playbookId && !(await store.getDocument(sessionId, playbookId))) {
+      res.status(400).json({ error: "The playbook must be a document in this analysis session." });
+      return;
+    }
+    const settings = await store.saveSessionSettings(sessionId, { ...patch.data, setBy: "user", updatedAt: new Date().toISOString() });
+    res.json({ settings });
+  } catch {
+    res.status(500).json({ error: "Could not save review settings." });
+  }
+};
+
+export const getSourceTextController = async (req: Request, res: Response): Promise<void> => {
+  const start = Number(req.query.start);
+  const end = Number(req.query.end);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end - start > 25_000) {
+    res.status(400).json({ error: "Invalid source range." });
+    return;
+  }
+  try {
+    const sessionId = String(req.params.sessionId);
+    const { store } = await analysisServices();
+    const passage = await analysisSourcePassage(store, req.user!.id, sessionId, String(req.params.docId), start, end);
+    if (!passage) {
+      res.status(404).json({ error: "Source passage is unavailable." });
+      return;
+    }
+    res.set("Cache-Control", "private, no-store");
+    res.json(passage);
+  } catch {
+    res.status(500).json({ error: "Could not load the source passage." });
   }
 };
 
@@ -126,6 +173,7 @@ export const getHistoryController = async (req: Request, res: Response): Promise
            j.status,
            j.created_at,
            left(split_part(j.payload->>'instruction', chr(10), 1), 120) AS instruction,
+           j.result->>'title'                  AS title,
            j.result->>'sessionId'              AS session_id
          FROM jobs j
          WHERE j.user_id = current_setting('app.current_user_id', true)
@@ -140,34 +188,43 @@ export const getHistoryController = async (req: Request, res: Response): Promise
     });
 
     // Collapse multi-turn follow-up jobs of the same session into one conversation entry
-    // (keeping the latest timestamp/output, and the opening prompt as the title).
+    // (keeping the latest timestamp/status, and preferring the AI-generated title from the opening turn).
     const grouped = new Map<string, {
       jobId: string;
       sessionId: string | null;
       title: string;
+      hasGeneratedTitle: boolean;
       status: string;
       createdAt: any;
     }>();
     for (const row of rows as any[]) {
       const key = row.session_id ? String(row.session_id) : String(row.job_id);
-      const title = row.instruction
+      const generatedTitle = typeof row.title === "string" ? row.title.trim().slice(0, 120) : "";
+      const fallbackTitle = row.instruction
         ? String(row.instruction).replace(/\n[\s\S]*/g, "").slice(0, 120).trim()
         : "Untitled analysis";
+      const title = generatedTitle || fallbackTitle;
       const existing = grouped.get(key);
       if (!existing) {
         grouped.set(key, {
           jobId: row.job_id,
           sessionId: row.session_id ?? null,
           title,
+          hasGeneratedTitle: Boolean(generatedTitle),
           status: row.status,
           createdAt: row.created_at,
         });
-      } else if (title && title !== "Untitled analysis") {
+      } else if (generatedTitle) {
+        existing.title = generatedTitle;
+        existing.hasGeneratedTitle = true;
+      } else if (!existing.hasGeneratedTitle && fallbackTitle && fallbackTitle !== "Untitled analysis") {
         // Older rows arrive later (ORDER BY created_at DESC), so updating title preserves the opening prompt.
-        existing.title = title;
+        existing.title = fallbackTitle;
       }
     }
-    const history = [...grouped.values()].slice(0, limit);
+    const history = [...grouped.values()]
+      .slice(0, limit)
+      .map(({ hasGeneratedTitle: _ignored, ...item }) => item);
 
     res.json({ success: true, history });
   } catch (err: any) {

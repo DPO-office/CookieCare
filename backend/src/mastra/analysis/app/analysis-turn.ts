@@ -5,9 +5,10 @@ import type { LeadResult } from "../lead/run-lead-agent.js";
 import type { LedgerEntry } from "../schemas/ledger.js";
 import type { RedlineDelivery, TraceMeta, TraceStep } from "../schemas/trace.js";
 import { makeTraceStep, upsertTraceStep } from "../schemas/trace.js";
-import type { AnalysisStore } from "../storage.js";
+import type { AnalysisStore, SessionSettings } from "../storage.js";
 import type { ModelCall } from "../utils/assess.js";
 import { buildDocument } from "../utils/build-document.js";
+import { analysisIntake } from "../utils/intake.js";
 import type { LoadedSkill } from "../specialists/skill/run-skill.js";
 
 /**
@@ -22,6 +23,7 @@ export interface AnalysisTurnRequest {
   documentIds?: string[];
   sessionId?: string;
   documentRoles?: Record<string, "target" | "reference">;
+  settings?: Pick<SessionSettings, "ourSide" | "ourRole" | "country" | "strictness" | "playbookDocId">;
   /** A skill the user picked; the skill runner (S1) uses its approved version. */
   skillId?: string;
 }
@@ -68,6 +70,8 @@ export interface AnalysisTurnResult {
   status: "completed";
   engine: "mastra";
   sessionId: string;
+  /** Short AI-generated title for a new session (shown in history & report header). */
+  title?: string;
   renderedOutput: string;
   findings: { findingId: string; kind: string; category: string; status: string; claim: string;
     evidence: { quotedText: string }[] }[];
@@ -82,6 +86,11 @@ export interface AnalysisTurnResult {
   redlines?: RedlineDelivery[];
   skill?: TraceMeta["skill"];
   auditTrail?: TraceMeta["auditTrail"];
+  /** What the answer rests on, built by code (shown above the answer). */
+  coverage?: TraceMeta["coverage"];
+  citations?: TraceMeta["citations"];
+  intake: ReturnType<typeof analysisIntake>;
+  settings: SessionSettings;
 }
 
 export interface AnalysisTurnHooks {
@@ -103,7 +112,52 @@ const TOOL_PROGRESS: Record<string, string> = {
   ledger_report: "Writing the report…", create_hypothetical: "Preparing the what-if version…", add_text_document: "Adding the pasted text…",
   run_compliance_check: "Running the compliance check (this can take a few minutes)…",
   continue_compliance_check: "Continuing the compliance check…",
+  run_review: "Reviewing the document against a standard (this can take a few minutes)…",
+  propose_redline: "Drafting a suggested change…",
 };
+
+const TITLE_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: { title: { type: "string" } },
+  required: ["title"],
+  additionalProperties: false,
+};
+
+async function generateSessionTitle(
+  call: ModelCall,
+  instruction: string,
+  docNames: string[],
+  skillName: string | null
+): Promise<string | undefined> {
+  const trimmed = instruction.trim();
+  if (!trimmed) return undefined;
+  const parts = [
+    `User prompt: ${trimmed.slice(0, 500)}`,
+    docNames.length ? `Attached documents: ${docNames.slice(0, 5).join(", ")}` : null,
+    skillName ? `Selected skill: ${skillName}` : null,
+  ].filter(Boolean);
+  try {
+    const res = await call({
+      system:
+        "Generate a crisp 3 to 5 word topic title describing the legal domain or task of this chat session. " +
+        "Never copy or repeat the user's raw sentence or greeting. " +
+        "Return plain text only — no quotes, no markdown, no question marks, no trailing period. " +
+        "Examples: 'Broadcore MSA Redline Review', 'GDPR Article 28 DPA Audit', 'Available LORA Capabilities', 'NDA Confidentiality Review'.",
+      prompt: parts.join("\n"),
+      schema: TITLE_SCHEMA,
+    });
+    const parsed = JSON.parse(res.text) as { title?: unknown };
+    const clean = String(parsed.title ?? "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/^["'`\s#*-]+|["'`\s.?!]+$/g, "")
+      .trim()
+      .slice(0, 80);
+    return clean || undefined;
+  } catch (err) {
+    console.warn("[analysis] session title generation failed:", (err as Error)?.message ?? err);
+    return undefined;
+  }
+}
 
 export async function runAnalysisTurn(services: AnalysisTurnServices, userId: string, request: AnalysisTurnRequest,
   hooks: AnalysisTurnHooks = {}): Promise<AnalysisTurnResult> {
@@ -117,11 +171,12 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     hooks.onStep?.(step);
   };
   // A session id from the old engine, or one that is not this user's, starts a new conversation.
-  const sessionId = request.sessionId && await store.sessionOwner(request.sessionId) === userId
-    ? request.sessionId : await store.createSession(userId);
+  const isExistingSession = Boolean(request.sessionId && await store.sessionOwner(request.sessionId) === userId);
+  const sessionId = isExistingSession ? request.sessionId! : await store.createSession(userId);
 
   const existing = await store.listDocuments(sessionId);
   const known = new Set(existing.map(d => d.id));
+  const names = new Map(existing.map(d => [d.id, d.name]));
   const newFileIds = (request.documentIds ?? []).filter(id => !known.has(id));
   let order = existing.length;
   if (newFileIds.length) {
@@ -139,8 +194,10 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
       const extracted = file.buffer && file.mimeType ? await services.extract(file.buffer, file.mimeType) : { text: file.text ?? "" };
       const doc = buildDocument({ id: fileId, sessionId, name: file.title || fileId, order: ++order, text: extracted.text,
         ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}) });
+      doc.sourceMimeType = file.mimeType;
       await store.saveDocument(doc);
       known.add(fileId);
+      names.set(fileId, doc.name);
       loaded.push({ name: doc.name, pages: doc.pageBreaks.length, links: (doc.links ?? []).length, warnings: doc.warnings });
     }
     const totalPages = loaded.reduce((n, d) => n + d.pages, 0);
@@ -159,8 +216,14 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     ));
   }
 
-  const names = new Map((await store.listDocuments(sessionId)).map(d => [d.id, d.name]));
-  const notes = Object.entries(request.documentRoles ?? {}).filter(([id, role]) => role === "reference" && names.has(id))
+  const referenceIds = Object.entries(request.documentRoles ?? {}).filter(([id, role]) => role === "reference" && names.has(id));
+  const settings = request.settings ?? {};
+  const playbook = settings.playbookDocId;
+  if (playbook && !names.has(playbook)) throw new Error("The playbook must be a document in this analysis session.");
+  if (Object.keys(settings).length || playbook !== undefined) {
+    await store.saveSessionSettings(sessionId, { ...settings, playbookDocId: playbook, setBy: "user", updatedAt: new Date().toISOString() });
+  }
+  const notes = referenceIds
     .map(([id]) => `${id} (${names.get(id)}) was marked by the user as a reference document (such as their playbook or template), ` +
       "not a document to check.");
   // A skill the user picked: only its approved version runs. If it cannot be used, the user is told why.
@@ -175,31 +238,40 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
 
   await progress(30, "Thinking…");
   let lastMessage = "";
-  const result = await runLeadAgent({ store, catalog: services.catalog, leadModel: services.leadModel,
-    specialistModel: services.specialistModel, assessor: services.assessor,
-    ...(services.skillModel ? { skillModel: services.skillModel } : {}),
-    ...(services.profiler ? { profiler: services.profiler } : {}),
-    ...(services.compactor ? { compactor: services.compactor } : {}),
-    startedAt,
-    initialTraceSteps: preSteps,
-    ...(hooks.onStep ? { onTrace: hooks.onStep } : {}),
-    onTool: tool => {
-      const message = TOOL_PROGRESS[tool];
-      if (message && message !== lastMessage) { lastMessage = message; void progress(50, message); }
-    },
-    ...(services.writerModel ? { writerModel: services.writerModel, onWriting: () => { void progress(85, "Writing the report…"); } } : {}),
-    ...(services.saveWorkingCopy ? { saveWorkingCopy: services.saveWorkingCopy } : {}),
-    ...(hooks.onToken ? { onToken: hooks.onToken } : {}),
-    ...(abortSignal ? { abortSignal } : {}) },
-  { actorId: userId, sessionId, message: request.instruction, notes, ...(skill ? { skill } : {}) });
+  const titleCaller = !isExistingSession ? (services.compactor ?? services.profiler) : undefined;
+  const titlePromise = titleCaller
+    ? generateSessionTitle(titleCaller, request.instruction, [...names.values()], skill?.root.name ?? null)
+    : Promise.resolve(undefined);
+  const [result, generatedTitle] = await Promise.all([
+    runLeadAgent({ store, catalog: services.catalog, leadModel: services.leadModel,
+      specialistModel: services.specialistModel, assessor: services.assessor,
+      ...(services.skillModel ? { skillModel: services.skillModel } : {}),
+      ...(services.profiler ? { profiler: services.profiler } : {}),
+      ...(services.compactor ? { compactor: services.compactor } : {}),
+      startedAt,
+      initialTraceSteps: preSteps,
+      ...(hooks.onStep ? { onTrace: hooks.onStep } : {}),
+      onTool: tool => {
+        const message = TOOL_PROGRESS[tool];
+        if (message && message !== lastMessage) { lastMessage = message; void progress(50, message); }
+      },
+      ...(services.writerModel ? { writerModel: services.writerModel, onWriting: () => { void progress(85, "Writing the report…"); } } : {}),
+      ...(services.saveWorkingCopy ? { saveWorkingCopy: services.saveWorkingCopy } : {}),
+      ...(hooks.onToken ? { onToken: hooks.onToken } : {}),
+      ...(abortSignal ? { abortSignal } : {}) },
+    { actorId: userId, sessionId, message: request.instruction, notes, ...(skill ? { skill } : {}) }),
+    titlePromise,
+  ]);
 
   const entries = result.runIds.length
     ? (await store.listLedger(sessionId)).filter(e => result.runIds.includes(e.runId)) : [];
-  return { status: "completed", engine: "mastra", sessionId, renderedOutput: result.text, findings: entries.map(toFinding),
+  return { status: "completed", engine: "mastra", sessionId, ...(generatedTitle ? { title: generatedTitle } : {}),
+    renderedOutput: result.text, findings: entries.map(toFinding),
     toolsCalled: result.toolsCalled, runIds: result.runIds, check: result.check, writer: result.writer,
     ...(result.redlines ? { redlines: result.redlines } : {}), ...(result.skill ? { skill: result.skill } : {}),
     ...(result.auditTrail ? { auditTrail: result.auditTrail } : {}),
-    traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary };
+    traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary, coverage: result.coverage,
+    citations: result.citations, intake: result.intake, settings: await store.getSessionSettings(sessionId) };
 }
 
 function toFinding(e: LedgerEntry): AnalysisTurnResult["findings"][number] {
@@ -211,11 +283,14 @@ function toFinding(e: LedgerEntry): AnalysisTurnResult["findings"][number] {
 export async function analysisSessionSnapshot(store: AnalysisStore, userId: string, sessionId: string) {
   if (await store.sessionOwner(sessionId) !== userId) return null;
   const messages = await store.listMessages(sessionId, 200);
+  const documents = await (store.listIntakeInputs?.(sessionId) ?? store.listDocuments(sessionId));
   const last = [...messages].reverse().find(m => m.role === "assistant");
   return {
     success: true,
     sessionId,
     findings: [],
+    intake: analysisIntake(documents),
+    settings: await store.getSessionSettings(sessionId),
     renderedOutput: last?.text ?? "",
     conversation: {
       turns: messages.map(m => ({
@@ -227,8 +302,23 @@ export async function analysisSessionSnapshot(store: AnalysisStore, userId: stri
           traceSummary: m.meta.traceSummary,
           ...(m.meta.redlines ? { redlines: m.meta.redlines } : {}),
           ...(m.meta.auditTrail ? { auditTrail: m.meta.auditTrail } : {}),
+          ...(m.meta.coverage ? { coverage: m.meta.coverage } : {}),
+          ...(m.meta.citations?.length ? { citations: m.meta.citations } : {}),
         } : {}),
       })),
     },
+  };
+}
+
+export async function analysisSourcePassage(store: AnalysisStore, userId: string, sessionId: string,
+  docId: string, start: number, end: number) {
+  if (await store.sessionOwner(sessionId) !== userId) return null;
+  const doc = await store.getDocument(sessionId, docId);
+  if (!doc || end > doc.text.length) return null;
+  return {
+    before: doc.text.slice(Math.max(0, start - 900), start), quote: doc.text.slice(start, end),
+    after: doc.text.slice(end, end + 900),
+    pdf: !doc.fetched && !doc.derivedFrom &&
+      (doc.sourceMimeType === "application/pdf" || (!doc.sourceMimeType && /\.pdf$/i.test(doc.name))),
   };
 }

@@ -69,10 +69,11 @@ async function getPdfJs() {
 
 export interface PdfDocumentPaneProps {
   file: File | null | undefined;
-  label: "Original" | "Modified";
+  label: "Original" | "Modified" | "Source";
   filename: string;
   side: "A" | "B";
   activeClause: CompareClauseRecord | null;
+  citation?: { page: number; text: string };
   /** Change classification for the selected finding (drives active highlight color). */
   activeClassification?: string | null;
   /**
@@ -96,6 +97,24 @@ export interface PdfDocumentPaneProps {
   pdfMap: PdfPageMap | null;
   mapStatus: "idle" | "loading" | "ready" | "error";
   mapError: string | null;
+}
+
+function citationItems(citation: { page: number; text: string }, map: PdfPageMap | null): PdfTextItem[] {
+  const items = map?.pages[citation.page - 1]?.textItems ?? [];
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s\u00ad]/g, "");
+  const needle = normalize(citation.text);
+  if (!needle) return [];
+  const spans = items.map(item => normalize(item.str));
+  const pageText = spans.join("");
+  const start = pageText.indexOf(needle);
+  if (start === -1 || pageText.indexOf(needle, start + 1) !== -1) return [];
+  let offset = 0;
+  return items.filter((_, i) => {
+    const next = offset + spans[i]!.length;
+    const overlap = next > offset && offset < start + needle.length && next > start;
+    offset = next;
+    return overlap;
+  });
 }
 
 /**
@@ -599,6 +618,7 @@ export function PdfDocumentPane({
   label,
   filename,
   activeClause,
+  citation,
   activeClassification = null,
   changedWords = null,
   atomicSnippets = null,
@@ -701,8 +721,12 @@ export function PdfDocumentPane({
   }, []);
 
   // Phase 1: react to every activeClause change (not just activePage number changes)
+  const activeItems = useMemo(
+    () => citation ? citationItems(citation, pdfMap) : resolveClauseTextItems(activeClause, pdfMap),
+    [activeClause, citation, pdfMap]
+  );
   useEffect(() => {
-    if (!activeClause) {
+    if (!activeClause && !citation) {
       pendingScrollRef.current = null;
       return;
     }
@@ -710,9 +734,11 @@ export function PdfDocumentPane({
     // Prefer the page of the already-resolved highlight items so navigation
     // tracks the clause the viewer actually painted (DOCX converted PDFs
     // often have no backend pageNumber, and mammoth offsets ≠ pdf.js pageStarts).
-    const items = resolveClauseTextItems(activeClause, pdfMap);
+    const items = activeItems;
     let target: number;
-    if (items.length > 0) {
+    if (citation) {
+      target = Math.max(1, Math.min(citation.page, pdfPages.length || citation.page));
+    } else if (items.length > 0) {
       const counts = new Map<number, number>();
       for (const it of items) {
         counts.set(it.pageNumber, (counts.get(it.pageNumber) ?? 0) + 1);
@@ -751,7 +777,7 @@ export function PdfDocumentPane({
     requestAnimationFrame(() => requestAnimationFrame(jumpToPending));
   // activeClause is an object ref — it changes on every finding selection even
   // when the resolved page number stays the same (fixes Bug 2).
-  }, [activeClause, pdfMap, pdfPages.length, pdfScale, jumpToPending]);
+  }, [activeClause, activeItems, citation, pdfMap, pdfPages.length, pdfScale, jumpToPending]);
 
   // Phase 2: after visiblePages update causes the page canvas to paint, retry.
   useEffect(() => {
@@ -795,11 +821,6 @@ export function PdfDocumentPane({
   }, [docStatus, pdfPages.length]);
 
   // ── Highlight boxes ───────────────────────────────────────────────────────
-  const activeItems = useMemo(
-    () => resolveClauseTextItems(activeClause, pdfMap),
-    [activeClause, pdfMap]
-  );
-
   const activeBoxesByPage = useMemo(() => {
     const byPage = new Map<number, HighlightBox[]>();
     const grouped = new Map<number, PdfTextItem[]>();

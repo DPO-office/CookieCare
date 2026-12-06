@@ -5,25 +5,16 @@ import {
   fetchAnalysisSession,
   deleteAnalysisHistoryEntry,
   type AnalysisHistoryItem,
+  type AnalysisSessionSnapshot,
 } from "../api/analyzeApi";
-import type { AnalysisTraceStep, Message, RedlineDelivery } from "../types";
+import type { Message, ReviewContext } from "../types";
 
 export type { AnalysisHistoryItem };
 
 function snapshotToMessages(
   instruction: string,
   renderedOutput?: string | null,
-  conversation?: {
-    turns?: Array<{
-      role: "user" | "model";
-      text: string;
-      traceSteps?: AnalysisTraceStep[];
-      durationMs?: number;
-      traceSummary?: string;
-      redlines?: RedlineDelivery[];
-      auditTrail?: { entries: unknown[] } & Record<string, unknown>;
-    }>;
-  },
+  conversation?: AnalysisSessionSnapshot["conversation"],
   sessionId?: string
 ): Message[] {
   // Full conversation replay (multi-turn)
@@ -38,6 +29,8 @@ function snapshotToMessages(
         ...(t.traceSummary ? { traceSummary: t.traceSummary } : {}),
         ...(t.redlines?.length ? { redlines: t.redlines, ...(sessionId ? { sessionId } : {}) } : {}),
         ...(t.auditTrail ? { auditTrail: t.auditTrail } : {}),
+        ...(t.coverage ? { coverage: t.coverage } : {}),
+        ...(t.citations?.length ? { citations: t.citations, sessionId } : {}),
       }));
     if (msgs.length > 0) return msgs;
   }
@@ -84,6 +77,7 @@ export function useAnalysisHistory(authToken: string) {
       messages: Message[];
       docName: string;
       sessionId: string | null;
+      review?: ReviewContext;
     } | null> => {
       const docName = item.title || "Untitled analysis";
 
@@ -100,7 +94,8 @@ export function useAnalysisHistory(authToken: string) {
               snapshot.sessionId
             );
             if (messages.length > 0) {
-              return { messages, docName, sessionId: snapshot.sessionId };
+              return { messages, docName, sessionId: snapshot.sessionId,
+                ...(snapshot.intake && snapshot.settings ? { review: { intake: snapshot.intake, settings: snapshot.settings } } : {}) };
             }
           }
         } catch {

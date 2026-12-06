@@ -204,6 +204,12 @@ test("analysis store keeps documents in upload order and the ledger append-only 
     await store.saveDocument({ ...baseDoc, id: "d2", name: "second", order: 2 });
     await store.saveDocument({ ...baseDoc, id: "d1", name: "first", order: 1 });
     assert.deepEqual((await store.listDocuments(session)).map(d => d.name), ["first", "second"]);
+    const intakeInputs = await store.listIntakeInputs(session);
+    assert.deepEqual(intakeInputs.map(d => d.name), ["first", "second"]);
+    assert.ok(intakeInputs.every(d => !("text" in d)), "restoring intake does not load document bodies");
+    await store.saveSessionSettings(session, { ourSide: "Customer", playbookDocId: "d2" });
+    await store.saveSessionSettings(session, { strictness: "strict", playbookDocId: null });
+    assert.deepEqual(await store.getSessionSettings(session), { ourSide: "Customer", strictness: "strict" });
 
     const entry = (id: string, supersedes: string | null = null): LedgerEntry => ({
       id, sessionId: session, runId: "run-1", kind: "requirement_check", documentIds: ["d1"], perspective: null,

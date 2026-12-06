@@ -6,7 +6,7 @@
  */
 
 import { apiUrl } from "../../../config";
-import type { AnalysisTraceStep, RedlineDelivery } from "../types";
+import type { AnalysisCoverage, AnalysisTraceStep, EvidenceCitation, RedlineDelivery, ReviewContext, ReviewSettings } from "../types";
 
 /**
  * Create a new folder in the document vault.
@@ -61,7 +61,7 @@ export async function fetchAnalysisHistory(
   return data.history ?? [];
 }
 
-export interface AnalysisSessionSnapshot {
+export interface AnalysisSessionSnapshot extends Partial<ReviewContext> {
   sessionId: string;
   renderedOutput?: string;
   declineMessage?: string;
@@ -74,8 +74,36 @@ export interface AnalysisSessionSnapshot {
       traceSummary?: string;
       redlines?: RedlineDelivery[];
       auditTrail?: { entries: unknown[] } & Record<string, unknown>;
+      coverage?: AnalysisCoverage;
+      citations?: EvidenceCitation[];
     }>;
   };
+}
+
+export async function saveReviewSettings(authToken: string, sessionId: string, patch: ReviewSettings): Promise<ReviewSettings> {
+  const response = await fetch(apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/settings`), {
+    method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${authToken}` },
+    body: JSON.stringify(patch),
+  });
+  if (!response.ok) throw new Error("Could not save review settings.");
+  return (await response.json()).settings;
+}
+
+export interface SourcePassage { before: string; quote: string; after: string; pdf: boolean }
+
+export async function fetchSourcePassage(authToken: string, sessionId: string, citation: EvidenceCitation, signal: AbortSignal): Promise<SourcePassage> {
+  const response = await fetch(apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/source/${encodeURIComponent(citation.docId)}?start=${citation.start}&end=${citation.end}`), {
+    headers: { Authorization: `Bearer ${authToken}` }, signal,
+  });
+  if (!response.ok) throw new Error("Could not load the source passage.");
+  return response.json();
+}
+
+export async function fetchSourcePdf(authToken: string, citation: EvidenceCitation, signal: AbortSignal): Promise<File | null> {
+  const response = await fetch(apiUrl(`/api/documents/${encodeURIComponent(citation.docId)}/raw`), {
+    headers: { Authorization: `Bearer ${authToken}` }, signal,
+  });
+  return response.ok ? new File([await response.blob()], citation.docName, { type: "application/pdf" }) : null;
 }
 
 /** Fetch the full snapshot of one analysis session. */

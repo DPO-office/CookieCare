@@ -49,8 +49,11 @@ export function outline(doc: AnalysisDocument): { sectionId: string; ref: string
 /** Resolves "9", "9.2", "clause 9.2", "Annex 2", "Schedule B" or a section id to a section. */
 export function findSection(doc: AnalysisDocument, ref: string): Section | null {
   const wanted = ref.trim().replace(/^(section|clause|article|art\.?|paragraph)\s+/i, "").toLowerCase();
+  // "7", "7.", "7.0" name the same clause.
+  const bare = (r: string) => r.toLowerCase().replace(/(\.0+)+\.?$|\.$/, "");
   return doc.sections.find(s => s.id === ref.trim()) ??
     doc.sections.find(s => s.ref?.toLowerCase() === wanted) ??
+    doc.sections.find(s => s.ref && /\d/.test(wanted) && bare(s.ref) === bare(wanted)) ??
     doc.sections.find(s => s.heading.toLowerCase().startsWith(wanted)) ?? null;
 }
 

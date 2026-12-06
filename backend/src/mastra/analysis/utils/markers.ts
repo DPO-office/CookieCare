@@ -1,5 +1,6 @@
 import type { Verdict } from "../schemas/common.js";
 import type { RuleSource } from "../schemas/rule-card.js";
+import type { EvidenceCitation } from "../schemas/trace.js";
 
 /**
  * Fact markers: the writer decides where and how a fact appears (a table cell, a sentence, a block quote); code puts
@@ -10,12 +11,24 @@ import type { RuleSource } from "../schemas/rule-card.js";
  *   {{F2}} citation: verdict   {{F2|verdict}} verdict  {{F2|cite}} citation   {{F2|source}} where the rule comes from
  *   {{L1}} “law text” (citation)   {{L1|text}} “law text”   {{L1|cite}} citation
  */
-export interface FactQuote { id: string; docName: string; where: string; text: string }
-export interface FactFinding { id: string; citation: string; verdict: Verdict; source: RuleSource; disputed: boolean }
+export interface FactQuote { id: string; docName: string; where: string; text: string; citation?: EvidenceCitation }
+export interface FactFinding { id: string; citation: string; verdict: Verdict; source: RuleSource; disputed: boolean;
+  /** The position a standard's item matched (preferred / fallback / unacceptable / not_covered), when graded against one. */
+  position?: string | null;
+  /** The rules are a built-in review standard or a generated checklist, not the user's own playbook. */
+  standard?: boolean }
 export interface FactLaw { id: string; citation: string; text: string }
 export interface MarkerFacts { quotes: Map<string, FactQuote>; findings: Map<string, FactFinding>; laws: Map<string, FactLaw> }
 
 export const emptyFacts = (): MarkerFacts => ({ quotes: new Map(), findings: new Map(), laws: new Map() });
+
+/** A standard's position as the reader sees it: green (acceptable), yellow (negotiate), red (escalate), missing. */
+export const POSITION_LABEL: Record<string, string> = {
+  preferred: "Green (acceptable)",
+  fallback: "Yellow (negotiate)",
+  unacceptable: "Red (escalate)",
+  not_covered: "Missing (not covered)",
+};
 
 export const VERDICT_LABEL: Record<Verdict, string> = {
   met: "Present",
@@ -25,18 +38,39 @@ export const VERDICT_LABEL: Record<Verdict, string> = {
   needs_review: "Requires review",
 };
 const SOURCE_LABEL: Record<RuleSource, string> = { law: "law (knowledge base)", playbook: "company playbook",
-  custom: "requirement from the request", unverified_law: "unverified: law not in the knowledge base" };
+  custom: "requirement from the request", unverified_law: "unverified: law not in the knowledge base", issue: "issue found outside the standard (quoted from the document, one reading)" };
+export const STANDARD_SOURCE_LABEL = "review standard (general practice, not reviewed by a lawyer)";
 
-/** The recorded verdict as the reader sees it; results against a law outside the knowledge base always say so. */
+/** Rules from a built-in review standard or a generated checklist (documents standard-* and standardgen-*), not a company playbook. */
+export const isReviewStandard = (regimeId: string) => /^playbook:standard(gen)?-/.test(regimeId);
+
+/** Where a rule comes from, as the reader sees it. */
+export function sourceLabel(f: Pick<FactFinding, "source" | "standard">): string {
+  return f.standard ? STANDARD_SOURCE_LABEL : SOURCE_LABEL[f.source];
+}
+
+/**
+ * The recorded result as the reader sees it. A result graded against a standard reads as its position (Green / Yellow /
+ * Red / Missing), so a table never mixes "Gap" with "Red"; results against a law outside the knowledge base say so.
+ */
 export function verdictLabel(f: FactFinding): string {
-  const base = f.disputed
-    ? `${VERDICT_LABEL[f.verdict]} (second check disagreed; requires review)`
-    : VERDICT_LABEL[f.verdict];
+  const main = f.position && POSITION_LABEL[f.position] ? POSITION_LABEL[f.position]! : VERDICT_LABEL[f.verdict];
+  const base = f.disputed ? `${main} (second check disagreed; requires review)` : main;
   return f.source === "unverified_law" ? `${base} (unverified)` : base;
 }
 
 /** {{Q3}}, {{Q3|text}}; inside a table the writer escapes the bar ({{Q3\|text}}), which means the same. */
 const MARKER = /\{\{\s*([QFL]\d+)\s*(?:(\\?)\|\s*([a-z]+)\s*)?\}\}/g;
+
+export function usedQuoteCitations(draft: string, facts: MarkerFacts): EvidenceCitation[] {
+  const citations = new Map<string, EvidenceCitation>();
+  for (const [, id, , part] of draft.matchAll(MARKER)) {
+    if (!id?.startsWith("Q") || (part && part !== "text" && part !== "where")) continue;
+    const citation = facts.quotes.get(id)?.citation;
+    if (citation) citations.set(citation.id, citation);
+  }
+  return [...citations.values()].slice(0, 50);
+}
 
 function expandOne(id: string, part: string | undefined, facts: MarkerFacts): string | null {
   const kind = id[0];
@@ -52,7 +86,7 @@ function expandOne(id: string, part: string | undefined, facts: MarkerFacts): st
     if (!f) return null;
     if (part === "verdict") return verdictLabel(f);
     if (part === "cite") return f.citation;
-    if (part === "source") return SOURCE_LABEL[f.source];
+    if (part === "source") return sourceLabel(f);
     return part ? null : `${f.citation}: ${verdictLabel(f)}`;
   }
   const l = facts.laws.get(id);
@@ -106,6 +140,11 @@ export function expandMarkers(text: string, facts: MarkerFacts, context = ""): {
     if (part === "verdict" && endsWithVerdictLabel(expandedBefore, value)) {
       if (out.length > 0) out = out.replace(/[ \t]+$/, "");
       continue;
+    }
+    // "Partial {{F1}}": the writer already wrote the verdict, so the marker adds only the citation, not "Partial Rule: Partial".
+    if (!part && id[0] === "F") {
+      const f = facts.findings.get(id)!;
+      if (endsWithVerdictLabel(expandedBefore, verdictLabel(f))) value = f.citation;
     }
     // A place reads as a reference: "(2.5, p. 4)", unless it already sits inside a bracket the writer opened
     // ("({{Q1|where}}, {{Q2|where}})" must not become "(2.5, (2.5))").

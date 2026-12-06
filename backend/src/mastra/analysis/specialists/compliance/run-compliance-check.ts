@@ -30,7 +30,7 @@ import { fetchReference } from "../../utils/fetch-reference.js";
 import type { FetchResult } from "../../utils/fetch-reference.js";
 import { notCheckedEntry } from "../../utils/ledger.js";
 import { SessionRuleCatalog } from "../../catalog.js";
-import { criteriaCards, suppliedScope } from "../../utils/criteria.js";
+import { criteriaCards, knowledgeBaseRegimeFor, provisionInKnowledgeBase, suppliedScope } from "../../utils/criteria.js";
 import { playbookToCards, readPlaybook } from "../../utils/playbook.js";
 import { editScopeDecision } from "../../utils/scope.js";
 import type { Verdict } from "../../schemas/common.js";
@@ -178,6 +178,20 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   const added: string[] = [];
   if ("brief" in input) {
     const brief = BriefSchema.parse(input.brief);
+    // Tier 1-E: a law the knowledge base has is checked from the knowledge base, never as an "unverified law".
+    const unverified = brief.criteria.filter(c => c.source === "unverified_law");
+    if (unverified.length) {
+      const regimes = await deps.catalog.listRegimes(input.actorId);
+      const clashes: string[] = [];
+      for (const c of unverified) {
+        const r = knowledgeBaseRegimeFor(c, regimes);
+        // A part of the law the knowledge base lacks (its numbers match no provision there) may still be unverified.
+        if (r && provisionInKnowledgeBase(c, await deps.catalog.cards(input.actorId, r.id))) clashes.push(`"${c.law ?? c.title}" → ${r.name} (id "${r.id}")`);
+      }
+      if (clashes.length) throw new Error(`These laws are in the knowledge base, so they must be checked as regimes (regimes: [{ id }]), ` +
+        `with scope.include for the provisions wanted, not as unverified_law criteria: ${clashes.join("; ")}. ` +
+        "Use unverified_law only for a law, or a part of one, the knowledge base does not have.");
+    }
     const now = new Date().toISOString();
     run = { id: newId("run"), sessionId: input.sessionId, brief, status: "scoping", facts: [], factConflicts: [], scope: [],
       notChecked: [], summary: null, usage: { inputTokens: 0, outputTokens: 0, modelCalls: 0 }, createdAt: now, updatedAt: now };
@@ -237,6 +251,10 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   }
   const usage = { calls: 0, inputTokens: 0, outputTokens: 0 };
   const catalog = await runCatalog(deps, run, documents, usage);
+  // A standard (a playbook or a review standard) supplies its own scope: the run can assess it now. Left at "scoping", the
+  // leftover-batch step and the confirmation handling never ran (Gemini review 2026-12-04).
+  // Only a run with no law to scope: a law still goes through set_scope, which decides whether the user must confirm.
+  if (run.status === "scoping" && !run.brief.regimes.length && run.scope.some(s => s.items.length)) run.status = "assessing";
   const followUpWords = "brief" in input ? null : input.userMessage ?? null;
   const recheckNote = "brief" in input ? null : input.note?.trim() || (input.recheck && input.userMessage?.trim() ? input.userMessage.trim() : null);
   const state: ComplianceRunState = { actorId: input.actorId, sessionId: input.sessionId, run, documents, subjects,
@@ -313,7 +331,7 @@ export async function runComplianceCheck(deps: ComplianceDeps, input: { actorId:
   }
 
   // Reopened results: superseded now, so they are pending again and the end check makes the agent assess them.
-  const reopened = "brief" in input || !input.recheck ? [] : state.ledger.filter(e => e.status !== "superseded" && matchesRecheck(e, input.recheck!));
+  const reopened = "brief" in input || !input.recheck ? [] : state.ledger.filter(e => e.status !== "superseded" && e.kind !== "issue" && matchesRecheck(e, input.recheck!));
   for (const entry of reopened) {
     await deps.store.supersede(input.sessionId, entry.id);
     entry.status = "superseded";

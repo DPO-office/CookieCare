@@ -71,6 +71,10 @@ export const DocumentProfileSchema = z.strictObject({
     quote: ModelQuoteSchema.nullable(),
   })),
   governingLaw: z.string().nullable(),
+  governingLawQuote: ModelQuoteSchema.nullable().optional(),
+  jurisdiction: z.string().nullable().optional().describe("Country or jurisdiction explicitly named in the governing-law clause"),
+  flows: z.array(z.strictObject({ description: z.string(), quote: ModelQuoteSchema })).max(8).optional(),
+  termAndExit: z.array(z.strictObject({ description: z.string(), quote: ModelQuoteSchema })).max(8).optional(),
   regimeSignals: z.array(z.strictObject({
     regimeId: z.string().describe("A regime id from the list offered, or 'unknown: <name>' for a law not in the list"),
     quote: ModelQuoteSchema,
@@ -91,6 +95,7 @@ export interface AnalysisDocument {
   id: string;
   sessionId: string;
   name: string;
+  sourceMimeType?: string | null;
   /** 1 = first upload in the session. */
   order: number;
   uploadedAt: string;

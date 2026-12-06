@@ -43,9 +43,16 @@ export interface RedlineDelivery {
   workingCopy: { fileId: string; title: string } | null;
 }
 
+export interface MessageAttachment {
+  kind: "document" | "folder" | "skill";
+  label: string;
+  isPlaybook?: boolean;
+}
+
 export interface Message {
   sender: "user" | "gemini";
   text: string;
+  attachments?: MessageAttachment[];
   sources?: Array<{ title: string; citation: string }>;
   loading?: boolean;
   streaming?: boolean;
@@ -57,6 +64,62 @@ export interface Message {
   sessionId?: string;
   /** A skill run's audit trail (built by the server from recorded results), offered as a JSON download. */
   auditTrail?: { entries: unknown[] } & Record<string, unknown>;
+  coverage?: AnalysisCoverage;
+  citations?: EvidenceCitation[];
+}
+
+export interface AnalysisCoverage {
+  documents: { docId: string; name: string; pages: number | null; read: string[]; checkedInFull: boolean; usedForCheck?: boolean }[];
+  searches: { docName: string; terms: string[]; hits: number }[];
+  rules: { against: string; count: number; unverified: boolean }[];
+  /** Review standards the answer graded against; next-step buttons show only then. */
+  standards?: string[];
+  quotesVerified: number;
+  side: string | null;
+  notChecked: string[];
+}
+
+export interface EvidenceCitation {
+  id: string;
+  docId: string;
+  docName: string;
+  page: number | null;
+  start: number;
+  end: number;
+  text: string;
+  where: string;
+}
+
+export interface ReviewSettings {
+  ourSide?: string | null;
+  ourRole?: string | null;
+  country?: string | null;
+  strictness?: "lenient" | "standard" | "strict" | null;
+  playbookDocId?: string | null;
+}
+
+export interface IntakeDocument {
+  docId: string;
+  name: string;
+  pages: number | null;
+  documentType: string | null;
+  isPlaybook: boolean;
+  parties: { name: string; roles: string[] }[];
+  governingLaw: string | null;
+  governingLawQuote: string | null;
+  jurisdiction: string | null;
+  flows: { description: string; quote: string }[];
+  termAndExit: { description: string; quote: string }[];
+  laws: string[];
+  references: string[];
+  links: { url: string; label: string }[];
+  missing: { name: string; page: number | null }[];
+  warnings: string[];
+}
+
+export interface ReviewContext {
+  settings: ReviewSettings;
+  intake: IntakeDocument[];
 }
 
 export interface InteractAnalyzeProps {

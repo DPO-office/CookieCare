@@ -17,6 +17,9 @@ import { writerPrompt } from "../prompts/writer.js";
 import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
 import { RUNNER_RULES } from "../specialists/skill/runner-prompt.js";
 import { COMPACTION_SYSTEM_PROMPT, SKILL_CHECKPOINT_PROMPT } from "../prompts/compaction.js";
+import { STANDARD_GENERATOR_PROMPT } from "../prompts/standard-generator.js";
+import { issueSpotterPrompt } from "../prompts/issue-spotter.js";
+import { createIssueTools } from "../tools/issue-tools.js";
 import { SessionMemoryStructuredSchema, SkillCheckpointSchema } from "../utils/compaction.js";
 
 /**
@@ -37,6 +40,10 @@ function texts(): [string, string][] {
     ["lead agent prompt (with writer)", leadAgentPrompt([], [], [], { writer: true })],
     ["COMPACTION_SYSTEM_PROMPT", COMPACTION_SYSTEM_PROMPT],
     ["SKILL_CHECKPOINT_PROMPT", SKILL_CHECKPOINT_PROMPT],
+    ["STANDARD_GENERATOR_PROMPT", STANDARD_GENERATOR_PROMPT],
+    ["issue spotter prompt", issueSpotterPrompt({ documentName: "file.pdf", side: null, standardTitle: "x", gradedTopics: [], maxIssues: 8 })],
+    ...Object.entries(createIssueTools({} as never)).flatMap(([id, t]) => [[`tool ${id}`, t.description ?? ""],
+      [`tool ${id} input`, JSON.stringify(z.toJSONSchema(t.inputSchema as z.ZodType))]] as [string, string][]),
     ...PRESENTATION_SKILLS.map(s => [`skill ${s.id}`, `${s.whenToUse} ${s.whenNotToUse ?? ""} ${s.body}`] as [string, string])];
   for (const [name, schema] of Object.entries({ BriefSchema, DocumentProfileSchema, AssessorOutputSchema, VerifierOutputSchema,
     LocatorOutputSchema, PlaybookExtractionSchema, SessionMemoryStructuredSchema, SkillCheckpointSchema }))

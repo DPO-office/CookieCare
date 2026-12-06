@@ -8,6 +8,7 @@ import { createKnowledgeTools } from "../tools/kb-tools.js";
 import type { LeadContext } from "../tools/lead-tools.js";
 import { createLeadTools } from "../tools/lead-tools.js";
 import { createSessionTools } from "../tools/session-tools.js";
+import { createRedlineTools } from "../tools/redline-tools.js";
 
 /**
  * The lead agent of one conversation turn: shared reading, knowledge and session tools, plus the compliance
@@ -21,7 +22,7 @@ export function createLeadAgent(ctx: LeadContext, model: MastraModelConfig, comp
     name: "Legal analysis assistant",
     instructions: leadAgentPrompt(ctx.documents, runs, notes, options),
     model,
-    tools: { ...createDocumentTools(ctx), ...createKnowledgeTools(ctx), ...createSessionTools(ctx), ...createLeadTools(ctx, compliance),
+    tools: { ...createDocumentTools(ctx), ...createKnowledgeTools(ctx), ...createSessionTools(ctx), ...createLeadTools(ctx, compliance), ...createRedlineTools(ctx),
       ...(options.extraTools ?? {}) } as never,
   });
 }

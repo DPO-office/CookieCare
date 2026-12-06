@@ -3,18 +3,16 @@ import {
   Paperclip,
   CornerDownLeft,
   Loader2,
-  Archive,
   Zap,
   Microscope,
   ChevronDown,
-  Sparkles,
-  FolderUp,
   BookOpen,
 } from "lucide-react";
 import { useAutoResize } from "../hooks/useAutoResize";
 import { AnswerStyle, AnalysisDepth, type PendingUpload } from "../types";
 import { SelectedDocument } from "../documentSelection";
 import { ComposerDocumentCard, ComposerSkillCard, UploadingDocumentCard } from "./ComposerDocumentCard";
+import { ComposerToolbarMenus } from "./ComposerToolbarMenus";
 
 interface AnalysisComposerProps {
   value: string;
@@ -32,6 +30,7 @@ interface AnalysisComposerProps {
   allowSinglePlaybookToggle?: boolean;
   answerStyle?: AnswerStyle;
   analysisDepth: AnalysisDepth;
+  showDepth?: boolean;
   onSetAnswerStyle?: (style: AnswerStyle) => void;
   onSetAnalysisDepth: (depth: AnalysisDepth) => void;
   /** Approved skills the user can pick (their own and default ones). */
@@ -42,6 +41,10 @@ interface AnalysisComposerProps {
   onOpenSkills?: () => void;
   canAnalyze: boolean;
   isAnalyzing: boolean;
+  /** Stops the running analysis (turns the Send button into a Stop button while analyzing). */
+  onStop?: () => void;
+  /** True after the user clicks Stop while waiting for the server to finish winding down. */
+  isStopping?: boolean;
   isUploading?: boolean;
   pendingUploads?: PendingUpload[];
   uploadProgress?: { done: number; total: number };
@@ -59,89 +62,6 @@ const DEPTH_OPTIONS: { value: AnalysisDepth; label: string; icon: React.ReactNod
   { value: "lite", label: "Lite", icon: <Zap className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} /> },
   { value: "deep", label: "Deep Dive", icon: <Microscope className="h-[13px] w-[13px] shrink-0" strokeWidth={1.75} /> },
 ];
-
-/** Compact inline dropdown used for the below-composer setting controls. */
-function SettingDropdown<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-  disabled,
-  footerAction,
-}: {
-  label: string;
-  options: { value: T; label: string }[];
-  value: T;
-  onChange: (v: T) => void;
-  disabled?: boolean;
-  footerAction?: { label: string; onClick: () => void };
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const active = options.find((o) => o.value === value) ?? options[0]!;
-
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [open]);
-
-  return (
-    <div ref={ref} className="analyze-setting-root">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
-        className="analyze-setting-trigger"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label={`${label}: ${active.label}`}
-      >
-        <span className="analyze-setting-label">{label}:</span>
-        <span className="analyze-setting-value">{active.label}</span>
-        <ChevronDown
-          className={`analyze-setting-chevron${open ? " is-open" : ""}`}
-          strokeWidth={2}
-        />
-      </button>
-      {open && (
-        <div className="analyze-setting-menu" role="listbox" aria-label={label}>
-          {options.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              role="option"
-              aria-selected={value === opt.value}
-              onClick={() => { onChange(opt.value); setOpen(false); }}
-              className={`analyze-setting-item${value === opt.value ? " is-active" : ""}`}
-            >
-              {opt.label}
-              {value === opt.value && (
-                <span className="analyze-setting-check" aria-hidden="true">✓</span>
-              )}
-            </button>
-          ))}
-          {footerAction && (
-            <>
-              <div className="my-1 h-px bg-[#EAECF0]" />
-              <button
-                type="button"
-                onClick={() => { setOpen(false); footerAction.onClick(); }}
-                className="analyze-setting-item !justify-start gap-2 whitespace-nowrap font-medium !text-[#4F5BD9]"
-              >
-                <FolderUp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                <span>{footerAction.label}</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
 
 function DepthDropdown({ depth, onChange, disabled }: { depth: AnalysisDepth; onChange: (d: AnalysisDepth) => void; disabled?: boolean; }) {
   const [open, setOpen] = useState(false);
@@ -180,10 +100,10 @@ function DepthDropdown({ depth, onChange, disabled }: { depth: AnalysisDepth; on
 export function AnalysisComposer({
   value, onChange, onAnalyze, onAttachFiles, onOpenVault, onOpenQuestions,
   documents, onRemoveDocument, playbookDocId = null, onTogglePlaybook, allowSinglePlaybookToggle = false,
-  answerStyle = "auto", analysisDepth,
-  onSetAnswerStyle, onSetAnalysisDepth,
+  answerStyle: _answerStyle = "auto", analysisDepth, showDepth = true,
+  onSetAnswerStyle: _onSetAnswerStyle, onSetAnalysisDepth,
   skillOptions = [], skillId = "", draftSkillCount = 0, onSetSkill, onOpenSkills,
-  canAnalyze: _canAnalyze, isAnalyzing, isUploading = false, pendingUploads = [], validationMessage,
+  canAnalyze: _canAnalyze, isAnalyzing, onStop, isStopping = false, isUploading = false, pendingUploads = [], validationMessage,
   placeholder: customPlaceholder, maxWidth,
   isDragging = false, onDragOver, onDragLeave, onDrop, variant = "landing",
 }: AnalysisComposerProps) {
@@ -204,6 +124,7 @@ export function AnalysisComposer({
   const activeSkill = skillOptions.find((o) => o.value === skillId) ?? null;
   const hasAttachments = documents.length > 0 || pendingInFlight.length > 0 || Boolean(activeSkill);
   const submitBlocked = isAnalyzing || isUploading || hasUploading;
+  const showStop = Boolean(isAnalyzing && onStop);
   const canSend = value.trim().length > 0 && !submitBlocked;
 
   useEffect(() => { adjust(); }, [value, adjust]);
@@ -285,39 +206,24 @@ export function AnalysisComposer({
 
           {/* ── Toolbar row ─────────────────────────────────────────────── */}
           <div className={`flex items-center gap-2 px-4 ${isFollowUp ? "pb-3 pt-1.5" : "pb-3.5 pt-2"}`}>
-            <button type="button" onClick={onAttachFiles} disabled={isAnalyzing || isUploading} className="analyze-icon-btn" aria-label="Attach file" title="Attach document">
-              <Paperclip className="h-[15px] w-[15px]" strokeWidth={1.75} />
-            </button>
-            {onOpenVault && (
-              <button type="button" onClick={onOpenVault} disabled={isAnalyzing} className="analyze-icon-btn" aria-label="Select from Vault" title="Select from Vault">
-                <Archive className="h-[15px] w-[15px]" strokeWidth={1.75} />
-              </button>
-            )}
-            {onOpenSkills && (
-              <button
-                type="button"
-                onClick={onOpenSkills}
-                disabled={isAnalyzing}
-                className="analyze-icon-btn relative"
-                style={skillId ? { color: "#4F5BD9", background: "#EEF2FF" } : undefined}
-                aria-label="Upload or select analysis skill"
-                title={skillId ? "Change or upload skill" : "Upload or select skill"}
-              >
-                <Sparkles className="h-[15px] w-[15px]" strokeWidth={1.75} />
-                {(skillId || draftSkillCount > 0) && (
-                  <span
-                    className="pointer-events-none absolute top-1 right-1 h-1.5 w-1.5 rounded-full"
-                    style={{ background: skillId ? "#4F5BD9" : "#D97706" }}
-                  />
-                )}
-              </button>
-            )}
+            <ComposerToolbarMenus
+              onAttachFiles={onAttachFiles}
+              onOpenVault={onOpenVault}
+              skillOptions={skillOptions}
+              skillId={skillId}
+              draftSkillCount={draftSkillCount}
+              onSetSkill={onSetSkill}
+              onOpenSkills={onOpenSkills}
+              disabled={isAnalyzing}
+              isUploading={isUploading}
+              openUpward={isFollowUp}
+            />
             {isFollowUp && onOpenQuestions && (
               <button
                 type="button"
                 onClick={onOpenQuestions}
                 disabled={isAnalyzing}
-                className="analyze-icon-btn"
+                className="analyze-toolbar-btn"
                 aria-label="Browse questions"
                 title="Browse questions"
               >
@@ -325,51 +231,29 @@ export function AnalysisComposer({
               </button>
             )}
             <div className="flex-1" />
-            <DepthDropdown depth={analysisDepth} onChange={onSetAnalysisDepth} disabled={isAnalyzing} />
-            <button type="button" disabled={!canSend} onClick={onAnalyze} className="analyze-enter-btn primary-gradient" aria-label={isAnalyzing ? "Analyzing\u2026" : "Analyze"}>
-              {submitBlocked ? <Loader2 className="h-4 w-4 animate-spin" /> : <CornerDownLeft className="h-4 w-4" strokeWidth={2} />}
-            </button>
+            {showDepth && <DepthDropdown depth={analysisDepth} onChange={onSetAnalysisDepth} disabled={isAnalyzing} />}
+            {showStop ? (
+              <button
+                type="button"
+                disabled={isStopping}
+                onClick={onStop}
+                className="analyze-enter-btn primary-gradient"
+                aria-label={isStopping ? "Stopping analysis\u2026" : "Stop analysis"}
+                title={isStopping ? "Stopping\u2026" : "Stop analysis"}
+              >
+                {isStopping ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <span className="inline-block h-3 w-3 rounded-[2.5px] bg-white" />
+                )}
+              </button>
+            ) : (
+              <button type="button" disabled={!canSend} onClick={onAnalyze} className="analyze-enter-btn primary-gradient" aria-label={isAnalyzing ? "Analyzing\u2026" : "Analyze"}>
+                {submitBlocked ? <Loader2 className="h-4 w-4 animate-spin" /> : <CornerDownLeft className="h-4 w-4" strokeWidth={2} />}
+              </button>
+            )}
           </div>
         </div>
-
-        {/* ── Settings row — landing mode only ────────────────────────── */}
-        {!isFollowUp && (
-          <div className="analyze-settings-row">
-            {onSetAnswerStyle && (
-              <SettingDropdown
-                label="Output"
-                options={[
-                  { value: "auto",      label: "Auto"      },
-                  { value: "narrative", label: "Narrative" },
-                  { value: "tabular",   label: "Tabular"   },
-                ]}
-                value={answerStyle}
-                onChange={onSetAnswerStyle}
-                disabled={isAnalyzing}
-              />
-            )}
-            {onSetSkill && (
-              <SettingDropdown
-                label="Skill"
-                options={[{ value: "", label: "None" }, ...skillOptions]}
-                value={skillOptions.some((o) => o.value === skillId) ? skillId : ""}
-                onChange={onSetSkill}
-                disabled={isAnalyzing}
-                footerAction={
-                  onOpenSkills
-                    ? {
-                        label:
-                          draftSkillCount > 0
-                            ? `Upload / approve skills (${draftSkillCount} draft)`
-                            : "Upload or manage skills…",
-                        onClick: onOpenSkills,
-                      }
-                    : undefined
-                }
-              />
-            )}
-          </div>
-        )}
 
         {validationMessage && !isUploading && (
           <p className="mt-3 text-center text-[13px] text-badge-red-text" role="alert">{validationMessage}</p>
@@ -390,9 +274,26 @@ export function AnalysisComposer({
             <Paperclip className="w-[15px] h-[15px]" />
           </button>
           <div className="flex-1" />
-          <button type="button" disabled={!canSend} onClick={onAnalyze} className="pcl-enter-btn w-9 h-9 flex items-center justify-center rounded-full disabled:opacity-40 bg-[#18181B] text-white">
-            {submitBlocked ? <Loader2 className="w-4 h-4 animate-spin" /> : <CornerDownLeft className="w-4 h-4" />}
-          </button>
+          {showStop ? (
+            <button
+              type="button"
+              disabled={isStopping}
+              onClick={onStop}
+              className="pcl-enter-btn primary-gradient w-9 h-9 flex items-center justify-center rounded-full disabled:opacity-40 text-white"
+              aria-label={isStopping ? "Stopping analysis\u2026" : "Stop analysis"}
+              title={isStopping ? "Stopping\u2026" : "Stop analysis"}
+            >
+              {isStopping ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <span className="inline-block h-3 w-3 rounded-[2.5px] bg-white" />
+              )}
+            </button>
+          ) : (
+            <button type="button" disabled={!canSend} onClick={onAnalyze} className="pcl-enter-btn w-9 h-9 flex items-center justify-center rounded-full disabled:opacity-40 bg-[#18181B] text-white">
+              {submitBlocked ? <Loader2 className="w-4 h-4 animate-spin" /> : <CornerDownLeft className="w-4 h-4" />}
+            </button>
+          )}
         </div>
       </div>
     </div>

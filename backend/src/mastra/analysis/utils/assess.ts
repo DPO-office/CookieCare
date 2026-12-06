@@ -8,6 +8,7 @@ import { ASSESSOR_PROMPT, VERIFIER_PROMPT } from "../prompts/assessor.js";
 import { checkQuote } from "./quote.js";
 import { checklistOf } from "./scope.js";
 import { outline, renderBlocks, wrapUntrusted } from "./render.js";
+import { isReviewStandard } from "./markers.js";
 
 /** One model call. Kept abstract so the same assessment code runs on any provider and in tests with a fake. */
 export type ModelCall = (request: { system: string; prompt: string; schema: Record<string, unknown> }) =>
@@ -41,15 +42,19 @@ const SOURCE_LABEL: Record<RuleCard["source"], (regime: string) => string> = {
   custom: regime => `from the request: ${regime.toLowerCase()}`,
   unverified_law: regime => `${regime}. NOT from the knowledge base: written from general knowledge and unverified; judge the document ` +
     "against the requirement as written here",
+  // Issues are recorded by the issue spotter, never sent to the Assessor; the label exists for completeness.
+  issue: regime => `issue found outside the standard: ${regime}`,
 };
 const TEXT_LABEL: Record<RuleCard["source"], string> = { law: "Law text", playbook: "Playbook rule", custom: "Requirement",
-  unverified_law: "Requirement (unverified statement of the law)" };
+  unverified_law: "Requirement (unverified statement of the law)", issue: "Issue" };
 
 function lawSection(cards: RuleCard[]): string {
   return cards.map(card => {
     const traps = [...card.traps, ...checklistOf(card).flatMap(i => i.traps)];
     return [
-      `## ${card.citation.label} (${SOURCE_LABEL[card.source](card.regimeName)})`,
+      `## ${card.citation.label} (${card.source === "playbook" && isReviewStandard(card.regimeId)
+        ? `review standard: ${card.regimeName}. General practice written for one side, not the user's own playbook; grade the document against its positions`
+        : SOURCE_LABEL[card.source](card.regimeName)})`,
       card.parentText ? `Lead-in: ${card.parentText}` : null,
       `${TEXT_LABEL[card.source]}: ${card.text}`,
       card.definitions.length ? `Definitions it uses:\n${card.definitions.slice(0, MAX_DEFINITIONS)

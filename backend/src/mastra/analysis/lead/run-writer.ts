@@ -3,7 +3,8 @@ import { ANALYSIS_MODELS, doReasoningOptions } from "../agents/model/index.js";
 import { createWriterAgent } from "../agents/writer-agent.js";
 import type { PresentationSkill } from "../skills/presentation/index.js";
 import type { FactsPacket } from "../utils/facts-packet.js";
-import { expandMarkers, MarkerStream } from "../utils/markers.js";
+import { expandMarkers, MarkerStream, usedQuoteCitations } from "../utils/markers.js";
+import type { EvidenceCitation } from "../schemas/trace.js";
 import type { AnswerProblem } from "../utils/validate-answer.js";
 import { presentationProblems } from "../utils/validate-answer.js";
 import { createStepGuard } from "../utils/step-guard.js";
@@ -21,6 +22,7 @@ export interface WriterDeps {
 
 export interface WriterResult {
   text: string;
+  citations?: EvidenceCitation[];
   problems: AnswerProblem[];
   revisions: number;
   skills: string[];
@@ -40,8 +42,8 @@ type Step = { text?: string; usage?: { inputTokens?: number; outputTokens?: numb
 
 /**
  * Writes the answer from the facts packet. The first draft streams; the truth check runs on the finished text (with
- * facts filled in); one revision, quietly, if it finds something; what is still wrong is returned for the caller to
- * disclose. Layout is never checked: only facts, references and internal ids.
+ * facts filled in) alongside checks supplied by the caller, such as an explicit format requirement.
+ * One revision is available. Any remaining problems are returned for the caller to disclose.
  */
 export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (text: string) => Promise<AnswerProblem[]>): Promise<WriterResult> {
   const loaded: string[] = [];
@@ -114,6 +116,6 @@ export async function runWriter(deps: WriterDeps, packet: FactsPacket, check: (t
     const next = await review(revised);
     if (!raw.trim() || next.problems.length <= result.problems.length) { raw = revised; result = next; }
   }
-  return { text: result.text, problems: result.problems, revisions, skills: [...new Set(loaded)], sentBack,
+  return { text: result.text, citations: usedQuoteCitations(raw, packet.facts), problems: result.problems, revisions, skills: [...new Set(loaded)], sentBack,
     stopReason: guard.stopReason({ steps: stepsThisCall, aborted: !!deps.abortSignal?.aborted }) };
 }

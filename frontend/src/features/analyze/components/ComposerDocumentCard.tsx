@@ -1,4 +1,4 @@
-import { FileText, FileCode, Folder, Sparkles, X } from "lucide-react";
+import { FileText, FileCode, Folder, X } from "lucide-react";
 import { SelectedDocument } from "../documentSelection";
 import type { PendingUpload } from "../types";
 
@@ -158,10 +158,14 @@ export function ComposerSkillCard({
     >
       <span
         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px]"
-        style={{ background: "#EDE9FE", color: "#5B21B6" }}
+        style={{ background: "#EEF2FF", color: "#4F5BD9" }}
         aria-hidden="true"
       >
-        <Sparkles className="h-4 w-4" strokeWidth={1.85} />
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
+          <path d="M10 2.5L16.75 6.25L10 10L3.25 6.25L10 2.5Z" stroke="currentColor" strokeWidth="1.65" strokeLinejoin="round" />
+          <path d="M3.25 10.25L10 14L16.75 10.25" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M3.25 13.75L10 17.5L16.75 13.75" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
       </span>
 
       <div className="min-w-0 flex-1 pr-0.5">

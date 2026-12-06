@@ -13,7 +13,8 @@ export interface LedgerEntry {
   id: string;
   sessionId: string;
   runId: string;
-  kind: "requirement_check";
+  /** requirement_check = a rule or position graded; issue = a risk spotted outside the standard (never re-assessed). */
+  kind: "requirement_check" | "issue";
   documentIds: string[];
   perspective: string | null;
   regimeId: string;

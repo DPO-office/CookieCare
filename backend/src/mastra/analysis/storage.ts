@@ -2,6 +2,7 @@ import type { AnalysisDocument } from "./schemas/document.js";
 import type { ComplianceRun, LedgerEntry, LinkedDocument } from "./schemas/ledger.js";
 import type { PastedDocMeta, TraceMeta } from "./schemas/trace.js";
 import type { Redline } from "./utils/redline.js";
+import type { IntakeInput } from "./utils/intake.js";
 
 function normalizedLinkKey(url: string): string {
   try { const u = new URL(url); u.hash = ""; return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}${u.search}`; }
@@ -18,6 +19,7 @@ export interface AnalysisStore {
   saveDocument(doc: AnalysisDocument): Promise<void>;
   getDocument(sessionId: string, docId: string): Promise<AnalysisDocument | null>;
   listDocuments(sessionId: string): Promise<AnalysisDocument[]>;
+  listIntakeInputs?(sessionId: string): Promise<IntakeInput[]>;
   saveRun(run: ComplianceRun): Promise<void>;
   getRun(sessionId: string, runId: string): Promise<ComplianceRun | null>;
   listRuns(sessionId: string): Promise<ComplianceRun[]>;
@@ -38,6 +40,43 @@ export interface AnalysisStore {
   /** Condensed session continuity brief (never holds verbatim legal proof). */
   getSessionMemory(sessionId: string): Promise<SessionMemory | null>;
   saveSessionMemory(memory: SessionMemory): Promise<void>;
+  /** What the user fixed for the whole conversation: their side, role, country, strictness (Tier 1-F). */
+  getSessionSettings(sessionId: string): Promise<SessionSettings>;
+  /** Merges the given fields into the saved settings (null clears a field) and returns the result. */
+  saveSessionSettings(sessionId: string, patch: Partial<SessionSettings>): Promise<SessionSettings>;
+}
+
+/**
+ * Facts that hold for the whole conversation, set by the user in the app or saved by the lead agent when the user
+ * says them ("we are the customer"). Every later check and answer uses them unless the user changes them; before
+ * this, the side was forgotten between messages (live 2026-12-02: "read from Broadcore's side", then "which side are you on?").
+ */
+export interface SessionSettings {
+  /** The party the user represents, as the document names it. */
+  ourSide?: string | null;
+  /** The user's role in their own words (customer, supplier, employer…). */
+  ourRole?: string | null;
+  /** The country or jurisdiction whose law and practice matter for this conversation. */
+  country?: string | null;
+  strictness?: "lenient" | "standard" | "strict" | null;
+  playbookDocId?: string | null;
+  /** Who set them last: the user in the app, or the agent from what the user wrote. */
+  setBy?: "user" | "agent" | null;
+  updatedAt?: string | null;
+}
+
+const SETTING_KEYS = ["ourSide", "ourRole", "country", "strictness", "playbookDocId", "setBy", "updatedAt"] as const;
+
+/** The saved settings with a patch applied: undefined keeps a field, null or "" clears it. */
+export function mergeSettings(current: SessionSettings, patch: Partial<SessionSettings>): SessionSettings {
+  const out: SessionSettings = { ...current };
+  for (const key of SETTING_KEYS) {
+    if (!(key in patch) || patch[key] === undefined) continue;
+    const value = patch[key];
+    if (value === null || (typeof value === "string" && !value.trim())) delete out[key];
+    else (out as Record<string, unknown>)[key] = typeof value === "string" ? value.trim().slice(0, 200) : value;
+  }
+  return out;
 }
 
 export interface ConversationMessage {
@@ -140,6 +179,13 @@ export class InMemoryAnalysisStore implements AnalysisStore {
     if (existing && existing.compactedThroughSeq > memory.compactedThroughSeq) return;
     this.memories.set(memory.sessionId, structuredClone(memory));
   }
+  private settings = new Map<string, SessionSettings>();
+  async getSessionSettings(sessionId: string) { return structuredClone(this.settings.get(sessionId) ?? {}); }
+  async saveSessionSettings(sessionId: string, patch: Partial<SessionSettings>) {
+    const next = mergeSettings(this.settings.get(sessionId) ?? {}, patch);
+    this.settings.set(sessionId, next);
+    return structuredClone(next);
+  }
 }
 
 export interface Queryable {
@@ -152,6 +198,7 @@ CREATE TABLE IF NOT EXISTS analysis_sessions (
   owner_user_id TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE analysis_sessions ADD COLUMN IF NOT EXISTS settings JSONB;
 CREATE TABLE IF NOT EXISTS analysis_documents (
   session_id TEXT NOT NULL REFERENCES analysis_sessions(id) ON DELETE CASCADE,
   id TEXT NOT NULL,
@@ -258,6 +305,14 @@ export class PostgresAnalysisStore implements AnalysisStore {
     const { rows } = await this.db.query("SELECT payload FROM analysis_documents WHERE session_id = $1 ORDER BY ord", [sessionId]);
     return rows.map(r => parse<AnalysisDocument>(r.payload));
   }
+  async listIntakeInputs(sessionId: string): Promise<IntakeInput[]> {
+    const { rows } = await this.db.query(`SELECT jsonb_build_object(
+      'id', id, 'name', name, 'pageBreaks', payload->'pageBreaks', 'profile', payload->'profile',
+      'references', payload->'references', 'links', payload->'links', 'warnings', payload->'warnings'
+    ) AS intake FROM analysis_documents
+    WHERE session_id = $1 AND COALESCE(payload->>'fetched', payload->>'derivedFrom') IS NULL ORDER BY ord`, [sessionId]);
+    return rows.map(row => parse<IntakeInput>(row.intake));
+  }
   async saveRun(run: ComplianceRun) {
     await this.db.query(`INSERT INTO analysis_runs (session_id, id, status, payload) VALUES ($1, $2, $3, $4)
       ON CONFLICT (session_id, id) DO UPDATE SET status = EXCLUDED.status, payload = EXCLUDED.payload, updated_at = now()`,
@@ -355,6 +410,18 @@ export class PostgresAnalysisStore implements AnalysisStore {
       WHERE analysis_session_memory.compacted_through_seq <= EXCLUDED.compacted_through_seq`,
     [memory.sessionId, memory.compactedThroughSeq, memory.summary,
       memory.structured ? JSON.stringify(memory.structured) : null, memory.updatedAt]);
+  }
+  async getSessionSettings(sessionId: string): Promise<SessionSettings> {
+    const { rows } = await this.db.query("SELECT settings FROM analysis_sessions WHERE id = $1", [sessionId]);
+    return rows[0]?.settings ? parse<SessionSettings>(rows[0].settings) : {};
+  }
+  async saveSessionSettings(sessionId: string, patch: Partial<SessionSettings>): Promise<SessionSettings> {
+    const values = mergeSettings({}, patch);
+    const cleared = SETTING_KEYS.filter(key => patch[key] !== undefined && values[key] === undefined);
+    const { rows } = await this.db.query(`UPDATE analysis_sessions
+      SET settings = (COALESCE(settings, '{}'::jsonb) - $3::text[]) || $2::jsonb
+      WHERE id = $1 RETURNING settings`, [sessionId, JSON.stringify(values), cleared]);
+    return rows[0]?.settings ? parse<SessionSettings>(rows[0].settings) : {};
   }
 }
 

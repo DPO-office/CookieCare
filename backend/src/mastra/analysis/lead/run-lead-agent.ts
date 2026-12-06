@@ -4,17 +4,21 @@ import { ANALYSIS_MODELS, doReasoningOptions } from "../agents/model/index.js";
 import type { RuleCatalog } from "../catalog.js";
 import { newId } from "../schemas/common.js";
 import type { LinkedDocument } from "../schemas/ledger.js";
-import type { PastedDocMeta, TraceStep } from "../schemas/trace.js";
+import type { EvidenceCitation, PastedDocMeta, TraceStep } from "../schemas/trace.js";
 import { finalizeTraceSteps, formatTraceSummary, joinShort, makeTraceStep, upsertTraceStep } from "../schemas/trace.js";
 import type { ComplianceDeps } from "../specialists/compliance/run-compliance-check.js";
 import type { AnalysisDocument } from "../schemas/document.js";
 import type { AnalysisStore } from "../storage.js";
 import { linkKey } from "../tools/document-tools.js";
 import type { LeadContext } from "../tools/lead-tools.js";
+import { settingsNote } from "../tools/lead-tools.js";
 import type { ModelCall } from "../utils/assess.js";
 import { fetchReference } from "../utils/fetch-reference.js";
 import type { FetchResult } from "../utils/fetch-reference.js";
 import { ensureProfiles } from "../utils/profile.js";
+import { analysisIntake } from "../utils/intake.js";
+import { clauseRefNotes, resolveClauseRefs } from "../utils/clause-refs.js";
+import { formatProblems } from "../utils/format-check.js";
 import { validateAnswer } from "../utils/validate-answer.js";
 import type { PresentationSkill } from "../skills/presentation/index.js";
 import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
@@ -34,7 +38,9 @@ import { outcomeLabels } from "../skills/user/rulebook.js";
 import type { Redline } from "../utils/redline.js";
 import { createRunSkillTool, newSkillRunState, skillNotDone } from "../specialists/skill/run-skill.js";
 import type { LoadedSkill, SkillPhase } from "../specialists/skill/run-skill.js";
-import type { AnswerProblem, AnswerSources } from "../utils/validate-answer.js";
+import type { AnswerProblem, AnswerSources, DocumentSearch } from "../utils/validate-answer.js";
+import { buildCoverage, coverageText, fullyReadDocuments } from "../utils/coverage.js";
+import type { Coverage, DocumentRead } from "../utils/coverage.js";
 
 export interface LeadDeps {
   store: AnalysisStore;
@@ -110,6 +116,10 @@ export interface LeadResult {
   durationMs: number;
   /** Compact one-line summary for the collapsed thinking pill. */
   traceSummary: string;
+  /** What the answer rests on, built by code (Tier 1-K). */
+  coverage: Coverage;
+  citations?: EvidenceCitation[];
+  intake: ReturnType<typeof analysisIntake>;
   /** The audit trail of a skill run, built by code from the recorded results and changes (most serious first). */
   auditTrail?: AuditTrail;
   /** Documents with suggested changes from this message: how many, and the working copy made for the editor. */
@@ -138,6 +148,10 @@ interface TurnFacts {
   /** Results the agent read: whole runs (or all, as "*") and single entries. */
   runsRead: Set<string>;
   entriesRead: Set<string>;
+  /** Whole-document searches made this turn (Tier 1-B: a claim that something is absent must rest on one). */
+  searches: DocumentSearch[];
+  /** Parts of documents the agent read this turn (Tier 1-K: what the answer rests on). */
+  reads: DocumentRead[];
 }
 
 function collectFacts(facts: TurnFacts, item: unknown): void {
@@ -145,7 +159,7 @@ function collectFacts(facts: TurnFacts, item: unknown): void {
   const r = result as Record<string, any> | undefined;
   if (!r || typeof r !== "object" || r.error) return;
   if (name === "verify_quote")
-    for (const q of r.results ?? []) if (q.found) facts.quotes.push({ docId: q.docId, text: q.exactWording, page: q.page ?? null, section: q.section ?? null });
+    for (const q of r.results ?? []) if (q.found) facts.quotes.push({ docId: q.docId, text: q.exactWording, page: q.page ?? null, section: q.section ?? null, start: q.start, end: q.end });
   if (name === "lookup_provision")
     for (const p of r.provisions ?? []) {
       facts.lawTexts.push({ citation: p.citation, text: p.text });
@@ -153,6 +167,20 @@ function collectFacts(facts: TurnFacts, item: unknown): void {
       for (const w of p.readWith ?? []) facts.lawTexts.push({ citation: w.citation, text: w.text });
       for (const d of p.definitions ?? []) facts.lawTexts.push({ citation: `definition of ${d.term}`, text: d.text });
     }
+  if (name === "search_document" && typeof args.query === "string" && typeof args.docId === "string")
+    facts.searches.push({ docId: args.docId, terms: [args.query], hits: Array.isArray(r.results) ? r.results.length : 0 });
+  if (name === "find_phrases" && Array.isArray(args.phrases) && typeof args.docId === "string")
+    facts.searches.push({ docId: args.docId, terms: args.phrases.filter((p: unknown): p is string => typeof p === "string"),
+      hits: typeof r.total === "number" ? r.total : 0, exact: true });
+  if (typeof args.docId === "string") {
+    const partial = r.truncated || args.fromBlock ? " (partial)" : "";
+    if (name === "read_section") facts.reads.push({ docId: args.docId,
+      what: `${typeof r.section === "string" ? r.section : `section ${String(args.section ?? "")}`}${partial}` });
+    if (name === "read_page") facts.reads.push({ docId: args.docId,
+      what: `page ${typeof r.pages === "string" ? r.pages : String(args.page ?? "")}${partial}` });
+    if (name === "read_definitions") facts.reads.push({ docId: args.docId, what: "defined terms" });
+    if (name === "follow_references") facts.reads.push({ docId: args.docId, what: `cross-references of ${String(args.section ?? "")}` });
+  }
   if (name === "ledger_report") facts.runsRead.add(typeof args.runId === "string" ? args.runId : "*");
   if (name === "ledger_query") for (const e of r.entries ?? []) if (e.entryId) facts.entriesRead.add(e.entryId);
 }
@@ -316,10 +344,11 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     traceSteps = upsertTraceStep(traceSteps, step);
     deps.onTrace?.(step);
   };
-  const [documents, runs, savedLinks] = await Promise.all([
+  const [documents, runs, savedLinks, settings] = await Promise.all([
     deps.store.listDocuments(input.sessionId),
     deps.store.listRuns(input.sessionId),
     deps.store.listLinks(input.sessionId),
+    deps.store.getSessionSettings(input.sessionId),
   ]);
   // Merge persisted session links, links recorded on earlier runs, and fetched snapshot documents (remembering failures too).
   const linkMap = new Map<string, LinkedDocument>();
@@ -340,7 +369,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     cards: new Map(), fetcher: deps.fetchReference ?? (url => fetchReference(url)),
     links: { list: links, save: () => deps.store.saveLinks(input.sessionId, links) },
     onTrace: emitTrace,
-    userMessage: userMessageForBrief, runsTouched: [] };
+    userMessage: userMessageForBrief, runsTouched: [], settings };
 
   const unprofiled = ctx.documents.filter(d => !d.profile && !d.derivedFrom && !d.fetched);
   if (unprofiled.length) {
@@ -369,6 +398,11 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       { stage: "documents", ...(detail ? { detail: withoutBlockRefs(detail) } : {}) },
     ));
   }
+  // Tier 1-A: parts of a document the user named ("clause 4") are found in the outline by code before anyone reads them.
+  // The knowledge base's law names tell "article 5 of gdpr" (a law) from "clause 5 of the agreement" (the document).
+  const knownLaws = await deps.catalog.listRegimes(input.actorId)
+    .then(rs => rs.flatMap(r => [r.shortName, r.id.split("-")[0] ?? ""]), () => [] as string[]);
+  const appNotes = [...(input.notes ?? []), ...clauseRefNotes(resolveClauseRefs(input.message, ctx.documents, knownLaws))];
   const compactorCall = deps.compactor ?? deps.profiler ?? deps.assessor;
   const workingTokens = deps.compaction?.workingTokens ?? workingContextBudget(deps.leadModel);
   const keepTail = deps.compaction?.keepTail ?? COMPACTION_DEFAULTS.keepTailMessages;
@@ -396,11 +430,28 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   const agent = createLeadAgent(ctx, deps.leadModel, { specialistModel: deps.specialistModel, assessor: deps.assessor,
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
-    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...(input.notes ?? []), ...skillNotes], { writer: !!deps.writerModel,
+    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes], { writer: !!deps.writerModel,
     sessionMemory: memory?.summary ?? null, ...(skillTool ? { extraTools: { run_skill: skillTool } } : {}) });
 
   const toolsCalled: string[] = [];
-  const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set() };
+  const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set(), searches: [], reads: [] };
+  /** Tier 1-K: what this answer rests on, from what was actually done (read fresh: a check may have just finished). */
+  const coverageNow = async (): Promise<Coverage> => {
+    const answerLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
+    const runsNow = (await Promise.all([...new Set(ctx.runsTouched)].map(id => deps.store.getRun(input.sessionId, id))))
+      .filter((r): r is NonNullable<typeof r> => !!r);
+    const quoteKeys = new Set([...turnFacts.quotes.map(q => `${q.docId}:${q.text.slice(0, 80)}`),
+      ...answerLedger.flatMap(e => e.elements.flatMap(el => el.quotes.map(q => `${q.docId}:${q.start}:${q.end}`)))]);
+    const recordedSides = [...new Set(answerLedger.filter(e => e.status !== "superseded")
+      .flatMap(e => e.perspective ? [e.perspective] : []))];
+    const side = recordedSides.length ? recordedSides.join(", ")
+      : runsNow.map(r => r.brief.facts.ourSide).find(Boolean) ?? ctx.settings?.ourSide ?? null;
+    return buildCoverage({ documents: ctx.documents, reads: turnFacts.reads, searches: turnFacts.searches, ledger: answerLedger,
+      runs: runsNow, quotesVerified: quoteKeys.size, side, notDone: await notDoneFor(ctx),
+      regimeNames: Object.fromEntries([...[...ctx.cards.values()].flat().map(c => [c.regimeId, c.regimeName] as const),
+        // Playbooks and review standards are read inside the check, not by the lead: their names come from the documents.
+        ...ctx.documents.filter(d => d.playbook).map(d => [`playbook:${d.id}`, d.playbook!.title?.trim() || d.name] as const)]) });
+  };
   const traceState: LeadTraceState = {
     readDocs: new Set(), readActions: [], kbItems: [], kbRegimeCount: null,
     quotesFound: 0, quotesMissing: 0, ledgerCount: 0, pastedCount: 0, whatIfCount: 0,
@@ -414,6 +465,9 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       ...c.definitions.map(d => d.text), ...(c.positions ? [c.positions.preferred, c.positions.fallback ?? "", c.positions.unacceptable ?? ""] : [])]),
     userTexts: [input.message, ...history.filter(m => m.role === "user").slice(-10).map(m => m.text)],
     ledger: await deps.store.listLedger(input.sessionId), runsThisTurn: ctx.runsTouched,
+    notDone: await notDoneFor(ctx), searches: turnFacts.searches, fullyRead: fullyReadDocuments(ctx.documents, turnFacts.reads),
+    lawCitations: [...[...ctx.cards.values()].flat().flatMap(c => [c.citation.label, ...c.linked.map(l => l.citation)]),
+      ...turnFacts.lawTexts.map(l => l.citation)],
   });
   // The answer check: one chance to fix what it finds, then the user is told what could not be confirmed.
   let revisions = 0;
@@ -473,7 +527,8 @@ ${turnStatus(ctx)}` : ""}` };
         const found = validateAnswer(draft, await sources());
         // When a writer presents the answer from the facts packet, its own review checks quotes, verdicts and gaps
         // on the real user-facing output; only bounce the lead back here if it drew a compliance conclusion without a check.
-        const problems = deps.writerModel ? found.filter(p => p.kind === "unrecorded_conclusion") : found;
+        // An unproven "the document has no …" also goes back to the analyst, who can search the whole document.
+        const problems = deps.writerModel ? found.filter(p => p.kind === "unrecorded_conclusion" || p.kind === "unproven_absence") : found;
         if (!problems.length) return;
         revisions++;
         return { continue: true, feedback: "Before this answer is shown, the system checked it against the documents and the recorded " +
@@ -492,6 +547,7 @@ ${turnStatus(ctx)}` : ""}` };
   let problems: AnswerProblem[] = [];
   let writer: LeadResult["writer"] = null;
   let presented = false;
+  let citations: EvidenceCitation[] | undefined;
   if (deps.writerModel && text.trim() && !deps.abortSignal?.aborted) {
     deps.onWriting?.();
     emitTrace(makeTraceStep("writer", "Drafting response", "running", {
@@ -501,19 +557,21 @@ ${turnStatus(ctx)}` : ""}` };
       const writeOnce = async (allowSendBack: boolean) => {
         const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
         const answerLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
-        const packet = buildFactsPacket({ userMessage: leadUserMessage, history: history.slice(-4), appNotes: [...(input.notes ?? []), ...redlineNotes(changes, ctx, answerLedger), ...(input.skill ? [
+        const packet = buildFactsPacket({ userMessage: leadUserMessage, history: history.slice(-4), appNotes: [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...redlineNotes(changes, ctx, answerLedger), ...(input.skill ? [
           `The user picked the skill "${input.skill.root.name}": the deliverables and format it asks for (described in the analyst's notes and the picked skill files) are the format the user chose.`] : [])],
           documents: ctx.documents,
           analystNotes: text, verifiedQuotes: turnFacts.quotes, lawTexts: turnFacts.lawTexts, links, notDone: await notDoneFor(ctx),
-          ledger: answerLedger });
+          ledger: answerLedger, coverage: coverageText(await coverageNow()) });
         return runWriter({ model: deps.writerModel!, allowSendBack,
           skills: [...(deps.presentationSkills ?? PRESENTATION_SKILLS), ...(input.skill ? skillForWriter(input.skill.root) : [])],
           ...(deps.onToken ? { onToken: deps.onToken } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
           ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
         packet, async draft => {
           const base = await sources();
-          return validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text),
-            ...changes.map(c => c.insertText).filter(Boolean)] });
+          return [...validateAnswer(draft, { ...base, lawTexts: [...base.lawTexts, ...turnFacts.lawTexts.map(l => l.text),
+            ...changes.map(c => c.insertText).filter(Boolean)] }),
+          // Tier 1-G: an explicit, countable format the user asked for. A picked skill's deliverables decide the format instead.
+          ...(input.skill ? [] : formatProblems(draft, input.message))];
         });
       };
       // The writer may send work back ONCE (it does so before writing): the lead does only that gap, reusing recorded
@@ -532,6 +590,7 @@ ${turnStatus(ctx)}` : ""}` };
       }
       if (written.text.trim()) {
         text = written.text;
+        citations = written.citations;
         problems = written.problems;
         presented = true;
       } else {
@@ -560,9 +619,15 @@ ${turnStatus(ctx)}` : ""}` };
       }));
     }
   }
-  if (!presented) problems = text.trim() ? validateAnswer(text, await sources()) : [];
-  if (problems.length) text = `${text}\n\n---\nNote from the system: these points could not be confirmed against the documents ` +
-    `and recorded results:\n${problems.map(p => `- ${p.detail}`).join("\n")}`;
+  if (!presented && text.trim()) {
+    problems = [...validateAnswer(text, await sources()), ...(input.skill ? [] : formatProblems(text, input.message))];
+  }
+  const disclosed = problems.filter(p => p.kind !== "format");
+  if (disclosed.length) text = `${text}\n\n---\nNote from the system: these points could not be confirmed against the documents ` +
+    `and recorded results:\n${disclosed.map(p => `- ${p.detail}`).join("\n")}`;
+  if (problems.some(p => p.kind === "format")) {
+    text += "\n\n> This response did not meet the requested format.";
+  }
 
   const redlines = await deliverRedlines(deps, input.actorId, input.sessionId, ctx);
   if (redlines.length) text = `${text}\n\n---\n${redlines.map(r => `**Suggested changes:** ${r.count} change${r.count === 1 ? "" : "s"} to ${r.docName}` +
@@ -594,6 +659,7 @@ ${turnStatus(ctx)}` : ""}` };
   const quoteKeys = new Set<string>();
   for (const q of turnFacts.quotes) quoteKeys.add(`${q.docId}:${q.text.slice(0, 80)}`);
   for (const e of touchedLedger) for (const el of e.elements) for (const q of el.quotes) quoteKeys.add(`${q.docId}:${q.start}:${q.end}`);
+  const coverage = await coverageNow();
   const stops = { lead: guard.stopReason({ steps: leadSteps, aborted: !!deps.abortSignal?.aborted }), writer: writer?.stopReason ?? null };
   const finalSteps = finalizeTraceSteps(traceSteps);
   const durationMs = Math.max(0, Date.now() - startedAt);
@@ -618,7 +684,8 @@ ${turnStatus(ctx)}` : ""}` };
   await deps.store.appendMessage({
     id: newId("m"), sessionId: input.sessionId, role: "assistant", text, createdAt: new Date().toISOString(),
     meta: {
-      traceSteps: finalSteps, durationMs, traceSummary,
+      traceSteps: finalSteps, durationMs, traceSummary, coverage,
+      ...(citations?.length ? { citations } : {}),
       ...(uniqueRunIds.length ? { runIds: uniqueRunIds } : {}),
       ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}), ...(auditTrail ? { auditTrail } : {}),
     },
@@ -639,8 +706,8 @@ ${turnStatus(ctx)}` : ""}` };
   }
   return {
     text, toolsCalled, runIds: uniqueRunIds, profiled: profiled.calls, check: { revisions, problems }, writer, stops,
-    traceSteps: finalSteps, durationMs, traceSummary, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
-    ...(auditTrail ? { auditTrail } : {}),
+    traceSteps: finalSteps, durationMs, traceSummary, coverage, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
+    intake: analysisIntake(ctx.documents), ...(auditTrail ? { auditTrail } : {}), ...(citations?.length ? { citations } : {}),
   };
 }
 

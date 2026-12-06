@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CustomFolder, SavedDraft, Message, AnswerStyle, AnalysisDepth, type AnalysisTraceStep } from "../types";
+import { CustomFolder, SavedDraft, Message, type MessageAttachment, AnswerStyle, AnalysisDepth, type AnalysisTraceStep, type ReviewContext } from "../types";
 import { collectAnalysisDocumentIds } from "../documentSelection";
 import type { EphemeralFile } from "./useAnalyzeData";
 import { createStreamingStore, type StreamingStore } from "../streamingStore";
@@ -49,6 +49,7 @@ export function useAnalysis(authToken: string) {
   const [chatMessages, setChatMessages] = useState<Message[]>([]);
   const [showCopyToast, setShowCopyToast] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [review, setReview] = useState<ReviewContext | null>(null);
   const [openQuestions, setOpenQuestions] = useState<AnalysisOpenQuestion[]>([]);
   const [askResolved, setAskResolved] = useState(false);
   const [activeTraceSteps, setActiveTraceSteps] = useState<AnalysisTraceStep[]>([]);
@@ -142,7 +143,11 @@ export function useAnalysis(authToken: string) {
     scheduleProgressUpdate(message);
   };
 
-  const beginStreamingReply = (userText: string, replaceThread: boolean): number => {
+  const beginStreamingReply = (
+    userText: string,
+    replaceThread: boolean,
+    attachments?: MessageAttachment[]
+  ): number => {
     const turnGen = ++turnGenRef.current;
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
@@ -151,9 +156,14 @@ export function useAnalysis(authToken: string) {
     setChatMessages((prev) => {
       const base = replaceThread ? [] : prev.filter((m) => !m.loading && !m.streaming);
       const hasUser = Boolean(userText) && base.some((m) => m.sender === "user" && m.text === userText);
+      const userMsg: Message = {
+        sender: "user",
+        text: userText,
+        ...(attachments?.length ? { attachments } : {}),
+      };
       return [
         ...base,
-        ...(hasUser || !userText ? [] : [{ sender: "user" as const, text: userText }]),
+        ...(hasUser || !userText ? [] : [userMsg]),
         { sender: "gemini" as const, text: "", streaming: true },
       ];
     });
@@ -224,6 +234,13 @@ export function useAnalysis(authToken: string) {
       Array.isArray(serverSteps) && serverSteps.length > 0 ? serverSteps : finalizedLiveSteps();
     const finalDurationMs = outcome.result?.durationMs ?? elapsedMs;
     const finalTraceSummary = outcome.result?.traceSummary;
+    const reviewResult = outcome.result;
+    if (reviewResult?.title?.trim()) {
+      setActiveReportDocName(reviewResult.title.trim());
+    }
+    if (reviewResult?.intake && reviewResult.settings) {
+      setReview({ intake: reviewResult.intake, settings: reviewResult.settings });
+    }
     resetTraceSteps(false);
     cancelProgressFlush();
 
@@ -244,6 +261,8 @@ export function useAnalysis(authToken: string) {
       ...(outcome.kind === "success" && outcome.result?.redlines?.length
         ? { redlines: outcome.result.redlines, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}) } : {}),
       ...(outcome.kind === "success" && outcome.result?.auditTrail ? { auditTrail: outcome.result.auditTrail } : {}),
+      ...(outcome.result?.coverage ? { coverage: outcome.result.coverage } : {}),
+      ...(outcome.result?.citations?.length ? { citations: outcome.result.citations, sessionId: outcome.result.sessionId } : {}),
     };
     setChatMessages((prev) => {
       const withoutLoading = prev.filter((m) => !m.loading);
@@ -276,7 +295,8 @@ export function useAnalysis(authToken: string) {
     analysisDepth: AnalysisDepth,
     promptLibraryId?: string,
     playbookDocId?: string | null,
-    skillId?: string | null
+    skillId?: string | null,
+    attachments?: MessageAttachment[]
   ) => {
     const { documentIds, firstTitle } = collectAnalysisDocumentIds(folders, savedDrafts, ephemeralFiles);
 
@@ -312,6 +332,7 @@ export function useAnalysis(authToken: string) {
     setOpenQuestions([]);
     setAskResolved(false);
     setSessionId(null);
+    setReview(null);
     streamBufferRef.current = "";
     streamingStoreRef.current.setText("");
     resetTraceSteps(true);
@@ -319,7 +340,7 @@ export function useAnalysis(authToken: string) {
     setIsAnalyzing(true);
     setAnalysisError("");
     setAnalysisProgress("Thinking…");
-    const turnGen = beginStreamingReply(customPromptText.trim(), true);
+    const turnGen = beginStreamingReply(customPromptText.trim(), true, attachments);
 
     try {
       const jobId = await enqueueAnalysisJob(authToken, "/api/analysis/run", {
@@ -329,6 +350,7 @@ export function useAnalysis(authToken: string) {
         promptLibraryId: promptLibraryId || undefined,
         answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
+        ...(playbookDocId ? { settings: { playbookDocId } } : {}),
         ...(skillId ? { skillId } : {}),
       });
       currentJobIdRef.current = jobId;
@@ -439,7 +461,8 @@ export function useAnalysis(authToken: string) {
     ephemeralFiles: EphemeralFile[] = [],
     skillId?: string | null,
     extraDocumentIds: string[] = [],
-    extraPlaybookDocId: string | null = null
+    extraPlaybookDocId: string | null = null,
+    attachments?: MessageAttachment[]
   ) => {
     const trimmed = userText.trim();
     if (!trimmed) return;
@@ -487,7 +510,7 @@ export function useAnalysis(authToken: string) {
     setAnalysisError("");
     setAnalysisProgress("Thinking…");
     resetTraceSteps(true);
-    const turnGen = beginStreamingReply(trimmed, false);
+    const turnGen = beginStreamingReply(trimmed, false, attachments);
 
     try {
       const jobId = await enqueueAnalysisJob(authToken, "/api/analysis/run", {
@@ -498,6 +521,7 @@ export function useAnalysis(authToken: string) {
         sessionId: sessionId || undefined,
         answerStyle: wireAnswerStyle(answerStyle),
         thinkingMode: analysisDepth,
+        ...(extraPlaybookDocId ? { settings: { playbookDocId: extraPlaybookDocId } } : {}),
         ...(effectiveSkillId ? { skillId: effectiveSkillId } : {}),
       });
       currentJobIdRef.current = jobId;
@@ -546,7 +570,8 @@ export function useAnalysis(authToken: string) {
   const restoreSession = (
     messages: Message[],
     docName: string,
-    restoredSessionId?: string | null
+    restoredSessionId?: string | null,
+    restoredReview?: ReviewContext
   ) => {
     if (messages.length === 0) return;
 
@@ -560,6 +585,7 @@ export function useAnalysis(authToken: string) {
     setOpenQuestions([]);
     setAskResolved(false);
     setSessionId(restoredSessionId || null);
+    setReview(restoredReview ?? null);
     runContextRef.current = null;
     setActiveReportDocName(docName);
     setChatMessages(messages);
@@ -624,6 +650,8 @@ export function useAnalysis(authToken: string) {
     openQuestions,
     askResolved,
     sessionId,
+    review,
+    setReview,
     activeTraceSteps,
     turnStartedAt,
     handleStartAnalysis,

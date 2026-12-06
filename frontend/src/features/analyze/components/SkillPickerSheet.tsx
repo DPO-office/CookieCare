@@ -162,7 +162,7 @@ export function SkillPickerSheet({
               className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-[#FAFAFB] px-3 py-2 text-[12.5px] font-medium text-[#18181B] transition-colors hover:border-[#D0D5DD] hover:bg-[#F4F4F5] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FileUp className="h-3.5 w-3.5 text-[#52525B]" strokeWidth={1.8} />
-              <span>Upload skill</span>
+              <span>Upload .zip / .md</span>
             </button>
           </div>
 
@@ -176,7 +176,7 @@ export function SkillPickerSheet({
           <input
             ref={fileInput}
             type="file"
-            accept=".md,.markdown,.txt"
+            accept=".zip,.md,.markdown,.txt,application/zip,application/x-zip-compressed"
             multiple
             hidden
             onChange={(e) => void handleUpload(e.target.files)}
@@ -341,7 +341,7 @@ export function SkillPickerSheet({
               <p className="m-0 px-3 py-8 text-center text-[12.5px] text-[#98A2B3]">
                 {searchQuery
                   ? "No matching skills."
-                  : "Upload a skill folder or SKILL.md above to add one."}
+                  : "Upload a .zip, skill folder, or SKILL.md above to add one."}
               </p>
             )}
           </div>

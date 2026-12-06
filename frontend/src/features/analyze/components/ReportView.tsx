@@ -1,16 +1,17 @@
 import { RedlineActions } from "./RedlineActions";
 import React, { useRef, useEffect, useState, useMemo, memo, useSyncExternalStore } from "react";
 import {
-  ArrowLeft,
   Copy,
   Printer,
   Check,
   ExternalLink,
+  FileText,
+  Folder,
+  Layers,
   Link2,
-  History,
   X,
 } from "lucide-react";
-import type { AnalysisDepth, AnalysisTraceStep, Message, PendingUpload } from "../types";
+import type { AnalysisDepth, AnalysisTraceStep, EvidenceCitation, Message, PendingUpload } from "../types";
 import type { SelectedDocument } from "../documentSelection";
 import { renderContentText, StreamingPlainText } from "../utils";
 import { ensureAnalyzeStyles } from "../ensureAnalyzeStyles";
@@ -21,6 +22,7 @@ import QuestionLibraryModal from "./QuestionLibraryModal";
 import { AnalysisComposer } from "./AnalysisComposer";
 import { ThinkingSteps } from "./ThinkingSteps";
 import { LoraAvatar } from "../../../shared/components/LoraAvatar";
+import { CitationButtons, FindingActions } from "./ReviewEvidence";
 
 function hasWideTableInMessages(messages: Message[]): boolean {
   return messages.some((m) => {
@@ -83,6 +85,10 @@ interface ReportViewProps {
   onSetSkill?: (skillId: string) => void;
   onOpenSkills?: () => void;
   validationMessage?: string;
+  reviewSettings?: React.ReactNode;
+  reviewSettingsSaving?: boolean;
+  intake?: React.ReactNode;
+  onOpenCitation?: (sessionId: string, citation: EvidenceCitation) => void;
 }
 
 /** Unique source entry for the references panel */
@@ -439,7 +445,9 @@ interface ReportMessageListProps {
   onAskSubmit?: (answers: Record<string, string>) => void;
   onCopy: () => void;
   onPrint: () => void;
-  onStop?: () => void;
+  onOpenCitation?: (sessionId: string, citation: EvidenceCitation) => void;
+  onNextStep?: (text: string) => void;
+  nextStepsDisabled?: boolean;
 }
 
 const ReportMessageList = memo(function ReportMessageList({
@@ -452,9 +460,11 @@ const ReportMessageList = memo(function ReportMessageList({
   activeTraceSteps,
   turnStartedAt,
   onAskSubmit,
-  onStop,
   onCopy,
   onPrint,
+  onOpenCitation,
+  onNextStep,
+  nextStepsDisabled,
 }: ReportMessageListProps) {
   const primaryReport = chatMessages.find(
     (m) => m.sender === "gemini" && !m.loading && !m.streaming && Boolean(m.text)
@@ -483,7 +493,43 @@ const ReportMessageList = memo(function ReportMessageList({
 
         if (isUser) {
           return (
-            <div key={idx} className="analyze-report-message no-print flex justify-end">
+            <div key={idx} className="analyze-report-message no-print flex flex-col items-end gap-1.5">
+              {message.attachments && message.attachments.length > 0 && (
+                <div className="flex max-w-[min(85%,38rem)] flex-wrap justify-end gap-1.5">
+                  {message.attachments.map((att, aIdx) =>
+                    att.kind === "skill" ? (
+                      <span
+                        key={`${att.kind}-${att.label}-${aIdx}`}
+                        title={att.label}
+                        className="inline-flex max-w-[240px] items-center gap-1.5 rounded-xl border border-[#C7D2FE] bg-[#EEF2FF] px-2.5 py-1.5 text-[12px] font-medium text-[#3730A3] shadow-[0_1px_2px_rgba(16,24,40,0.03)]"
+                      >
+                        <Layers className="h-3.5 w-3.5 shrink-0 text-[#4F5BD9]" strokeWidth={1.9} />
+                        <span className="truncate">{att.label}</span>
+                      </span>
+                    ) : (
+                      <span
+                        key={`${att.kind}-${att.label}-${aIdx}`}
+                        title={att.label}
+                        className="inline-flex max-w-[260px] items-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#1F2937] shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+                      >
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[#EEF2FF] text-[#4F5BD9]">
+                          {att.kind === "folder" ? (
+                            <Folder className="h-3 w-3" strokeWidth={2} />
+                          ) : (
+                            <FileText className="h-3 w-3" strokeWidth={2} />
+                          )}
+                        </span>
+                        <span className="truncate">{att.label}</span>
+                        {att.isPlaybook && (
+                          <span className="shrink-0 rounded-md bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#4F5BD9]">
+                            Playbook
+                          </span>
+                        )}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
               <div className="analyze-user-bubble max-w-[min(80%,36rem)] whitespace-pre-wrap px-4 py-2.5">
                 {renderUserMessageWithLinks(message.text)}
               </div>
@@ -508,21 +554,14 @@ const ReportMessageList = memo(function ReportMessageList({
 
             {hasTrace || message.text ? (
               <div className="min-w-0">
+                {!isStreamingMsg && (message.coverage?.standards?.length ?? 0) > 0 && onNextStep && <FindingActions onSend={onNextStep} disabled={nextStepsDisabled} />}
                 {isStreamingMsg && streamingStore ? (
-                  <>
-                    <LiveThinkingPanel
-                      store={streamingStore}
-                      steps={activeTraceSteps}
-                      progressMessage={progressMessage}
-                      startedAt={turnStartedAt}
-                    />
-                    {onStop && (
-                      <button type="button" onClick={onStop}
-                        className="no-print mt-1.5 inline-flex items-center gap-1.5 rounded-lg border border-[#E4E7EC] bg-white px-2.5 py-1 text-[12px] text-[#344054] hover:bg-[#F9FAFB]">
-                        <span className="inline-block h-2.5 w-2.5 rounded-[2px] bg-[#344054]" /> Stop
-                      </button>
-                    )}
-                  </>
+                  <LiveThinkingPanel
+                    store={streamingStore}
+                    steps={activeTraceSteps}
+                    progressMessage={progressMessage}
+                    startedAt={turnStartedAt}
+                  />
                 ) : (message.traceSteps?.length || message.traceSummary) ? (
                   <ThinkingSteps
                     steps={message.traceSteps ?? []}
@@ -543,6 +582,9 @@ const ReportMessageList = memo(function ReportMessageList({
                     renderContentText(message.text)
                   ) : null}
                 </div>
+                {!isStreamingMsg && message.sessionId && !!message.citations?.length && onOpenCitation ? (
+                  <CitationButtons citations={message.citations} onOpen={citation => onOpenCitation(message.sessionId!, citation)} />
+                ) : null}
                 {!isStreamingMsg && (message.redlines?.length || message.auditTrail) ? (
                   <RedlineActions redlines={message.redlines ?? []} sessionId={message.sessionId} auditTrail={message.auditTrail} />
                 ) : null}
@@ -627,6 +669,10 @@ export default function ReportView({
   onSetSkill,
   onOpenSkills,
   validationMessage,
+  reviewSettings: _reviewSettings,
+  reviewSettingsSaving,
+  intake,
+  onOpenCitation,
 }: ReportViewProps) {
   const reportBodyRef = useRef<HTMLDivElement>(null);
   const [questionModalOpen, setQuestionModalOpen] = useState(false);
@@ -670,7 +716,7 @@ export default function ReportView({
     };
   }, [isStreaming, streamingStore]);
 
-  const followUpBlocked = isStreaming || (openQuestions.length > 0 && !askResolved);
+  const followUpBlocked = isStreaming || reviewSettingsSaving || (openQuestions.length > 0 && !askResolved);
 
   const handleSendFollowUp = () => {
     const text = chatInput.trim();
@@ -776,32 +822,45 @@ export default function ReportView({
             style={{ ["--analyze-col-max-width" as string]: columnMaxWidth }}
           >
             {/* Header */}
-            <header className="no-print flex shrink-0 items-center justify-center px-6 pt-4 pb-2">
+            <header className="no-print flex shrink-0 items-center justify-center border-b border-[#EAECF0]/80 bg-white/85 px-6 py-2.5 backdrop-blur-md">
               <div
-                className="analyze-chat-session flex h-11 w-full items-center justify-between gap-3 pl-3 pr-2"
+                className="analyze-chat-session flex h-9 w-full items-center justify-between gap-3"
                 style={{ maxWidth: columnMaxWidth }}
               >
-                <button
-                  type="button"
-                  onClick={onBack}
-                  className="flex min-w-0 cursor-pointer items-center gap-2.5 border-none bg-transparent p-0 text-left"
-                >
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#EEF2FF] text-[#4F5BD9]">
-                    <ArrowLeft className="h-4 w-4" strokeWidth={1.75} />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="m-0 truncate text-[13px] font-semibold leading-none tracking-[-0.02em] text-[#1a1a1a]">
-                      {activeReportDocName}
-                    </p>
-                  </div>
-                </button>
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-transparent bg-transparent px-2 text-[12.5px] font-medium text-[#475467] transition-colors hover:border-[#EAECF0] hover:bg-[#F9FAFB] hover:text-[#101828]"
+                    aria-label="Back to Analyze"
+                    title="New analysis"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M9.75 3.5L5.25 8L9.75 12.5"
+                        stroke="currentColor"
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span className="hidden sm:inline">Back</span>
+                  </button>
+                  <span className="h-4 w-px shrink-0 bg-[#E4E7EC]" aria-hidden="true" />
+                  <p
+                    className="m-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-[#101828]"
+                    title={activeReportDocName}
+                  >
+                    {activeReportDocName}
+                  </p>
+                </div>
 
                 <div className="flex items-center gap-2 shrink-0">
                   {hasRefs && (
                     <button
                       type="button"
                       onClick={() => setMobileRefsOpen(true)}
-                      className="lg:hidden no-print inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-semibold bg-[#EEF2FF] text-[#4F5BD9] hover:bg-[#e0e7ff] transition-colors"
+                      className="lg:hidden no-print inline-flex items-center gap-1.5 rounded-lg bg-[#EEF2FF] px-2.5 py-1 text-[12px] font-semibold text-[#4F5BD9] transition-colors hover:bg-[#e0e7ff]"
                     >
                       <Link2 className="h-3.5 w-3.5" />
                       <span>Refs ({allRefs.length})</span>
@@ -815,7 +874,10 @@ export default function ReportView({
                       className="no-print analyze-history-btn"
                       aria-label="Analysis history"
                     >
-                      <History className="h-[13px] w-[13px]" strokeWidth={1.75} />
+                      <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                        <rect x="2.5" y="3" width="13" height="12" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+                        <path d="M5.75 6.75H12.25M5.75 9.5H10.25M5.75 12.25H8.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                      </svg>
                       <span>History</span>
                     </button>
                   )}
@@ -824,6 +886,7 @@ export default function ReportView({
             </header>
 
             <div ref={reportBodyRef} className="analyze-report-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-4 pt-6">
+              {intake && <div className="mx-auto mb-5 w-full max-w-[840px]">{intake}</div>}
               <ReportMessageList
                 chatMessages={chatMessages}
                 openQuestions={openQuestions}
@@ -834,9 +897,11 @@ export default function ReportView({
                 activeTraceSteps={activeTraceSteps}
                 turnStartedAt={turnStartedAt}
                 onAskSubmit={onAskSubmit}
-                onStop={onStop}
                 onCopy={onCopy}
                 onPrint={onPrint}
+                onOpenCitation={onOpenCitation}
+                onNextStep={onSendFollowUp}
+                nextStepsDisabled={followUpBlocked}
               />
             </div>
 
@@ -856,6 +921,7 @@ export default function ReportView({
                 onTogglePlaybook={onToggleFollowUpPlaybook}
                 allowSinglePlaybookToggle
                 analysisDepth={analysisDepth}
+                showDepth
                 onSetAnalysisDepth={onSetAnalysisDepth ?? (() => {})}
                 skillOptions={skillOptions}
                 skillId={skillId}
@@ -864,6 +930,8 @@ export default function ReportView({
                 onOpenSkills={onOpenSkills}
                 canAnalyze={Boolean(chatInput.trim()) && !followUpBlocked}
                 isAnalyzing={followUpBlocked}
+                onStop={isStreaming ? onStop : undefined}
+                isStopping={progressMessage === "Stopping…"}
                 isUploading={isUploading}
                 pendingUploads={pendingUploads}
                 isDragging={isDragging}

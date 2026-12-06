@@ -121,6 +121,10 @@ test("truth check: system ids and unknown references are flagged; legal referenc
   assert.deepEqual(presentationProblems("Article 28(3)(b), Clause 9.2, section 4-a, p. 3 and https://x-y.example.com:443/a/b are fine. " +
     "A cost-benefit view, e-mail, 2026-11-30.", []), []);
   assert.equal(presentationProblems("ok", ["{{Q9}}"])[0]!.kind, "marker");
+  const facts = presentationProblems("(F11 covers the prohibition), see Q2 for the quote and see L3 for the source.", []);
+  assert.equal(facts[0]!.kind, "internal_id");
+  for (const id of ["F11", "Q2", "L3"]) assert.ok(facts[0]!.detail.includes(id), id);
+  assert.deepEqual(presentationProblems("Schedule F11 covers Q1 revenue. See clause L3.", []), []);
 });
 
 test("writer: loads a skill, writes freely, facts are filled in, the live text matches the final text", async () => {
@@ -158,6 +162,13 @@ test("writer: what the check finds goes back once; what is still wrong is return
     skills: PRESENTATION_SKILLS }, packet, async t => /compliant/.test(t) ? [{ kind: "unrecorded_conclusion" as const, detail: "no check recorded" }] : []);
   assert.equal(stuck.revisions, 1);
   assert.equal(stuck.problems[0]!.kind, "unrecorded_conclusion");
+
+  const fixedReference = await runWriter({ model: scriptedModel([
+    () => textStep("Notice is in writing (F11 covers the obligation)."),
+    () => textStep("The agreement requires written notice in clause 1.1."),
+  ], []) as never, skills: PRESENTATION_SKILLS }, packet, async () => []);
+  assert.equal(fixedReference.sentBack[0]![0]!.kind, "internal_id");
+  assert.doesNotMatch(fixedReference.text, /F11/);
 });
 
 test("lead → writer: verified quotes reach the writer, the user reads the writer's answer, a failed writer falls back", async () => {
@@ -199,6 +210,15 @@ test("lead → writer: verified quotes reach the writer, the user reads the writ
   { actorId: "alice", sessionId: b.sessionId, message: "How can this agreement be ended?" });
   assert.equal(fallback.writer?.failed, true);
   assert.match(fallback.text, /^Either party can end it on 90 days' written notice/);
+
+  const c = await setup();
+  const wrongFormat = await runLeadAgent({ store: c.store, catalog: c.catalog, assessor: profiler, leadModel: lead() as never,
+    specialistModel: scriptedModel([], []) as never,
+    writerModel: scriptedModel([() => textStep("Either party can end it."), () => textStep("Either party may terminate.")], []) as never },
+  { actorId: "alice", sessionId: c.sessionId, message: "Explain the termination right in 5 bullet points." });
+  assert.equal(wrongFormat.writer?.revisions, 1);
+  assert.match(wrongFormat.text, /did not meet the requested format/);
+  assert.doesNotMatch(wrongFormat.text, /could not be confirmed/);
 });
 
 test("writer prompt and skills: judgement, not templates", () => {

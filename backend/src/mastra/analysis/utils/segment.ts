@@ -158,7 +158,9 @@ export function segment(text: string, pageBreaks: number[] = []): { sections: Se
     let ref: string | null = null, level = 0, kind: Block["kind"] = "text";
     if ((match = keywordHeading(body))) ({ ref, level } = keywordRef(match[1]!, match[2]!));
     else if ((numbered = numberedRef(body)) !== null && !/^\d{4}\b/.test(body)) {
-      ref = numbered; level = ref.split(".").length;
+      // "7.0" is clause 7 written with a zero, the parent of 7.1, 7.2 (live MSA 2026-12-04: as a level-2 section, 7.1-7.9
+      // were its siblings, so reading clause 7 missed them, and 2.0-18.0 all sat under clause 1).
+      ref = numbered; level = ref.replace(/(\.0+)+\.?$/, "").split(".").length;
       // Numbering restarts inside an annex: keep the annex as the parent so "1." there is not the main "1.".
       if (annexContext) { ref = `${annexContext.ref}, ${ref}`; level += 1; }
     } else if ((match = ROMAN_SECTION.exec(body))) { ref = match[1]!; level = 1; }

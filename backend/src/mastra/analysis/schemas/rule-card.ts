@@ -35,7 +35,8 @@ export interface RuleRelation {
  * requirement from the request (the user's words, another document's clause, a skill step); unverified_law = a law
  * the KB does not have, from general knowledge. Every result carries it, so the report can label it.
  */
-export type RuleSource = "law" | "playbook" | "custom" | "unverified_law";
+/** issue = a risk the issue spotter found outside the standard (utils/issues), quoted from the document. */
+export type RuleSource = "law" | "playbook" | "custom" | "unverified_law" | "issue";
 
 /** One checkable rule, from the law (approved KB records), a playbook, or the request itself. */
 export interface RuleCard {

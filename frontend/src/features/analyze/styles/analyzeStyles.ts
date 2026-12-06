@@ -58,6 +58,220 @@ export const ANALYZE_STYLES = `
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* ── Upgraded Composer Toolbar Buttons & Animated Popover Menus ───────── */
+.analyze-toolbar-btn {
+  width: 2.125rem;
+  height: 2.125rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  background: #F4F6FB;
+  color: #475467;
+  flex-shrink: 0;
+  cursor: pointer;
+  border: 1px solid rgba(16, 24, 40, 0.06);
+  transition: background 160ms ease, color 160ms ease, border-color 160ms ease, transform 140ms ease, box-shadow 160ms ease;
+}
+.analyze-toolbar-btn:hover:not(:disabled) {
+  background: #EEF2FF;
+  color: #4F5BD9;
+  border-color: rgba(79, 91, 217, 0.22);
+  box-shadow: 0 1px 3px rgba(79, 91, 217, 0.12);
+}
+.analyze-toolbar-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.analyze-toolbar-btn.is-open,
+.analyze-toolbar-btn.is-active {
+  background: #EEF2FF;
+  color: #4F5BD9;
+  border-color: rgba(79, 91, 217, 0.28);
+  box-shadow: 0 0 0 3px rgba(79, 91, 217, 0.08);
+}
+.analyze-toolbar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.analyze-add-icon {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.analyze-add-icon.is-open {
+  transform: rotate(45deg);
+}
+
+.analyze-popover-menu {
+  position: absolute;
+  left: 0;
+  width: 264px;
+  background: #ffffff;
+  border-radius: 16px;
+  padding: 6px;
+  box-shadow:
+    0 1px 2px rgba(16, 24, 40, 0.04),
+    0 0 0 1px rgba(16, 24, 40, 0.07),
+    0 16px 36px -4px rgba(16, 24, 40, 0.14);
+  z-index: 9999;
+}
+.analyze-popover-menu--wide {
+  width: 292px;
+}
+.analyze-popover-menu.is-downward {
+  top: calc(100% + 8px);
+  transform-origin: top left;
+  animation: analyze-popover-down 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.analyze-popover-menu.is-upward {
+  bottom: calc(100% + 8px);
+  transform-origin: bottom left;
+  animation: analyze-popover-up 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes analyze-popover-down {
+  from { opacity: 0; transform: translateY(-6px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes analyze-popover-up {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.analyze-popover-header {
+  padding: 6px 9px 7px;
+  border-bottom: 1px solid #F2F4F7;
+  margin-bottom: 4px;
+}
+.analyze-popover-title {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #344054;
+}
+.analyze-popover-subtitle {
+  display: block;
+  margin-top: 1px;
+  font-size: 11px;
+  color: #98A2B3;
+}
+
+.analyze-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 9px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background 130ms ease, transform 120ms ease;
+}
+.analyze-popover-item:hover {
+  background: #F7F8FC;
+}
+.analyze-popover-item.is-active {
+  background: #EEF2FF;
+}
+.analyze-popover-item-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: #F9FAFB;
+  border: 1px solid #EAECF0;
+  color: #475467;
+}
+.analyze-popover-item-icon.is-indigo {
+  background: #EEF2FF;
+  border-color: rgba(79, 91, 217, 0.14);
+  color: #4F5BD9;
+}
+
+.analyze-popover-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #4F5BD9;
+  background: #EEF2FF;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.analyze-popover-connect-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: #344054;
+  background: #FFFFFF;
+  border: 1px solid #D0D5DD;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+.analyze-popover-item:hover .analyze-popover-connect-pill {
+  background: #4F5BD9;
+  border-color: #4F5BD9;
+  color: #FFFFFF;
+}
+
+.analyze-popover-footer-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: #4F5BD9;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 130ms ease;
+}
+.analyze-popover-footer-btn:hover {
+  background: #EEF2FF;
+}
+
+/* ── Connector Auth Modal ──────────────────────────────────────────────── */
+.analyze-connector-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(16, 24, 40, 0.42);
+  backdrop-filter: blur(3px);
+  animation: analyze-fade-in 150ms ease;
+}
+.analyze-connector-modal {
+  width: 100%;
+  max-width: 440px;
+  border-radius: 20px;
+  background: #ffffff;
+  padding: 20px;
+  box-shadow:
+    0 0 0 1px rgba(16, 24, 40, 0.06),
+    0 24px 48px -12px rgba(16, 24, 40, 0.22);
+  animation: analyze-modal-in 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes analyze-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes analyze-modal-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
 /* Active state — shown when a library resource (template/clause/rulebook) is selected */
 .analyze-enter-btn {
   width: 2.375rem;
@@ -136,29 +350,34 @@ export const ANALYZE_STYLES = `
   font-family: var(--font-sans);
 }
 
-/* History button — top-right of analyze landing */
+/* History button — refined minimal action pill */
 .analyze-history-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px 7px 11px;
-  border-radius: 9999px;
-  border: 1px solid rgba(16,24,40,0.08);
-  background: rgba(255,255,255,0.94);
-  color: #667085;
+  padding: 6px 11px 6px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(16, 24, 40, 0.08);
+  background: #ffffff;
+  color: #475467;
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  box-shadow: 0 1px 2px rgba(16,24,40,0.04);
+  transition: background 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
   white-space: nowrap;
 }
 .analyze-history-btn:hover {
-  background: #ffffff;
-  color: #1a1a1a;
-  box-shadow: 0 1px 3px rgba(16,24,40,0.08), 0 0 0 1px rgba(16,24,40,0.08);
+  background: #F9FAFB;
+  color: #101828;
+  border-color: rgba(16, 24, 40, 0.14);
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.06);
 }
 .analyze-history-btn svg {
+  color: #667085;
+  transition: color 150ms ease;
+}
+.analyze-history-btn:hover svg {
   color: #4F5BD9;
 }
 .analyze-depth-toggle {
@@ -1043,10 +1262,10 @@ export const ANALYZE_STYLES = `
 }
 
 .analyze-chat-session {
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid #ECEEF2;
-  border-radius: 999px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .analyze-report-scroll {

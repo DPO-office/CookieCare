@@ -1,5 +1,4 @@
 import { useState, useRef, useEffect } from "react";
-import { History } from "lucide-react";
 import { useAppContext } from "../../contexts/AppContext";
 import AiProgressOverlay from "../../shared/components/AiProgressOverlay";
 import SideDrawer from "./components/SideDrawer";
@@ -9,13 +8,16 @@ import { VaultPickerSheet } from "./components/VaultPickerSheet";
 import { SkillPickerSheet } from "./components/SkillPickerSheet";
 import { AnalysisStarters } from "./components/AnalysisStarters";
 import { AnalysisHistoryPanel } from "./components/AnalysisHistoryPanel";
+import { IntakeCard } from "./components/IntakeCard";
+import { PlaybookCheckModal } from "./components/PlaybookCheckModal";
+import { SourcePane } from "./components/SourcePane";
 import { useAnalyzeData } from "./hooks/useAnalyzeData";
 import { useAnalysis } from "./hooks/useAnalysis";
 import { useUpload } from "./hooks/useUpload";
 import { useAnalysisHistory } from "./hooks/useAnalysisHistory";
 import { getSelectedDocuments } from "./documentSelection";
 import { ACCEPTED_UPLOAD_ACCEPT_STRING } from "./constants";
-import type { AnswerStyle, AnalysisDepth, SidePanelType } from "./types";
+import type { AnswerStyle, AnalysisDepth, EvidenceCitation, MessageAttachment, SidePanelType } from "./types";
 import { createAnalyzeFolder } from "./api/analyzeApi";
 import { toPromptLibraryId } from "./api/analysisJobs";
 import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLandingStyles";
@@ -58,6 +60,9 @@ export default function InteractAnalyze() {
   const [skillId, setSkillId] = useState("");
   const { skills, options: skillOptions, draftCount: draftSkillCount, refresh: refreshSkills } = useAnalyzeSkills();
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [playbookPromptOpen, setPlaybookPromptOpen] = useState(false);
+  const [isUploadingPlaybook, setIsUploadingPlaybook] = useState(false);
+  const [playbookUploadError, setPlaybookUploadError] = useState("");
   const [validationMessage, setValidationMessage] = useState("");
 
   // ── Modal open flags ─────────────────────────────────────────────────────
@@ -70,8 +75,10 @@ export default function InteractAnalyze() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [sentSelectionKeys, setSentSelectionKeys] = useState<Set<string>>(() => new Set());
   const [followUpPlaybookDocId, setFollowUpPlaybookDocId] = useState<string | null>(null);
+  const [source, setSource] = useState<{ sessionId: string; citation: EvidenceCitation } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const playbookFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     ensureAnalyzeStyles();
@@ -111,8 +118,10 @@ export default function InteractAnalyze() {
     analysis.restoreSession(
       restored.messages,
       restored.docName,
-      restored.sessionId
+      restored.sessionId,
+      restored.review
     );
+    setSource(null);
   };
 
   const handleAddNewFolder = async (e: React.FormEvent) => {
@@ -130,25 +139,89 @@ export default function InteractAnalyze() {
     }
   };
 
+  const activeSkillOption = skillOptions.find((o) => o.value === skillId) ?? null;
+  const skillExpectsPlaybook = Boolean(
+    activeSkillOption &&
+      /playbook|redlin|review|audit|compliance|negotiat|contract/i.test(
+        `${activeSkillOption.label} ${activeSkillOption.description}`
+      )
+  );
+
+  const executeRunAnalysis = (
+    overridePlaybookDocId: string | null = playbookDocId,
+    extraEphemeralFiles: typeof ephemeralFiles = []
+  ) => {
+    const nextEphemeral = extraEphemeralFiles.length
+      ? [...ephemeralFiles, ...extraEphemeralFiles]
+      : ephemeralFiles;
+    const nextSentKeys = new Set(selectedDocuments.map((d) => `${d.type}:${d.id}`));
+    for (const f of extraEphemeralFiles) nextSentKeys.add(`ephemeral:${f.id}`);
+    const attachments: MessageAttachment[] = [
+      ...selectedDocuments.map((doc) => ({
+        kind: doc.type === "folder" ? ("folder" as const) : ("document" as const),
+        label: doc.title,
+        ...(doc.id === overridePlaybookDocId ? { isPlaybook: true } : {}),
+      })),
+      ...extraEphemeralFiles.map((f) => ({
+        kind: "document" as const,
+        label: f.title,
+        ...(f.id === overridePlaybookDocId ? { isPlaybook: true } : {}),
+      })),
+      ...(activeSkillOption ? [{ kind: "skill" as const, label: activeSkillOption.label }] : []),
+    ];
+    setValidationMessage("");
+    setSentSelectionKeys(nextSentKeys);
+    setFollowUpPlaybookDocId(null);
+    analysis.handleStartAnalysis(
+      folders,
+      savedDrafts,
+      nextEphemeral,
+      customPromptText,
+      answerStyle,
+      analysisDepth,
+      promptLibraryId,
+      overridePlaybookDocId,
+      skillId || null,
+      attachments
+    );
+  };
+
   const handleRunAnalysis = () => {
     if (!hasPrompt) {
       setValidationMessage("Tell LORA what you want to know, or pick a suggestion below.");
       return;
     }
-    setValidationMessage("");
-    setSentSelectionKeys(new Set(selectedDocuments.map((d) => `${d.type}:${d.id}`)));
-    setFollowUpPlaybookDocId(null);
-    analysis.handleStartAnalysis(
-      folders,
-      savedDrafts,
-      ephemeralFiles,
-      customPromptText,
-      answerStyle,
-      analysisDepth,
-      promptLibraryId,
-      playbookDocId,
-      skillId || null
-    );
+    if (skillExpectsPlaybook && selectedDocuments.length > 0 && !playbookDocId) {
+      setPlaybookUploadError("");
+      setPlaybookPromptOpen(true);
+      return;
+    }
+    executeRunAnalysis(playbookDocId);
+  };
+
+  const handlePlaybookFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    e.target.value = "";
+    if (!files?.length) return;
+    setPlaybookUploadError("");
+    setIsUploadingPlaybook(true);
+    try {
+      const result = await upload.quickUploadFiles(files);
+      if (result.fileIds.length > 0) {
+        const added = result.fileIds.map((id) => ({ id, title: result.fileTitles[id] || id }));
+        const newPlaybookId = result.fileIds[0]!;
+        addEphemeralFiles(added);
+        setPlaybookDocId(newPlaybookId);
+        setPlaybookPromptOpen(false);
+        executeRunAnalysis(newPlaybookId, added);
+      } else if (result.error) {
+        setPlaybookUploadError(result.error);
+      }
+    } catch (err) {
+      setPlaybookUploadError(err instanceof Error ? err.message : "Failed to upload playbook.");
+    } finally {
+      setIsUploadingPlaybook(false);
+    }
   };
 
   const handleRemoveDocument = (doc: (typeof selectedDocuments)[number]) => {
@@ -164,6 +237,14 @@ export default function InteractAnalyze() {
   const handleSendFollowUp = (text: string) => {
     const extraDocIds = collectDocumentIds(followUpDocuments);
     const pbId = followUpPlaybookDocId;
+    const attachments: MessageAttachment[] = [
+      ...followUpDocuments.map((doc) => ({
+        kind: doc.type === "folder" ? ("folder" as const) : ("document" as const),
+        label: doc.title,
+        ...(doc.id === pbId ? { isPlaybook: true } : {}),
+      })),
+      ...(activeSkillOption ? [{ kind: "skill" as const, label: activeSkillOption.label }] : []),
+    ];
     if (followUpDocuments.length > 0) {
       setSentSelectionKeys((prev) => {
         const next = new Set(prev);
@@ -181,7 +262,8 @@ export default function InteractAnalyze() {
       ephemeralFiles,
       skillId || null,
       extraDocIds,
-      pbId
+      pbId,
+      attachments
     );
   };
 
@@ -220,6 +302,7 @@ export default function InteractAnalyze() {
   };
 
   if (analysis.viewMode === "report") {
+    const documents = analysis.review?.intake ?? [];
     return (
       <>
         {!!analysis.analysisError && (
@@ -231,7 +314,7 @@ export default function InteractAnalyze() {
             subtitle={analysis.activeReportDocName || "document"}
             onRetry={() => {
               analysis.setAnalysisError("");
-              handleRunAnalysis();
+              executeRunAnalysis(playbookDocId);
             }}
             onDismiss={() => analysis.setAnalysisError("")}
           />
@@ -243,6 +326,7 @@ export default function InteractAnalyze() {
           onBack={() => {
             setSentSelectionKeys(new Set());
             setFollowUpPlaybookDocId(null);
+            setSource(null);
             analysis.setViewMode("form");
           }}
           onCopy={analysis.handleCopyReport}
@@ -286,7 +370,10 @@ export default function InteractAnalyze() {
             setSkillPickerOpen(true);
           }}
           validationMessage={validationMessage}
+          intake={documents.length > 0 ? <div className="space-y-2">{documents.map(doc => <IntakeCard key={doc.docId} document={doc} />)}</div> : null}
+          onOpenCitation={(sessionId, citation) => setSource({ sessionId, citation })}
         />
+        {source && <SourcePane authToken={authToken} sessionId={source.sessionId} citation={source.citation} onClose={() => setSource(null)} />}
         <input
           ref={fileInputRef}
           type="file"
@@ -342,7 +429,10 @@ export default function InteractAnalyze() {
             className="analyze-history-btn"
             aria-label="Analysis history"
           >
-            <History className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3" width="13" height="12" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M5.75 6.75H12.25M5.75 9.5H10.25M5.75 12.25H8.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
             <span>History</span>
           </button>
         </div>
@@ -358,7 +448,7 @@ export default function InteractAnalyze() {
               analysis.analysisError
                 ? () => {
                     analysis.setAnalysisError("");
-                    handleRunAnalysis();
+                    executeRunAnalysis(playbookDocId);
                   }
                 : undefined
             }
@@ -445,6 +535,37 @@ export default function InteractAnalyze() {
           className="hidden"
           onChange={handleFileInputChange}
         />
+        <input
+          ref={playbookFileInputRef}
+          type="file"
+          accept={ACCEPTED_UPLOAD_ACCEPT_STRING}
+          className="hidden"
+          onChange={handlePlaybookFileInputChange}
+        />
+
+        {playbookPromptOpen && activeSkillOption && (
+          <PlaybookCheckModal
+            skillName={activeSkillOption.label}
+            attachedDocuments={selectedDocuments}
+            isUploading={isUploadingPlaybook}
+            uploadError={playbookUploadError}
+            onUploadPlaybook={() => playbookFileInputRef.current?.click()}
+            onSelectFromVault={() => {
+              setPlaybookPromptOpen(false);
+              setVaultPickerOpen(true);
+            }}
+            onPickAttachedPlaybook={(docId) => {
+              setPlaybookDocId(docId);
+              setPlaybookPromptOpen(false);
+              executeRunAnalysis(docId);
+            }}
+            onContinueWithoutPlaybook={() => {
+              setPlaybookPromptOpen(false);
+              executeRunAnalysis(null);
+            }}
+            onClose={() => setPlaybookPromptOpen(false)}
+          />
+        )}
 
         {vaultPickerOpen && (
           <VaultPickerSheet

@@ -1,6 +1,6 @@
 import type { AnalysisDocument } from "../schemas/document.js";
 import type { LedgerEntry } from "../schemas/ledger.js";
-import { VERDICT_LABEL } from "./markers.js";
+import { isReviewStandard, POSITION_LABEL, STANDARD_SOURCE_LABEL, VERDICT_LABEL } from "./markers.js";
 
 /**
  * The report writer, in code: recorded results rendered as text, so the facts in a report (verdicts, quotes, sources,
@@ -10,7 +10,8 @@ import { VERDICT_LABEL } from "./markers.js";
 export type ReportMode = "full" | "gaps" | "summary";
 
 const SOURCE: Record<LedgerEntry["ruleSource"], string> = { law: "law (knowledge base)", playbook: "company playbook",
-  custom: "requirement from the request", unverified_law: "UNVERIFIED: law not in the knowledge base" };
+  custom: "requirement from the request", unverified_law: "UNVERIFIED: law not in the knowledge base",
+  issue: "issue found outside the standard (quoted from the document, one reading)" };
 const ORDER = ["not_met", "partial", "needs_review", "met", "not_applicable"] as const;
 const label = (verdict: LedgerEntry["verdict"]): string => VERDICT_LABEL[verdict].toLowerCase();
 
@@ -31,12 +32,12 @@ export function renderReport(entries: LedgerEntry[], documents: AnalysisDocument
   if (entries.some(e => e.hypothetical)) lines.push("Some results are for a what-if version of a document, not the signed text.");
   if (mode === "summary") {
     for (const e of shown.filter(x => x.verdict !== "met" && x.verdict !== "not_applicable"))
-      lines.push(`- ${e.citationLabel} (${SOURCE[e.ruleSource]}), ${name(e.documentIds[0]!)}: ${label(e.verdict)}`);
+      lines.push(`- ${e.citationLabel} (${isReviewStandard(e.regimeId) ? STANDARD_SOURCE_LABEL : SOURCE[e.ruleSource]}), ${name(e.documentIds[0]!)}: ${label(e.verdict)}`);
     return lines.join("\n");
   }
   for (const e of shown) {
-    lines.push("", `## ${e.citationLabel}: ${label(e.verdict)}${e.position ? ` (playbook position: ${e.position.replace("_", " ")})` : ""}`,
-      `Document: ${name(e.documentIds[0]!)}${e.hypothetical ? " (what-if version)" : ""}. Source: ${SOURCE[e.ruleSource]}.` +
+    lines.push("", `## ${e.citationLabel}: ${label(e.verdict)}${e.position ? ` (position: ${POSITION_LABEL[e.position] ?? e.position.replace("_", " ")})` : ""}`,
+      `Document: ${name(e.documentIds[0]!)}${e.hypothetical ? " (what-if version)" : ""}. Source: ${isReviewStandard(e.regimeId) ? STANDARD_SOURCE_LABEL : SOURCE[e.ruleSource]}.` +
       `${e.status === "disputed" ? " A second check disagreed: requires review." : ""}`);
     if (e.perspective) lines.push(`Read from the side of: ${e.perspective}.`);
     for (const el of e.elements) {

@@ -16,10 +16,9 @@ export type CodeCheck =
 
 export interface CheckResult { check: string; ok: boolean; detail: string }
 
+import { hasTable, topLevelItems } from "../../utils/format-check.js";
+export { hasTable, topLevelItems };
 const isTableLine = (l: string) => /^\s*\|.*\|\s*$/.test(l);
-export const hasTable = (text: string) => text.split("\n").some((l, i, all) => isTableLine(l) && /^\s*\|?\s*:?-{3,}/.test(all[i + 1] ?? ""));
-/** Top-level list items (bullets or numbers), ignoring indented sub-items and table rows. */
-export const topLevelItems = (text: string) => text.split("\n").filter(l => /^(?:[-*•]|\d+[.)])\s+\S/.test(l)).length;
 
 /** The first paragraph is the answer: not a heading, and short enough to read at a glance. */
 export function answersFirst(text: string): { ok: boolean; detail: string } {

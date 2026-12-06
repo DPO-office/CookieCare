@@ -1,5 +1,5 @@
 import { apiUrl } from "../../../config";
-import type { AnalysisTraceStep, RedlineDelivery } from "../types";
+import type { AnalysisCoverage, AnalysisTraceStep, EvidenceCitation, RedlineDelivery, ReviewContext } from "../types";
 
 /** Mirrors backend UserQuestion from modules/analysis/pac/types. */
 export type AnalysisOpenQuestion = {
@@ -24,9 +24,10 @@ export type AnalysisFinding = {
   evidence?: Array<{ quotedText?: string }>;
 };
 
-export type AnalysisJobResult = {
+export type AnalysisJobResult = Partial<ReviewContext> & {
   status?: string;
   sessionId?: string;
+  title?: string;
   findings?: AnalysisFinding[];
   renderedOutput?: string;
   declineMessage?: string;
@@ -38,6 +39,8 @@ export type AnalysisJobResult = {
   traceSummary?: string;
   redlines?: RedlineDelivery[];
   auditTrail?: { entries: unknown[] } & Record<string, unknown>;
+  coverage?: AnalysisCoverage;
+  citations?: EvidenceCitation[];
 };
 
 export type AnalysisJobOutcome =

@@ -11,15 +11,27 @@ import type { ModelCall } from "./assess.js";
 import { checkQuote } from "./quote.js";
 import { outline, renderBlocks, wrapUntrusted } from "./render.js";
 
-/** Characters of opening text the profiler reads: enough for title, parties, recitals and definitions. */
+/** Keep the existing profiler budget while sampling the opening, key sections and end. */
 const PROFILE_CHARACTERS = 40_000;
 const profileSchema = z.toJSONSchema(DocumentProfileSchema) as Record<string, unknown>;
 const PROFILE_FAILED = "The document could not be profiled";
 
 /** Keeps only what the document really says: a signal, activity or reference whose quote is not in it is dropped. */
 export function checkProfile(doc: AnalysisDocument, profile: DocumentProfile): DocumentProfile {
-  const real = (q: ModelQuote | null) => !!q && checkQuote(doc, q).status !== "missing";
+  const verified = (q: ModelQuote | null): ModelQuote | null => {
+    if (!q) return null;
+    const result = checkQuote(doc, q);
+    if (result.status === "missing") return null;
+    return { ...q, text: result.quote.text };
+  };
+  const real = (q: ModelQuote | null) => !!verified(q);
+  const governingLawQuote = verified(profile.governingLawQuote ?? null);
   return { ...profile,
+    governingLawQuote,
+    jurisdiction: profile.jurisdiction && governingLawQuote?.text.toLowerCase().includes(profile.jurisdiction.trim().toLowerCase())
+      ? profile.jurisdiction : null,
+    flows: (profile.flows ?? []).flatMap(item => { const quote = verified(item.quote); return quote ? [{ ...item, quote }] : []; }),
+    termAndExit: (profile.termAndExit ?? []).flatMap(item => { const quote = verified(item.quote); return quote ? [{ ...item, quote }] : []; }),
     parties: profile.parties.map(p => ({ ...p, quote: real(p.quote) ? p.quote : null })),
     regimeSignals: profile.regimeSignals.filter(s => real(s.quote)),
     activities: profile.activities.filter(a => real(a.quote)),
@@ -33,19 +45,33 @@ export function checkProfile(doc: AnalysisDocument, profile: DocumentProfile): D
  */
 export async function profileDocument(call: ModelCall, doc: AnalysisDocument, offer: { regimes: { id: string; name: string }[];
   documentTypes: string[]; roles: string[] }): Promise<{ profile: DocumentProfile; usage: { inputTokens: number; outputTokens: number } }> {
-  const ids: string[] = [];
+  const ids = new Set<string>();
+  const relevant = new Set(doc.sections.filter(s =>
+    /governing law|applicable law|choice of law|jurisdiction|duration|renewal|terminat|payment|fees|deliverables/i.test(s.heading)
+  ).map(s => s.id));
+  const blocks = doc.blocks.filter(b => b.kind !== "furniture");
   let size = 0;
-  for (const b of doc.blocks) {
-    if (b.kind === "furniture") continue;
-    if (size + (b.end - b.start) > PROFILE_CHARACTERS) break;
-    ids.push(b.id); size += b.end - b.start;
-  }
+  const add = (candidates: typeof blocks, allowance: number) => {
+    let remaining = allowance;
+    for (const block of candidates) {
+      if (ids.has(block.id)) continue;
+      const length = block.end - block.start;
+      if (length > remaining) continue;
+      ids.add(block.id);
+      remaining -= length;
+      size += length;
+    }
+  };
+  add(blocks, 20_000);
+  add(blocks.filter(b => relevant.has(b.sectionId)), 12_000);
+  add(blocks.slice().reverse(), Math.min(8_000, PROFILE_CHARACTERS - size));
+  add(blocks, PROFILE_CHARACTERS - size);
   const prompt = [
     `# Offered vocabulary\nRegimes: ${offer.regimes.map(r => `${r.id} (${r.name})`).join("; ") || "(none)"}`,
     `Document types: ${offer.documentTypes.join("; ") || "(none offered: name the type yourself)"}`,
     `Roles: ${offer.roles.join("; ") || "(none offered)"}`,
     `# Outline of the whole document\n${outline(doc).filter(o => o.level <= 2).map(o => `${o.ref ?? "·"} ${o.heading.slice(0, 80)}`).join("\n")}`,
-    `# Opening text${ids.length < doc.blocks.filter(b => b.kind !== "furniture").length ? " (the document continues)" : ""}\n` +
+    `# Document passages${ids.size < blocks.length ? " (sampled from the document)" : ""}\n` +
       wrapUntrusted(doc, renderBlocks(doc, ids)),
   ].join("\n\n");
   const { output, usage } = await callForJson<DocumentProfile>(call, { system: PROFILER_PROMPT, prompt, schema: profileSchema }, DocumentProfileSchema);

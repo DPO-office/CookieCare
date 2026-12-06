@@ -240,7 +240,8 @@ async function assessPart(input: ReadingInput, pack: Pack | null): Promise<Asses
     // A shortfall on a requirement that does not ask the document for content (an option, a rule that applies by law,
     // a public body's power, a party's own conduct) is a likely misreading, so a second lawyer looks at it too.
     const notContent = (e: CheckedElement) => !!e.asks && e.asks !== "content" && (e.status === "not_met" || e.status === "partial");
-    const chosen = elements.filter(e => e.status === "not_met" || e.rejectedQuotes.length > 0 || (strict && e.status === "partial") || notContent(e));
+    const chosen = elements.filter(e => e.status === "not_met" || e.rejectedQuotes.length > 0 || (strict && e.status === "partial") ||
+      notContent(e) || turnsOnPermission(e));
     if (chosen.length) {
       verified = chosen.length;
       const ids = new Set(chosen.map(e => e.elementId));
@@ -263,4 +264,15 @@ async function assessPart(input: ReadingInput, pack: Pack | null): Promise<Asses
     }
   }
   return { elements, usage, secondLook, verified, parts: 1 };
+}
+
+/**
+ * Tier 1-I (live 2026-12-02: "permits use with consent" when the consent applied to disclosure only). A met or partial
+ * result whose reasoning rests on what a clause permits, allows or makes subject to consent is a reading that is easy to
+ * get wrong (which act the permission covers, who gives it), so the independent check reads it too. Costs a little more
+ * per check; not_met results were already checked.
+ */
+const PERMISSION = /\b(permit(s|ted|ting)?|allow(s|ed|ing)?|authori[sz](e|es|ed|ing|ation)|consent|prior (written )?approval|entitled to|at (its|their) (sole )?discretion)\b/i;
+export function turnsOnPermission(e: Pick<CheckedElement, "status" | "reasoning">): boolean {
+  return (e.status === "met" || e.status === "partial") && PERMISSION.test(e.reasoning);
 }

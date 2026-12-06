@@ -3,7 +3,7 @@ import { checkQuote } from "./quote.js";
 import type { LedgerEntry, LinkedDocument } from "../schemas/ledger.js";
 import type { ConversationMessage } from "../storage.js";
 import type { FactFinding, FactLaw, FactQuote, MarkerFacts } from "./markers.js";
-import { emptyFacts, VERDICT_LABEL, verdictLabel } from "./markers.js";
+import { emptyFacts, isReviewStandard, POSITION_LABEL, STANDARD_SOURCE_LABEL, VERDICT_LABEL, verdictLabel } from "./markers.js";
 import { sectionLabel } from "./render.js";
 import { estimateTokens } from "./tokens.js";
 
@@ -20,7 +20,7 @@ export interface PacketInput {
   /** The lead agent's final message: what is true and what matters, not a layout. */
   analystNotes: string;
   /** Quotes the lead agent verified this turn (verify_quote results). */
-  verifiedQuotes: { docId: string; text: string; page: number | null; section: string | null }[];
+  verifiedQuotes: { docId: string; text: string; page: number | null; section: string | null; start?: number; end?: number }[];
   /** Recorded results this answer is about. */
   ledger: LedgerEntry[];
   /** Law and playbook text the lead agent read this turn (lookup_provision). */
@@ -28,6 +28,8 @@ export interface PacketInput {
   links: LinkedDocument[];
   /** What the user asked for that was not done (open or blocked parts, rule sets or rules a check did not reach). */
   notDone?: string[];
+  /** What the answer rests on, built by code (utils/coverage.ts): what was read, searched and checked. */
+  coverage?: string;
   /** Soft token budget for the rendered packet (default 28,000); condenses passing items when large runs exceed it. */
   maxPacketTokens?: number;
 }
@@ -35,7 +37,7 @@ export interface PacketInput {
 export interface FactsPacket { text: string; facts: MarkerFacts }
 
 const SOURCE: Record<LedgerEntry["ruleSource"], string> = { law: "law (knowledge base)", playbook: "company playbook",
-  custom: "requirement from the request", unverified_law: "UNVERIFIED: law not in the knowledge base (general knowledge)" };
+  custom: "requirement from the request", unverified_law: "UNVERIFIED: law not in the knowledge base (general knowledge)", issue: "issue found outside the standard (quoted from the document, one reading)" };
 const ORDER = ["not_met", "partial", "needs_review", "met", "not_applicable"];
 const squash = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
 const oneLine = (s: string) => s.replace(/\s*\n\s*/g, " ").replace(/[ \t]{2,}/g, " ").trim();
@@ -70,14 +72,20 @@ function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsP
   const nameOf = (id: string) => docs.get(id)?.name ?? "a document";
 
   const quoteIds = new Map<string, string>();
-  const addQuote = (docId: string, text: string, where: string): string => {
-    const key = `${docId}\u0000${squash(text)}`;
+  const addQuote = (docId: string, text: string, where: string, start?: number, end?: number): string => {
+    const key = `${docId}\u0000${start ?? where}\u0000${squash(text)}`;
     const known = quoteIds.get(key);
     if (known) return known;
     const id = `Q${facts.quotes.size + 1}`;
     const place = [several ? nameOf(docId) : null, where].filter(Boolean).join(", ") || nameOf(docId);
     // Line breaks from the page layout are not part of the wording; they would also break a table cell.
     const q: FactQuote = { id, docName: nameOf(docId), where: place, text: oneLine(text) };
+    const doc = docs.get(docId);
+    if (doc && start !== undefined && end !== undefined && start >= 0 && end > start && end <= doc.text.length) {
+      const block = doc.blocks.find(b => b.start <= start && start < b.end);
+      q.citation = { id, docId, docName: doc.name, page: block?.page ?? null, start, end,
+        text: doc.text.slice(start, end), where: place };
+    }
     facts.quotes.set(id, q);
     quoteIds.set(key, id);
     return id;
@@ -90,28 +98,32 @@ function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsP
 
   for (const q of input.verifiedQuotes) {
     const doc = docs.get(q.docId);
-    const found = doc ? checkQuote(doc, { blockId: "", text: q.text }) : null;
-    addQuote(q.docId, q.text, found && found.status !== "missing" ? whereOf(doc, found.quote.start)
-      : [q.section, q.page ? `p. ${q.page}` : null].filter(Boolean).join(", "));
+    const found = doc && q.start === undefined ? checkQuote(doc, { blockId: "", text: q.text }) : null;
+    const located = found && found.status !== "missing" ? found.quote : null;
+    const start = q.start ?? located?.start;
+    addQuote(q.docId, q.text, start !== undefined ? whereOf(doc, start)
+      : [q.section, q.page ? `p. ${q.page}` : null].filter(Boolean).join(", "), start, q.end ?? located?.end);
   }
 
   const findingLines: string[] = [];
   const entries = [...input.ledger].sort((a, b) => ORDER.indexOf(a.verdict) - ORDER.indexOf(b.verdict));
   for (const e of entries) {
     const id = `F${facts.findings.size + 1}`;
-    const f: FactFinding = { id, citation: e.citationLabel, verdict: e.verdict, source: e.ruleSource, disputed: e.status === "disputed" };
+    const standard = isReviewStandard(e.regimeId);
+    const f: FactFinding = { id, citation: e.citationLabel, verdict: e.verdict, source: e.ruleSource, disputed: e.status === "disputed",
+      position: e.position, standard };
     facts.findings.set(id, f);
     if (condensePassing && (e.verdict === "met" || e.verdict === "not_applicable") && e.status !== "disputed") {
       findingLines.push(`${id}: ${e.citationLabel} | result: ${verdictLabel(f)} | document: ${nameOf(e.documentIds[0]!)} (condensed)`);
       continue;
     }
     const doc = docs.get(e.documentIds[0]!);
-    const lines = [`${id}: ${e.citationLabel} | result: ${verdictLabel(f)} | source: ${SOURCE[e.ruleSource]} | document: ${nameOf(e.documentIds[0]!)}` +
-      `${e.hypothetical ? " (WHAT-IF version, not the signed text)" : ""}${e.position ? ` | playbook position matched: ${e.position.replace("_", " ")}` : ""}`];
+    const lines = [`${id}: ${e.citationLabel} | result: ${verdictLabel(f)} | source: ${standard ? STANDARD_SOURCE_LABEL : SOURCE[e.ruleSource]} | document: ${nameOf(e.documentIds[0]!)}` +
+      `${e.hypothetical ? " (WHAT-IF version, not the signed text)" : ""}${e.position ? ` | standard position matched: ${POSITION_LABEL[e.position] ?? e.position.replace("_", " ")}` : ""}`];
     if (e.perspective) lines.push(`  read from the side of: ${e.perspective}`);
     lines.push(`  why: ${withoutBlockIds(e.reasoning)}`);
     for (const el of e.elements) {
-      const ids = el.quotes.map(q => addQuote(q.docId, q.text, whereOf(docs.get(q.docId) ?? doc, q.start)));
+      const ids = el.quotes.map(q => addQuote(q.docId, q.text, whereOf(docs.get(q.docId) ?? doc, q.start), q.start, q.end));
       lines.push(`  - ${el.description}: ${VERDICT_LABEL[el.status].toLowerCase()}${ids.length ? ` [${ids.join(", ")}]` : ""}${el.note ? ` (${el.note})` : ""}`);
     }
     if (e.suggestedFix) lines.push(`  suggested fix: ${withoutBlockIds(e.suggestedFix)}`);
@@ -143,7 +155,7 @@ function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsP
   const parts = [
     "## The request",
     `The user's message, exactly as written:\n"""\n${input.userMessage}\n"""`,
-    ...(input.appNotes.length ? [`Set by the user in the app:\n${input.appNotes.map(n => `- ${n}`).join("\n")}`] : []),
+    ...(input.appNotes.length ? [`Notes from the app (settings the user chose, parts of a document the user named):\n${input.appNotes.map(n => `- ${n}`).join("\n")}`] : []),
     ...(earlier.length ? [`Earlier in the conversation (for context only):\n${earlier.join("\n")}`] : []),
     "## Documents",
     docLines.join("\n") || "(none)",
@@ -159,5 +171,7 @@ function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsP
     [...facts.laws.values()].map(l => `${l.id} (${l.citation}): “${l.text.slice(0, lawCap)}”`).join("\n"));
   if (limits.length) parts.push("## Limits the reader must know", limits.map(l => `- ${l}`).join("\n"));
   if (input.notDone?.length) parts.push("## Not done (the reader must be told, with the reason)", input.notDone.map(l => `- ${l}`).join("\n"));
+  if (input.coverage?.trim()) parts.push("## What this answer rests on (recorded by the system; never claim more was read or checked " +
+    "than this, and say plainly what was not, when it matters to the reader)", input.coverage.trim());
   return { text: parts.join("\n\n"), facts };
 }

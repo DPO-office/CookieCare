@@ -1,6 +1,14 @@
 import { z } from "zod";
 import { mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
 
+export const AnalysisSettingsSchema = z.strictObject({
+  ourSide: z.string().trim().max(120).nullable().optional(),
+  ourRole: z.string().trim().max(80).nullable().optional(),
+  country: z.string().trim().max(80).nullable().optional(),
+  strictness: z.enum(["lenient", "standard", "strict"]).nullable().optional(),
+  playbookDocId: z.string().trim().min(1).max(200).nullable().optional(),
+});
+
 export const AnalysisRequestSchema = z
   .object({
     instruction: z.string().min(1),
@@ -11,6 +19,7 @@ export const AnalysisRequestSchema = z
     organizationId: z.string().nullable().optional(),
     sessionId: z.string().min(1).optional(),
     documentRoles: z.record(z.string(), z.enum(["target", "reference"])).optional(),
+    settings: AnalysisSettingsSchema.optional(),
     answerStyle: z.enum(["narrative", "tabular"]).optional(),
     /** A skill the user picked in Analyze (personal or default); run by the skill runner. */
     skillId: z.string().min(1).max(100).optional(),

@@ -8,6 +8,40 @@ import { MAX_BATCH } from "./scope.js";
 /** The regime id of a run's own criteria. One per run, so it never collides with a KB law. */
 export const CRITERIA_REGIME = "criteria";
 
+/**
+ * Tier 1-E: the knowledge-base law an "unverified law" criterion really names, if any. Live 2026-12-02: a law that IS
+ * in the knowledge base was also checked as "unverified law" (16 results instead of 10), so its results were labelled
+ * unverified and counted twice. Matches the regime's acronym or id as a whole word, or its full name.
+ */
+export function knowledgeBaseRegimeFor(criterion: Pick<Criterion, "law" | "title">, regimes: RegimeInfo[]): RegimeInfo | null {
+  const named = `${criterion.law ?? ""} ${criterion.title}`.toLowerCase();
+  const word = (w: string) => new RegExp(`(^|[^a-z0-9])${w.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`).test(named);
+  return regimes.find(r => {
+    const acronym = /^[A-Z][A-Z0-9-]{1,10}$/.test(r.shortName) ? r.shortName : null;
+    const idHead = /^[a-z][a-z0-9]{2,10}(?=-|$)/.exec(r.id)?.[0] ?? null;
+    return (acronym && word(acronym)) || (idHead && word(idHead) && idHead.length >= 3) ||
+      (r.name.length >= 8 && named.includes(r.name.toLowerCase()));
+  }) ?? null;
+}
+
+/**
+ * Whether the provision an "unverified law" criterion names is in the knowledge base's version of that law. No
+ * number named ("CCPA" alone) means the whole law, which is there. Numbers named ("§1798.100", "Article 28(3)") count
+ * when any of them is the start of a provision's citation; numbers the knowledge base lacks (another part of the law,
+ * such as its regulations) may be checked as unverified.
+ */
+export function provisionInKnowledgeBase(criterion: Pick<Criterion, "law" | "title">, cards: Pick<RuleCard, "citation">[]): boolean {
+  // Provision numbers only: all of `law` ("CCPA § 1798.100"), and in the title only after a citation word, so "45-day
+  // response" is not read as provision 45 (Gemini review 2026-12-04).
+  const fromLaw = [...(criterion.law ?? "").matchAll(/\d+(?:\.\d+)*[a-z]?/gi)].map(m => m[0]);
+  const fromTitle = [...criterion.title.matchAll(/(?:§+|\b(?:art(?:icle)?|sec(?:tion)?|rule|reg(?:ulation)?|para(?:graph)?|clause)\.?)\s*(\d+(?:\.\d+)*[a-z]?)/gi)].map(m => m[1]!);
+  const numbers = [...fromLaw, ...fromTitle].map(n => n.toLowerCase())
+    .filter(n => !/^(19|20)\d{2}$/.test(n)); // "Act of 2018" names a year, not a provision
+  if (!numbers.length) return cards.length > 0;
+  const labels = cards.map(c => ` ${c.citation.label.toLowerCase()}`);
+  return numbers.some(n => labels.some(l => new RegExp(`[^0-9.]${n.replace(/\./g, "\\.")}(?![0-9])`).test(l)));
+}
+
 /** Whitespace and quote styles do not count when matching a rule to the skill's text. */
 const squash = (s: string) => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
 

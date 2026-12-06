@@ -47,6 +47,7 @@ export function createSessionTools(ctx: SessionContext) {
         const block = doc.blocks.find(b => b.start <= result.quote.start && result.quote.start < b.end);
         const section = block ? doc.sections.find(s => s.id === block.sectionId) : null;
         return { found: true, exactWording: result.quote.text, docId, blockId: block?.id ?? null, page: block?.page ?? null,
+          start: result.quote.start, end: result.quote.end,
           section: section ? sectionLabel(section) : null, ...(result.status === "elsewhere" && blockId ? { note: result.note } : {}) };
       });
       const missing = results.filter(r => !r.found).length;

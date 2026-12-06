@@ -98,5 +98,7 @@ export function hypotheticalEdits(h: NonNullable<Brief["hypothetical"]>): { sect
  * the user's words (code attaches the real message, so nothing is lost in retelling), the task (the tool is the task)
  * and the presentation (the writer's concern).
  */
-export const ComplianceCheckInputSchema = BriefSchema.omit({ task: true, verbatim: true, output: true });
+export const ComplianceCheckInputSchema = BriefSchema.omit({ task: true, verbatim: true, output: true }).extend({
+  standard: BriefSchema.shape.standard.removeDefault().optional(),
+});
 export type ComplianceCheckInput = z.input<typeof ComplianceCheckInputSchema>;

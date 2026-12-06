@@ -17,6 +17,18 @@ export interface TraceStep {
 /** Suggested changes delivered with an answer: per document, how many and the working copy made for the editor. */
 export interface RedlineDelivery { docId: string; docName: string; count: number; workingCopy: { fileId: string; title: string } | null }
 
+/** A verified passage at offsets in the same document snapshot Analysis read. */
+export interface EvidenceCitation {
+  id: string;
+  docId: string;
+  docName: string;
+  page: number | null;
+  start: number;
+  end: number;
+  text: string;
+  where: string;
+}
+
 /** Metadata linking a long pasted user message to the automatically indexed AnalysisDocument. */
 export interface PastedDocMeta { docId: string; name: string; instruction: string; chars: number }
 
@@ -32,6 +44,9 @@ export interface TraceMeta {
     phases: { skill: string; name: string; status: string; note: string | null }[]; stopReason: string | null };
   /** Compliance runs touched in this turn (used to condense older reports into pointers). */
   runIds?: string[];
+  /** What the answer rests on, built by code: documents read, searches, rules checked, quotes, side, not checked. */
+  coverage?: import("../utils/coverage.js").Coverage;
+  citations?: EvidenceCitation[];
 }
 
 export function makeTraceStep(

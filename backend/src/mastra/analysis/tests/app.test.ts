@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { analysisSessionSnapshot, runAnalysisTurn } from "../app/analysis-turn.js";
+import { analysisSessionSnapshot, analysisSourcePassage, runAnalysisTurn } from "../app/analysis-turn.js";
 import type { AnalysisTurnServices, StoredFile } from "../app/analysis-turn.js";
 import { InMemoryRuleCatalog } from "../catalog.js";
 import { PROFILER_PROMPT } from "../prompts/profiler.js";
@@ -118,4 +118,47 @@ test("a turn without uploaded documents runs cleanly (pure legal question)", asy
   assert.equal(res.status, "completed");
   assert.match(res.renderedOutput, /notice must be given in writing/i);
   assert.ok(!res.traceSteps.some(st => st.id === "docs-load"), "no document-load step when no documents were uploaded");
+});
+
+test("a completed review restores settings, intake, coverage and navigable citations", async () => {
+  const notice = "Either party may terminate on 90 days' notice.";
+  const law = "This agreement is governed by the laws of California.";
+  const { s, store } = services([
+    () => toolStep([{ name: "read_page", args: { docId: "doc_a", page: 2 } }]),
+    () => toolStep([{ name: "verify_quote", args: { quotes: [{ docId: "doc_a", text: notice }] } }]),
+    () => textStep("Answer with the verified notice period."),
+  ]);
+  const opening = "1. Scope\nThe Customer shall make payments to the Supplier as set out in Schedule A.\n";
+  const body = [opening, ...Array.from({ length: 260 }, (_, index) => `Additional terms ${index}. ${"Service terms ".repeat(12)}\n\n`)].join("");
+  s.extract = async () => ({ text: `${body}2. Governing Law\n${law}\n3. Term\n${notice}\n`, pageBreaks: [0, body.length] });
+  s.profiler = async ({ prompt }) => {
+    assert.ok(prompt.includes(law), "the profiler sees governing law beyond the original opening limit");
+    return { inputTokens: 1, outputTokens: 1, text: JSON.stringify({
+      documentType: "services agreement", title: null, summary: "Services.",
+      parties: [], governingLaw: "California", jurisdiction: "California", governingLawQuote: { blockId: "b1", text: law },
+      flows: [{ description: "Customer pays Supplier", quote: { blockId: "b1", text: opening.split("\n")[1] } }],
+      termAndExit: [{ description: "90 days' notice", quote: { blockId: "b1", text: notice } }],
+      regimeSignals: [], activities: [], externalReferences: [], language: "en", isPlaybook: false,
+    }) };
+  };
+  s.writerModel = scriptedModel([() => textStep("Termination is available with {{Q1}}.")], []) as never;
+  const result = await runAnalysisTurn(s, "alice", { instruction: "How can this be terminated?", documentIds: ["doc_a"],
+    settings: { ourSide: "Customer", country: "California", strictness: "strict" } });
+  assert.equal(result.intake[0]?.governingLaw, "California");
+  assert.equal(result.intake[0]?.termAndExit[0]?.quote, notice);
+  assert.equal(result.intake[0]?.missing[0]?.name, "Schedule A");
+  assert.equal(result.coverage?.side, "Customer");
+  assert.equal(result.coverage?.documents[0]?.checkedInFull, false);
+  const citation = result.citations?.[0];
+  assert.ok(citation);
+  assert.equal(citation.page, 2);
+  const passage = await analysisSourcePassage(store, "alice", result.sessionId, citation.docId, citation.start, citation.end);
+  assert.equal(passage?.quote, notice);
+  assert.equal(passage.pdf, true);
+  assert.equal(await analysisSourcePassage(store, "bob", result.sessionId, citation.docId, citation.start, citation.end), null);
+  const snapshot = await analysisSessionSnapshot(store, "alice", result.sessionId);
+  assert.equal(snapshot?.settings.strictness, "strict");
+  assert.deepEqual(snapshot?.intake, result.intake);
+  assert.deepEqual(snapshot?.conversation.turns.at(-1)?.citations, result.citations);
+  assert.deepEqual(snapshot?.conversation.turns.at(-1)?.coverage, result.coverage);
 });
