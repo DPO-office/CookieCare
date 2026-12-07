@@ -8,7 +8,7 @@
  * does not (e.g. "is the sub-processor objection right actually enforceable").
  * A generic fallback rubric is used only when NO skill covers the document type.
  */
-import { dpaDocTypeSkill } from "../../analysis/skills/doc-types/dpa/skill.config.js";
+import { dpaDocTypeSkill } from "../../analysis-legacy/skills/doc-types/dpa/skill.config.js";
 
 export interface RubricRule {
   ruleId: string;

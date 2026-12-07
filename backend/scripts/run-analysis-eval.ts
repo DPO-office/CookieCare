@@ -15,18 +15,18 @@ import "../src/config/index.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { PacController } from "../src/modules/analysis/pac/controller.js";
-import { defaultPacCapabilities } from "../src/modules/analysis/capabilities/index.js";
-import type { AnalysisState } from "../src/modules/analysis/models/analysis-state.js";
-import { initAgentRunState } from "../src/modules/analysis/pac/types.js";
+import { PacController } from "../src/modules/analysis-legacy/pac/controller.js";
+import { defaultPacCapabilities } from "../src/modules/analysis-legacy/capabilities/index.js";
+import type { AnalysisState } from "../src/modules/analysis-legacy/models/analysis-state.js";
+import { initAgentRunState } from "../src/modules/analysis-legacy/pac/types.js";
 import {
   resolveAnalysisProfile,
   resolveThinkingMode,
   type ThinkingMode,
-} from "../src/modules/analysis/pac/analysis-profile.js";
-import { ensureConversation } from "../src/modules/analysis/memory/conversation-store.js";
-import { CLAUSE_TAXONOMY_VERSION } from "../src/modules/analysis/taxonomies/clause-taxonomy.js";
-import { RISK_TAXONOMY_VERSION } from "../src/modules/analysis/taxonomies/index.js";
+} from "../src/modules/analysis-legacy/pac/analysis-profile.js";
+import { ensureConversation } from "../src/modules/analysis-legacy/memory/conversation-store.js";
+import { CLAUSE_TAXONOMY_VERSION } from "../src/modules/analysis-legacy/taxonomies/clause-taxonomy.js";
+import { RISK_TAXONOMY_VERSION } from "../src/modules/analysis-legacy/taxonomies/index.js";
 import { extractText } from "../src/utils/extractText.js";
 import { initQueryLogger } from "../src/middleware/queryLogger.js";
 

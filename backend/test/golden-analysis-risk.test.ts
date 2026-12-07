@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { checkExpectedClauses } from "../src/modules/analysis/capabilities/act/operations/check-clause-coverage.js";
-import { segmentDocument } from "../src/modules/analysis/segmentation/segment-document.js";
-import { getSkillById } from "../src/modules/analysis/skills/runtime/catalog/registry.js";
-import type { AnalysisState } from "../src/modules/analysis/models/analysis-state.js";
-import type { AnalysisWorkUnit } from "../src/modules/analysis/models/analysis-plan.js";
+import { checkExpectedClauses } from "../src/modules/analysis-legacy/capabilities/act/operations/check-clause-coverage.js";
+import { segmentDocument } from "../src/modules/analysis-legacy/segmentation/segment-document.js";
+import { getSkillById } from "../src/modules/analysis-legacy/skills/runtime/catalog/registry.js";
+import type { AnalysisState } from "../src/modules/analysis-legacy/models/analysis-state.js";
+import type { AnalysisWorkUnit } from "../src/modules/analysis-legacy/models/analysis-plan.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(

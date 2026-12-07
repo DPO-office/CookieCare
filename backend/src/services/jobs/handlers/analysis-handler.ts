@@ -7,25 +7,25 @@ import { jobRegistry, updateJobProgress } from "../../jobQueue.js";
 import { runAnalysisTurn } from "../../../mastra/analysis/app/analysis-turn.js";
 import { analysisServices, mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
 import { extractText } from "../../../utils/extractText.js";
-import type { AnalysisState } from "../../../modules/analysis/models/analysis-state.js";
-import { analysisEntry } from "../../../modules/analysis/entry/analysis-workflow.js";
-import { applyUserAnswers } from "../../../modules/analysis/memory/conversation-store.js";
-import { toPersistedState } from "../../../modules/analysis/utils/persisted-state.js";
+import type { AnalysisState } from "../../../modules/analysis-legacy/models/analysis-state.js";
+import { analysisEntry } from "../../../modules/analysis-legacy/entry/analysis-workflow.js";
+import { applyUserAnswers } from "../../../modules/analysis-legacy/memory/conversation-store.js";
+import { toPersistedState } from "../../../modules/analysis-legacy/utils/persisted-state.js";
 import {
   CLAUSE_TAXONOMY_VERSION,
-} from "../../../modules/analysis/taxonomies/clause-taxonomy.js";
-import { RISK_TAXONOMY_VERSION } from "../../../modules/analysis/taxonomies/index.js";
-import { initAgentRunState } from "../../../modules/analysis/pac/types.js";
+} from "../../../modules/analysis-legacy/taxonomies/clause-taxonomy.js";
+import { RISK_TAXONOMY_VERSION } from "../../../modules/analysis-legacy/taxonomies/index.js";
+import { initAgentRunState } from "../../../modules/analysis-legacy/pac/types.js";
 import {
   resolveAnalysisProfile,
   resolveThinkingMode,
-} from "../../../modules/analysis/pac/analysis-profile.js";
-import { sanitizeFindingsForApi, sanitizeRenderedAnalysisOutput } from "../../../modules/analysis/utils/response-safety.js";
+} from "../../../modules/analysis-legacy/pac/analysis-profile.js";
+import { sanitizeFindingsForApi, sanitizeRenderedAnalysisOutput } from "../../../modules/analysis-legacy/utils/response-safety.js";
 import {
   ensureDocumentGraph,
   graphToWorkspaceDocument,
   type CanonicalDocumentGraph,
-} from "../../../modules/analysis/capabilities/ingest/document-structure/index.js";
+} from "../../../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 /**
  * Async job handler for Analysis PAC (coexists with legacy document_analysis).

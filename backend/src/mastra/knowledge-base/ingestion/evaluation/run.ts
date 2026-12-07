@@ -1,6 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { gdprRegimeSkill } from "../../../../../../backend/src/modules/analysis/skills/regimes/data-protection/gdpr/skill.config.js";
+import { gdprRegimeSkill } from "../../../../modules/analysis-legacy/skills/regimes/data-protection/gdpr/skill.config.js";
 import { importAuthoredComparisons } from "./authored-profiles.js";
 import { compareRuns, evaluateRun } from "./evaluate.js";
 import { loadPilotCorpus, referenceRun } from "./fixtures/pilot.js";

@@ -162,9 +162,6 @@ export function AnalysisComposer({
                   key={`${doc.type}-${doc.id}`}
                   document={doc}
                   onRemove={() => onRemoveDocument(doc)}
-                  showPlaybookToggle={(allowSinglePlaybookToggle || documents.length > 1) && doc.type !== "folder"}
-                  isPlaybook={playbookDocId === doc.id}
-                  onTogglePlaybook={onTogglePlaybook ? () => onTogglePlaybook(doc) : undefined}
                 />
               ))}
               {pendingInFlight.map((item) =>

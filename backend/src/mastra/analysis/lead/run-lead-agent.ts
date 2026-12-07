@@ -15,7 +15,6 @@ import { settingsNote } from "../tools/lead-tools.js";
 import type { ModelCall } from "../utils/assess.js";
 import { fetchReference } from "../utils/fetch-reference.js";
 import type { FetchResult } from "../utils/fetch-reference.js";
-import { ensureProfiles } from "../utils/profile.js";
 import { analysisIntake } from "../utils/intake.js";
 import { clauseRefNotes, resolveClauseRefs } from "../utils/clause-refs.js";
 import { formatProblems } from "../utils/format-check.js";
@@ -25,22 +24,32 @@ import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
 import { buildFactsPacket } from "../utils/facts-packet.js";
 import type { PacketInput } from "../utils/facts-packet.js";
 import { runWriter } from "./run-writer.js";
-import { buildDocument } from "../utils/build-document.js";
 import { COMPACTION_DEFAULTS, compactSessionIfNeeded } from "../utils/compaction.js";
-import { buildHistoryWindow, extractGiantPaste } from "../utils/history-window.js";
 import { createStepGuard } from "../utils/step-guard.js";
 import { noProgress, turnStatus } from "../orchestration/turn-controller.js";
 import { estimateTokens, workingContextBudget } from "../utils/tokens.js";
-import { editorSuggestion } from "../utils/redline.js";
 import { buildAuditTrail, skillForWriter, sourcesSection } from "../utils/deliverables.js";
 import type { AuditTrail } from "../utils/deliverables.js";
 import { outcomeLabels } from "../skills/user/rulebook.js";
-import type { Redline } from "../utils/redline.js";
-import { createRunSkillTool, newSkillRunState, skillNotDone } from "../specialists/skill/run-skill.js";
+import { createRunSkillTool, newSkillRunState } from "../specialists/skill/run-skill.js";
 import type { LoadedSkill, SkillPhase } from "../specialists/skill/run-skill.js";
 import type { AnswerProblem, AnswerSources, DocumentSearch } from "../utils/validate-answer.js";
 import { buildCoverage, coverageText, fullyReadDocuments } from "../utils/coverage.js";
 import type { Coverage, DocumentRead } from "../utils/coverage.js";
+import { attachCitedSectionPassages } from "../utils/section-citations.js";
+import {
+  detectDocumentRoles,
+  prepareHistoryWindow,
+  profileSessionDocuments,
+  saveGiantPasteIfNeeded,
+} from "./phases/phase-1-intake.js";
+import {
+  deliverRedlines,
+  ledgerForAnswer,
+  notDoneFor,
+  proposedRedlines,
+  redlineNotes,
+} from "./phases/phase-2-delivery.js";
 
 export interface LeadDeps {
   store: AnalysisStore;
@@ -130,11 +139,6 @@ export interface LeadResult {
 }
 
 /** A finished tool call as a step reports it: name, input and output, whichever shape the model layer uses. */
-/** Block references ("(b72: …)", "[b12]") are internal and never reach the reader's trace. */
-function withoutBlockRefs(text: string): string {
-  return text.replace(/\s*[([]\s*b\d+\b[^)\]]*[)\]]/g, "").replace(/\s{2,}/g, " ").trim();
-}
-
 function toolOutput(item: unknown): { name: string | null; args: Record<string, unknown>; result: unknown } {
   const raw = item as { toolName?: string; args?: unknown; input?: unknown; result?: unknown; output?: unknown; payload?: unknown };
   const p = (raw?.payload ?? raw) as typeof raw;
@@ -371,38 +375,15 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     onTrace: emitTrace,
     userMessage: userMessageForBrief, runsTouched: [], settings };
 
-  const unprofiled = ctx.documents.filter(d => !d.profile && !d.derivedFrom && !d.fetched);
-  if (unprofiled.length) {
-    emitTrace(makeTraceStep(
-      "docs-profile",
-      unprofiled.length === 1 ? `Understanding ${unprofiled[0]!.name}` : `Understanding ${unprofiled.length} documents`,
-      "running",
-      { stage: "documents", detail: "Identifying document type, parties, and governing law" },
-    ));
-  }
-  const profiled = await ensureProfiles(ctx, deps.profiler ?? deps.assessor);
-  if (unprofiled.length) {
-    const detail = unprofiled.length === 1
-      ? [
-          unprofiled[0]!.profile?.documentType,
-          unprofiled[0]!.profile?.governingLaw ? `governed by ${unprofiled[0]!.profile.governingLaw}` : null,
-          unprofiled[0]!.profile?.parties?.length
-            ? `${unprofiled[0]!.profile.parties.length} ${unprofiled[0]!.profile.parties.length === 1 ? "party" : "parties"}`
-            : null,
-        ].filter(Boolean).join(" · ")
-      : joinShort(unprofiled.map(d => `${d.name}${d.profile?.documentType ? ` (${d.profile.documentType})` : ""}`), 3);
-    emitTrace(makeTraceStep(
-      "docs-profile",
-      unprofiled.length === 1 ? `Identified ${unprofiled[0]!.name}` : `Identified ${unprofiled.length} documents`,
-      "done",
-      { stage: "documents", ...(detail ? { detail: withoutBlockRefs(detail) } : {}) },
-    ));
-  }
+  // Phase 1: Profile documents, auto-detect playbook vs. subject roles, and prepare history window.
+  const profiled = await profileSessionDocuments(ctx, deps.profiler ?? deps.assessor, emitTrace);
+  const { subjectDocs, activePlaybookId, autoRoleNotes } = detectDocumentRoles(ctx);
+
   // Tier 1-A: parts of a document the user named ("clause 4") are found in the outline by code before anyone reads them.
   // The knowledge base's law names tell "article 5 of gdpr" (a law) from "clause 5 of the agreement" (the document).
   const knownLaws = await deps.catalog.listRegimes(input.actorId)
     .then(rs => rs.flatMap(r => [r.shortName, r.id.split("-")[0] ?? ""]), () => [] as string[]);
-  const appNotes = [...(input.notes ?? []), ...clauseRefNotes(resolveClauseRefs(input.message, ctx.documents, knownLaws))];
+  const appNotes = [...(input.notes ?? []), ...autoRoleNotes, ...clauseRefNotes(resolveClauseRefs(input.message, ctx.documents, knownLaws))];
   const compactorCall = deps.compactor ?? deps.profiler ?? deps.assessor;
   const workingTokens = deps.compaction?.workingTokens ?? workingContextBudget(deps.leadModel);
   const keepTail = deps.compaction?.keepTail ?? COMPACTION_DEFAULTS.keepTailMessages;
@@ -412,8 +393,18 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   const reportCompactorUsage = (u: { inputTokens: number; outputTokens: number; cachedInputTokens?: number }) =>
     deps.onAgentStep?.({ ...u, agent: "compactor" });
 
-  const { memory, history, window } = await prepareHistoryWindow(
-    deps, input.sessionId, leadUserMessage, compactorCall, emitTrace, keepTail, syncTriggerTokens, reportCompactorUsage);
+  const { memory, history, window } = await prepareHistoryWindow({
+    store: deps.store,
+    historyLimit: deps.historyLimit,
+    abortSignal: deps.abortSignal,
+    sessionId: input.sessionId,
+    leadUserMessage,
+    compactorCall,
+    emitTrace,
+    keepTail,
+    syncTriggerTokens,
+    onUsage: reportCompactorUsage,
+  });
 
   // A skill the user picked: the lead hands the work to the skill runner (run_skill) instead of doing it itself.
   if (input.skill) ctx.skillTurn = { loaded: input.skill, state: newSkillRunState(), stopReason: null, ran: false };
@@ -424,9 +415,30 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
       ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
     onTrace: emitTrace, ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}), ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) },
     ctx.skillTurn) : null;
-  const skillNotes = input.skill ? [`The user picked the skill "${input.skill.root.name}" for this request (${input.skill.root.description}). ` +
-    "Do the work it describes by calling run_skill once, with the user's request and any specifics; do not do the skill's work yourself. " +
-    "Then hand its results to the writer, including what the skill says the deliverable must contain and every step it did not do."] : [];
+  const skillExpectsPlaybook = Boolean(
+    input.skill &&
+    !input.skill.root.rulebook &&
+    /\bplaybook\b/i.test(`${input.skill.root.description}\n${input.skill.root.instructions}`)
+  );
+  const userDeclinedPlaybook = /\b(without\s+(?:a\s+)?playbook|no\s+playbook|mode\s*b|general\s+(?:review|check|redlin)|standard\s+(?:review|check)|skip\s+(?:the\s+)?playbook|proceed\s+(?:without|generally))\b/i.test(input.message);
+  const askForMissingPlaybook = Boolean(
+    skillExpectsPlaybook &&
+    subjectDocs.length > 0 &&
+    !activePlaybookId &&
+    history.length === 0 &&
+    !userDeclinedPlaybook
+  );
+  const skillNotes = input.skill
+    ? askForMissingPlaybook
+      ? [`The user picked the skill "${input.skill.root.name}" (${input.skill.root.description}), which references a corporate playbook, ` +
+          `and uploaded ${subjectDocs.map(d => `${d.name}${d.profile?.documentType ? ` (${d.profile.documentType})` : ""}`).join(", ")} without attaching any playbook document. ` +
+          "Before running the skill, reply briefly in chat: mention the document(s) you identified, note that no corporate playbook was uploaded as referenced by the skill, " +
+          "and ask whether they would like to upload their playbook now or proceed with a general commercial review without one. " +
+          "Do NOT call run_skill yet; wait for their reply."]
+      : [`The user picked the skill "${input.skill.root.name}" for this request (${input.skill.root.description}). ` +
+          "Do the work it describes by calling run_skill once, with the user's request and any specifics; do not do the skill's work yourself. " +
+          "Then hand its results to the writer, including what the skill says the deliverable must contain and every step it did not do."]
+    : [];
   const agent = createLeadAgent(ctx, deps.leadModel, { specialistModel: deps.specialistModel, assessor: deps.assessor,
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
@@ -629,7 +641,7 @@ ${turnStatus(ctx)}` : ""}` };
     text += "\n\n> This response did not meet the requested format.";
   }
 
-  const redlines = await deliverRedlines(deps, input.actorId, input.sessionId, ctx);
+  const redlines = await deliverRedlines(deps.store, deps.saveWorkingCopy, input.actorId, input.sessionId, ctx);
   if (redlines.length) text = `${text}\n\n---\n${redlines.map(r => `**Suggested changes:** ${r.count} change${r.count === 1 ? "" : "s"} to ${r.docName}` +
     (r.workingCopy ? ` are ready to review and accept in "${r.workingCopy.title}". A Word copy with tracked changes can be downloaded.`
       : " are recorded. A Word copy with tracked changes can be downloaded.")).join("\n")}`;
@@ -676,6 +688,11 @@ ${turnStatus(ctx)}` : ""}` };
   const skill: LeadResult["skill"] = ctx.skillTurn ? { skillId: ctx.skillTurn.loaded.root.skillId, version: ctx.skillTurn.loaded.root.version,
     name: ctx.skillTurn.loaded.root.name, ran: ctx.skillTurn.state.ran.map(x => ({ name: x.name, version: x.version, depth: x.depth })),
     phases: ctx.skillTurn.state.phases, stopReason: ctx.skillTurn.stopReason } : undefined;
+  // Attach byte-grounded original clause text for every section/clause cited in the response
+  // so inline citation popups and "Open in document" work immediately from the response payload.
+  const enrichedCitations = attachCitedSectionPassages(text, citations, ctx.documents, ctx.settings?.playbookDocId);
+  if (enrichedCitations.length) citations = enrichedCitations;
+
   const now = new Date().toISOString();
   await deps.store.appendMessage({
     id: newId("m"), sessionId: input.sessionId, role: "user", text: input.message, createdAt: now,
@@ -709,141 +726,4 @@ ${turnStatus(ctx)}` : ""}` };
     traceSteps: finalSteps, durationMs, traceSummary, coverage, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
     intake: analysisIntake(ctx.documents), ...(auditTrail ? { auditTrail } : {}), ...(citations?.length ? { citations } : {}),
   };
-}
-
-/** Automatically extracts and indexes large pasted blocks (>3,000 chars) while leaving original message intact for the UI. */
-async function saveGiantPasteIfNeeded(
-  store: LeadDeps["store"],
-  sessionId: string,
-  message: string,
-  documents: AnalysisDocument[],
-  emitTrace: (step: TraceStep) => void,
-): Promise<{ leadUserMessage: string; userMessageForBrief: string; pastedDoc: PastedDocMeta | null }> {
-  const pasted = extractGiantPaste(message);
-  if (!pasted) return { leadUserMessage: message, userMessageForBrief: message, pastedDoc: null };
-  const pastedDoc = buildDocument({
-    id: newId("doc"),
-    sessionId,
-    name: `${pasted.title} (${documents.length + 1})`,
-    order: (documents.at(-1)?.order ?? documents.length) + 1,
-    text: pasted.pastedText,
-  });
-  await store.saveDocument(pastedDoc);
-  documents.push(pastedDoc);
-  emitTrace(makeTraceStep("docs-paste", `Prepared ${pastedDoc.name}`, "done", {
-    stage: "documents", detail: "Indexed pasted text as a reviewable document",
-  }));
-  const pastedMeta: PastedDocMeta = {
-    docId: pastedDoc.id,
-    name: pastedDoc.name,
-    instruction: pasted.instruction,
-    chars: pasted.pastedText.length,
-  };
-  const leadUserMessage = `${pasted.instruction}\n\n[Long pasted text (${pasted.pastedText.length} chars) was automatically saved as document ${pastedDoc.id} (${pastedDoc.name}). Read or check it using document tools.]`;
-  return { leadUserMessage, userMessageForBrief: pasted.instruction, pastedDoc: pastedMeta };
-}
-
-/** Loads persisted session memory + history window and triggers sync safety compaction if uncompacted backlog spikes. */
-async function prepareHistoryWindow(
-  deps: LeadDeps,
-  sessionId: string,
-  leadUserMessage: string,
-  compactorCall: ModelCall,
-  emitTrace: (step: TraceStep) => void,
-  keepTail: number,
-  syncTriggerTokens: number,
-  onUsage: (u: { inputTokens: number; outputTokens: number; cachedInputTokens?: number }) => void,
-) {
-  let memory = await deps.store.getSessionMemory(sessionId);
-  const history = await deps.store.listMessages(sessionId, deps.historyLimit ?? 200);
-  const maxHistoryTokens = Math.max(syncTriggerTokens, 2_000);
-  let window = buildHistoryWindow({
-    messages: history, memory, currentUserMessage: leadUserMessage, maxHistoryTokens, verbatimTail: keepTail,
-  });
-  if (window.uncompactedTokens >= syncTriggerTokens && window.uncompacted.length > keepTail && !deps.abortSignal?.aborted) {
-    emitTrace(makeTraceStep("lead-compact", "Condensing earlier conversation context", "running", { stage: "lead" }));
-    const synced = await compactSessionIfNeeded({
-      store: deps.store, call: compactorCall, sessionId, force: true, keepTail,
-      ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}), onUsage,
-    });
-    if (synced.compacted && synced.memory) {
-      memory = synced.memory;
-      window = buildHistoryWindow({
-        messages: history, memory, currentUserMessage: leadUserMessage, maxHistoryTokens, verbatimTail: keepTail,
-      });
-    }
-    emitTrace(makeTraceStep("lead-compact", "Condensed earlier conversation context", synced.compacted ? "done" : "warn", { stage: "lead" }));
-  }
-  return { memory, history, window };
-}
-
-/** What the user asked for that this answer does not deliver: open or blocked parts, and work a check left undone. */
-async function notDoneFor(ctx: LeadContext): Promise<string[]> {
-  const out = (ctx.tasks ?? []).filter(t => t.status !== "done")
-    .map(t => `${t.deliverable}: ${t.status === "blocked" ? `blocked (${t.reason})` : "not done"}`);
-  out.push(...skillNotDone(ctx.skillTurn));
-  for (const runId of new Set(ctx.runsTouched)) {
-    const run = await ctx.store.getRun(ctx.sessionId, runId);
-    for (const w of run?.openWork ?? []) out.push(`Compliance check: ${w}`);
-  }
-  return out;
-}
-
-/** The recorded results this answer is about: runs started or continued now, and results the agent read this turn. */
-async function ledgerForAnswer(store: AnalysisStore, sessionId: string, runsTouched: string[], facts: TurnFacts) {
-  const all = await store.listLedger(sessionId);
-  if (facts.runsRead.has("*")) return all;
-  const runs = new Set([...runsTouched, ...facts.runsRead]);
-  return all.filter(e => runs.has(e.runId) || facts.entriesRead.has(e.id));
-}
-
-/** The changes still proposed on the documents this message touched. */
-async function proposedRedlines(store: AnalysisStore, sessionId: string, touched: Set<string> | undefined): Promise<Redline[]> {
-  if (!touched?.size) return [];
-  return (await store.listRedlines(sessionId)).filter(r => touched.has(r.docId) && r.status === "proposed");
-}
-
-/** What the writer is told about the changes: exact count, ids, clauses, wording and reasons (code builds the DOCX). */
-function redlineNotes(changes: Redline[], ctx: LeadContext, ledger: { id: string; citationLabel: string }[] = []): string[] {
-  if (!changes.length) return [];
-  const citeOf = new Map(ledger.map(e => [e.id, e.citationLabel]));
-  const byDoc = new Map<string, Redline[]>();
-  for (const c of changes) byDoc.set(c.docId, [...(byDoc.get(c.docId) ?? []), c]);
-  return [...byDoc].map(([docId, list]) => {
-    const shown = list.slice(0, 80);
-    const omitted = list.length - shown.length;
-    return `Suggested changes to ${ctx.documents.find(d => d.id === docId)?.name ?? docId} ` +
-      `(EXACT COUNT: ${list.length} proposed change${list.length === 1 ? "" : "s"}; the full marked-up Word/HTML document is delivered separately, ` +
-      "so report this exact count, reconcile every listed change with its clause and finding, and ensure every summary matches the exact inserted/deleted wording below):\n" +
-      shown.map(c => {
-        const linked = c.ledgerEntryIds.map(id => citeOf.get(id)).filter((x): x is string => !!x);
-        return `- [${c.id}] clause ${c.clauseRef} (${c.kind}${linked.length ? `; linked findings: ${linked.join("; ")}` : ""}): ` +
-          `${c.deleteText ? `delete "${c.deleteText.slice(0, 1_200)}"` : ""}` +
-          `${c.deleteText && c.insertText ? ", " : ""}${c.insertText ? `insert "${c.insertText.slice(0, 1_500)}"` : ""} ` +
-          `(reason: ${c.reason.slice(0, 600)})`;
-      }).join("\n") +
-      (omitted > 0 ? `\n- (${omitted} additional proposed change${omitted === 1 ? "" : "s"} omitted for length)` : "");
-  });
-}
-
-/** For each document with changes: a working copy for the app's editor (when the app provides one) and the count. */
-async function deliverRedlines(deps: LeadDeps, actorId: string, sessionId: string, ctx: LeadContext): Promise<NonNullable<LeadResult["redlines"]>> {
-  const changes = await proposedRedlines(deps.store, sessionId, ctx.redlinesTouched);
-  const out: NonNullable<LeadResult["redlines"]> = [];
-  for (const docId of new Set(changes.map(c => c.docId))) {
-    const doc = ctx.documents.find(d => d.id === docId);
-    if (!doc) continue;
-    const list = changes.filter(c => c.docId === docId);
-    let workingCopy: { fileId: string; title: string } | null = null;
-    if (deps.saveWorkingCopy) {
-      try {
-        workingCopy = await deps.saveWorkingCopy(actorId, { title: `${doc.name.replace(/\.[a-z0-9]{2,5}$/i, "")} - suggested changes`, text: doc.text,
-          suggestions: list.map(c => ({ ...editorSuggestion(doc.text, c), comment: `Clause ${c.clauseRef}: ${c.reason}` })) });
-      } catch (error) {
-        console.error("[analysis] working copy could not be saved:", error);
-      }
-    }
-    out.push({ docId, docName: doc.name, count: list.length, workingCopy });
-  }
-  return out;
 }

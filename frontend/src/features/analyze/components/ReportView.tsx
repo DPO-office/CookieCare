@@ -22,6 +22,8 @@ import QuestionLibraryModal from "./QuestionLibraryModal";
 import { AnalysisComposer } from "./AnalysisComposer";
 import { ThinkingSteps } from "./ThinkingSteps";
 import { LoraAvatar } from "../../../shared/components/LoraAvatar";
+import { useAppContext } from "../../../contexts/AppContext";
+import { fetchSectionCitation } from "../api/analyzeApi";
 import { CitationButtons, FindingActions } from "./ReviewEvidence";
 
 function hasWideTableInMessages(messages: Message[]): boolean {
@@ -88,6 +90,7 @@ interface ReportViewProps {
   reviewSettings?: React.ReactNode;
   reviewSettingsSaving?: boolean;
   intake?: React.ReactNode;
+  sessionId?: string | null;
   onOpenCitation?: (sessionId: string, citation: EvidenceCitation) => void;
 }
 
@@ -579,7 +582,7 @@ const ReportMessageList = memo(function ReportMessageList({
                   {isStreamingMsg && streamingStore ? (
                     <StreamingPlainText store={streamingStore} />
                   ) : message.text ? (
-                    renderContentText(message.text)
+                    renderContentText(message.text, message.citations)
                   ) : null}
                 </div>
                 {!isStreamingMsg && message.sessionId && !!message.citations?.length && onOpenCitation ? (
@@ -672,9 +675,23 @@ export default function ReportView({
   reviewSettings: _reviewSettings,
   reviewSettingsSaving,
   intake,
+  sessionId: propSessionId,
   onOpenCitation,
 }: ReportViewProps) {
+  const { authToken } = useAppContext();
+  const effectiveSessionId =
+    propSessionId ??
+    [...chatMessages].reverse().find((m) => m.sessionId)?.sessionId ??
+    null;
+  const sessionIdRef = useRef<string | null>(effectiveSessionId);
+  sessionIdRef.current = effectiveSessionId;
+  const authTokenRef = useRef<string | null>(authToken);
+  authTokenRef.current = authToken;
+  const sectionCacheRef = useRef<Map<string, EvidenceCitation | null>>(new Map());
+  const lookupAbortRef = useRef<AbortController | null>(null);
+
   const reportBodyRef = useRef<HTMLDivElement>(null);
+  const popoverCloseTimerRef = useRef<number | null>(null);
   const [questionModalOpen, setQuestionModalOpen] = useState(false);
   const [mobileRefsOpen, setMobileRefsOpen] = useState(false);
   const [chatInput, setChatInput] = useState("");
@@ -682,9 +699,24 @@ export default function ReportView({
     docTitle: string;
     pointer: string;
     quote: string;
+    loading?: boolean;
     x: number;
     y: number;
+    citation?: EvidenceCitation;
+    sessionId?: string;
   } | null>(null);
+
+  const citationIndex = useMemo(() => {
+    const map = new Map<string, { citation: EvidenceCitation; sessionId?: string }>();
+    for (const msg of chatMessages) {
+      for (const c of msg.citations ?? []) {
+        map.set(c.id, { citation: c, sessionId: msg.sessionId });
+      }
+    }
+    return map;
+  }, [chatMessages]);
+  const citationIndexRef = useRef(citationIndex);
+  citationIndexRef.current = citationIndex;
 
   useEffect(() => {
     ensureAnalyzeStyles();
@@ -770,39 +802,168 @@ export default function ReportView({
     container.addEventListener("click", handleToggleClick);
     container.addEventListener("keydown", handleToggleKeyDown);
 
-    function handleCitationHover(e: MouseEvent) {
-      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge");
-      if (!target) return;
+    function cancelPopoverClose() {
+      if (popoverCloseTimerRef.current !== null) {
+        window.clearTimeout(popoverCloseTimerRef.current);
+        popoverCloseTimerRef.current = null;
+      }
+    }
+
+    function schedulePopoverClose() {
+      cancelPopoverClose();
+      popoverCloseTimerRef.current = window.setTimeout(() => {
+        setActivePopover(null);
+      }, 180);
+    }
+
+    function openCitationFromElement(target: HTMLElement) {
+      cancelPopoverClose();
+      lookupAbortRef.current?.abort();
+      lookupAbortRef.current = null;
 
       const doc = target.getAttribute("data-doc") || "Document";
-      const pointer = target.getAttribute("data-pointer") || "Clause";
+      const label = target.getAttribute("data-label") || "";
+      const pointer = target.getAttribute("data-pointer") || label || "Clause";
       const quote = target.getAttribute("data-quote") || "";
+      const citationId = target.getAttribute("data-citation-id") || "";
+      const isInline = target.classList.contains("md-inline-citation");
 
-      if (!quote) return;
+      if (!quote && !isInline) return;
 
+      const linked = citationId ? citationIndexRef.current.get(citationId) : undefined;
       const rect = target.getBoundingClientRect();
-      const popoverWidth = Math.min(420, window.innerWidth - 32);
-      const popoverHeight = 320;
+      const popoverWidth = Math.min(390, window.innerWidth - 32);
+      const popoverHeight = 250;
       const x = Math.min(rect.left, window.innerWidth - popoverWidth - 16);
-      const y = Math.min(rect.bottom + 8, window.innerHeight - popoverHeight - 16);
+      const fitsBelow = rect.bottom + 8 + popoverHeight < window.innerHeight - 12;
+      const y = fitsBelow
+        ? rect.bottom + 8
+        : Math.max(16, rect.top - popoverHeight - 8);
+      const pos = { x: Math.max(16, x), y: Math.max(16, y) };
+
+      if (quote) {
+        setActivePopover({
+          docTitle: doc,
+          pointer,
+          quote,
+          ...pos,
+          citation: linked?.citation,
+          sessionId: linked?.sessionId ?? sessionIdRef.current ?? undefined,
+        });
+        return;
+      }
+
+      // On-demand section lookup from the session's uploaded documents so every citation shows real clause text.
+      const sid = sessionIdRef.current;
+      const token = authTokenRef.current;
+      const refKey = label || pointer;
+      if (!sid || !token || !refKey) return;
+
+      const cacheKey = `${sid}:${refKey.toLowerCase()}`;
+      if (sectionCacheRef.current.has(cacheKey)) {
+        const cached = sectionCacheRef.current.get(cacheKey);
+        if (!cached) {
+          setActivePopover({
+            docTitle: refKey,
+            pointer: "Not found in uploaded files",
+            quote: "",
+            ...pos,
+          });
+          return;
+        }
+        setActivePopover({
+          docTitle: cached.docName,
+          pointer: cached.where,
+          quote: cached.text,
+          ...pos,
+          citation: cached,
+          sessionId: sid,
+        });
+        return;
+      }
 
       setActivePopover({
         docTitle: doc,
-        pointer,
-        quote,
-        x: Math.max(16, x),
-        y: Math.max(16, y),
+        pointer: refKey,
+        quote: "",
+        loading: true,
+        ...pos,
       });
+
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      void fetchSectionCitation(token, sid, refKey, controller.signal)
+        .then((found) => {
+          if (controller.signal.aborted) return;
+          sectionCacheRef.current.set(cacheKey, found);
+          if (!found) {
+            setActivePopover((prev) =>
+              prev && prev.pointer === refKey
+                ? { ...prev, loading: false, docTitle: refKey, pointer: "Not found in uploaded files", quote: "" }
+                : prev
+            );
+            return;
+          }
+          setActivePopover((prev) =>
+            prev && prev.pointer === refKey
+              ? {
+                  ...prev,
+                  loading: false,
+                  docTitle: found.docName,
+                  pointer: found.where,
+                  quote: found.text,
+                  citation: found,
+                  sessionId: sid,
+                }
+              : prev
+          );
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setActivePopover((prev) => (prev && prev.pointer === refKey ? { ...prev, loading: false } : prev));
+        });
     }
 
-    container.addEventListener("mouseover", handleCitationHover);
-    container.addEventListener("click", handleCitationHover);
+    function handleCitationPointer(e: MouseEvent) {
+      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation, .md-citation-card");
+      if (!target) return;
+      // Clicking a bottom citation card opens SourcePane directly via its own onClick; hover shows the preview card.
+      if (e.type === "click" && target.classList.contains("md-citation-card")) {
+        setActivePopover(null);
+        return;
+      }
+      openCitationFromElement(target);
+    }
+
+    function handleCitationMouseOut(e: MouseEvent) {
+      const leaving = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation, .md-citation-card");
+      if (!leaving) return;
+      const next = e.relatedTarget as HTMLElement | null;
+      if (next?.closest(".analyze-citation-popover, .md-citation-badge, .md-inline-citation, .md-citation-card")) return;
+      schedulePopoverClose();
+    }
+
+    function handleCitationKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation");
+      if (!target) return;
+      e.preventDefault();
+      openCitationFromElement(target);
+    }
+
+    container.addEventListener("mouseover", handleCitationPointer);
+    container.addEventListener("mouseout", handleCitationMouseOut);
+    container.addEventListener("click", handleCitationPointer);
+    container.addEventListener("keydown", handleCitationKeyDown);
 
     return () => {
+      cancelPopoverClose();
       container.removeEventListener("click", handleToggleClick);
       container.removeEventListener("keydown", handleToggleKeyDown);
-      container.removeEventListener("mouseover", handleCitationHover);
-      container.removeEventListener("click", handleCitationHover);
+      container.removeEventListener("mouseover", handleCitationPointer);
+      container.removeEventListener("mouseout", handleCitationMouseOut);
+      container.removeEventListener("click", handleCitationPointer);
+      container.removeEventListener("keydown", handleCitationKeyDown);
     };
   }, []);
 
@@ -886,7 +1047,15 @@ export default function ReportView({
             </header>
 
             <div ref={reportBodyRef} className="analyze-report-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-4 pt-6">
-              {intake && <div className="mx-auto mb-5 w-full max-w-[840px]">{intake}</div>}
+              {intake && (
+                <div
+                  className="mx-auto mb-3 analyze-prose-container"
+                  data-has-refs={hasRefs ? "true" : "false"}
+                  data-has-wide-table={hasWideTable ? "true" : "false"}
+                >
+                  {intake}
+                </div>
+              )}
               <ReportMessageList
                 chatMessages={chatMessages}
                 openQuestions={openQuestions}
@@ -1016,38 +1185,78 @@ export default function ReportView({
         {/* Floating Citation Clause Popover Card */}
         {activePopover && (
           <div
-            className="analyze-citation-popover fixed z-50 rounded-xl border border-[#E4E4E7] bg-white p-4 shadow-2xl"
+            className="analyze-citation-popover fixed z-50 rounded-2xl border border-[#EAECF0] bg-white p-3.5 shadow-[0_16px_36px_-4px_rgba(16,24,40,0.18)]"
             style={{
               top: `${activePopover.y}px`,
               left: `${activePopover.x}px`,
-              width: "420px",
+              width: "390px",
               maxWidth: "calc(100vw - 32px)",
+            }}
+            onMouseEnter={() => {
+              if (popoverCloseTimerRef.current !== null) {
+                window.clearTimeout(popoverCloseTimerRef.current);
+                popoverCloseTimerRef.current = null;
+              }
             }}
             onMouseLeave={() => setActivePopover(null)}
           >
-            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#F4F4F5]">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="shrink-0 rounded bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-bold text-[#4F5BD9]">
-                  PDF
+            <div className="flex items-center justify-between gap-2 border-b border-[#F2F4F7] pb-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#EEF2FF] text-[#4F5BD9]">
+                  <FileText className="h-3.5 w-3.5" strokeWidth={1.9} />
                 </span>
-                <span className="text-[12px] font-semibold text-[#18181B] truncate" title={activePopover.docTitle}>
-                  {activePopover.docTitle}
-                </span>
+                <div className="min-w-0">
+                  <p className="m-0 truncate text-[12px] font-semibold text-[#101828]" title={activePopover.docTitle}>
+                    {activePopover.docTitle}
+                  </p>
+                  <p className="m-0 truncate text-[11px] font-medium text-[#4F5BD9]">
+                    {activePopover.pointer}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setActivePopover(null)}
-                className="shrink-0 rounded-md p-1 text-[#A1A1AA] hover:bg-[#F4F4F5] hover:text-[#18181B] border-none bg-transparent cursor-pointer"
+                className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent text-[#98A2B3] transition-colors hover:bg-[#F2F4F7] hover:text-[#344054]"
+                aria-label="Close citation preview"
               >
-                ✕
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <p className="mt-2.5 mb-1 text-[11px] font-bold uppercase tracking-wider text-[#4F5BD9]">
-              {activePopover.pointer}
-            </p>
-            <div className="mt-1 max-h-[220px] overflow-y-auto pr-1 text-[12.5px] leading-relaxed text-[#3F3F46] whitespace-pre-wrap font-serif bg-[#FAFAFA] p-3 rounded-lg border border-[#F4F4F5]">
-              “{activePopover.quote}”
-            </div>
+
+            {activePopover.loading ? (
+              <div className="mt-2.5 space-y-2 rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-3">
+                <div className="h-3 w-11/12 rounded bg-[#EAECF0] animate-pulse" />
+                <div className="h-3 w-4/5 rounded bg-[#EAECF0] animate-pulse" />
+                <div className="h-3 w-2/3 rounded bg-[#EAECF0] animate-pulse" />
+              </div>
+            ) : activePopover.quote ? (
+              <div className="mt-2.5 max-h-[180px] overflow-y-auto rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-2.5 text-[12.5px] leading-relaxed text-[#344054] whitespace-pre-wrap [scrollbar-width:thin]">
+                “{activePopover.quote}”
+              </div>
+            ) : (
+              <p className="m-0 mt-2.5 rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-2.5 text-[12px] text-[#667085]">
+                No matching clause found in the uploaded documents for this reference.
+              </p>
+            )}
+
+            {activePopover.citation && activePopover.sessionId && onOpenCitation && (
+              <div className="mt-2.5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const c = activePopover.citation!;
+                    const sid = activePopover.sessionId!;
+                    setActivePopover(null);
+                    onOpenCitation(sid, c);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border-none bg-[#EEF2FF] px-2.5 py-1 text-[11.5px] font-semibold text-[#4F5BD9] transition-colors hover:bg-[#E0E7FF]"
+                >
+                  <span>Open in document</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              </div>
+            )}
           </div>
         )}
 

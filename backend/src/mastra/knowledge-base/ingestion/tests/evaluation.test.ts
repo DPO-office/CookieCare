@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gdprRegimeSkill } from "../../../../../../backend/src/modules/analysis/skills/regimes/data-protection/gdpr/skill.config.js";
+import { gdprRegimeSkill } from "../../../../modules/analysis-legacy/skills/regimes/data-protection/gdpr/skill.config.js";
 import { importAuthoredComparisons } from "../evaluation/authored-profiles.js";
 import { validateCorpus } from "../evaluation/contracts.js";
 import { compareRuns, evaluateRun } from "../evaluation/evaluate.js";

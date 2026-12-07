@@ -11,7 +11,7 @@ import { corsMiddleware } from "./src/middleware/cors.js";
 import { errorHandler } from "./src/middleware/error.js";
 import { initQueryLogger } from "./src/middleware/queryLogger.js";
 import { logger } from "./src/utils/logger.js";
-import { getDocumentParserReadiness } from "./src/modules/analysis/capabilities/ingest/document-structure/index.js";
+import { getDocumentParserReadiness } from "./src/modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 import { pool } from "./src/config/database.js";
 import { startStaleJobSweep } from "./src/services/jobs/staleJobSweep.js";
 

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { BookOpen, ChevronDown } from "lucide-react";
 import type { AnalysisCoverage, EvidenceCitation } from "../types";
 
@@ -56,16 +57,51 @@ export function FindingActions({ onSend, disabled }: { onSend: (text: string) =>
   );
 }
 
+const INITIAL_CITATIONS_SHOWN = 6;
+
 export function CitationButtons({ citations, onOpen }: { citations: EvidenceCitation[]; onOpen: (citation: EvidenceCitation) => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const visible = expanded ? citations : citations.slice(0, INITIAL_CITATIONS_SHOWN);
+  const hiddenCount = citations.length - visible.length;
+
   return (
-    <div className="no-print mt-3 flex flex-wrap gap-1.5" aria-label="Verified document citations">
-      {citations.map(citation => (
-        <button key={citation.id} type="button" title={citation.docName} onClick={() => onOpen(citation)}
-          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[#E4E7EC] bg-white px-1.5 py-1 text-xs text-[#4146A6] hover:bg-[#F3F4FF]">
-          <BookOpen className="size-3 shrink-0" aria-hidden="true" />
-          <span className="truncate">{citation.where}</span>
-        </button>
-      ))}
+    <div className="no-print mt-3.5" aria-label="Verified document citations">
+      <div className="flex flex-wrap items-center gap-2">
+        {visible.map((citation) => (
+          <button
+            key={citation.id}
+            type="button"
+            title={`${citation.docName} · ${citation.where}`}
+            data-citation-id={citation.id}
+            data-doc={citation.docName}
+            data-pointer={citation.where}
+            data-quote={citation.text}
+            onClick={() => onOpen(citation)}
+            className="md-citation-card group relative inline-flex max-w-[240px] cursor-pointer items-center gap-2 rounded-xl border border-[#EAECF0] bg-white px-2.5 py-1.5 text-left shadow-[0_1px_2px_rgba(16,24,40,0.03)] transition-all hover:border-[#C7D2FE] hover:bg-[#F8FAFF]"
+          >
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#EEF2FF] text-[#4F5BD9] transition-colors group-hover:bg-[#4F5BD9] group-hover:text-white">
+              <BookOpen className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden="true" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[12px] font-semibold leading-tight text-[#101828]">
+                {citation.where}
+              </span>
+              <span className="mt-0.5 block truncate text-[10.5px] leading-tight text-[#667085]">
+                {citation.docName}
+              </span>
+            </span>
+          </button>
+        ))}
+        {citations.length > INITIAL_CITATIONS_SHOWN && (
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex h-[38px] cursor-pointer items-center rounded-xl border border-[#EAECF0] bg-[#F9FAFB] px-3 text-[12px] font-medium text-[#4F5BD9] transition-colors hover:border-[#C7D2FE] hover:bg-[#EEF2FF]"
+          >
+            {expanded ? "Show less" : `+${hiddenCount} more`}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

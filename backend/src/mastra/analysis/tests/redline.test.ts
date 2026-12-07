@@ -182,3 +182,41 @@ test("renderDocx embeds real Word drafting comments once per redline and enables
   assert.match(commentsXml, /Clause 1\.1 \[R2-bbb222\]:/);
   assert.match(commentsXml, /Require written notice/);
 });
+
+test("renderDocx and renderHtml strip PDF page footers, reflow wrapped lines into paragraphs, and preserve hierarchy", async () => {
+  const pdfText = [
+    "MASTER SERVICE AGREEMENT",
+    "1. Services, Equipment and Software",
+    "1.1 Broadcore agrees to provide Services to Customer",
+    "under the terms of this Agreement and any Sales",
+    "Agreement executed by both parties.",
+    "Page 1 of 27",
+    "1.2 Liability is unlimited for all breaches.",
+  ].join("\n");
+  const pdfDoc = buildDocument({ id: "d3", sessionId: "s", name: "msa.pdf", order: 1, text: pdfText });
+  const prop = verifyProposal(pdfDoc, {
+    docId: "d3",
+    clauseRef: "1.2",
+    deleteText: "is unlimited",
+    insertText: "is capped at 12 months' fees",
+    reason: "Align with cap",
+  }, [], new Set());
+  assert.ok(prop.ok);
+  if (!prop.ok) return;
+  const segments = applyRedlines(pdfText, [make({ id: "R9-ccc333", docId: "d3", reason: "Align with cap" }, prop.change)]);
+
+  const html = renderHtml("MSA", segments);
+  assert.ok(!html.includes("Page 1 of 27"), "inline PDF page footer is stripped");
+  assert.match(html, /<h1 class="doc-title">MASTER SERVICE AGREEMENT<\/h1>/);
+  assert.match(html, /<h2 class="sec-h">1\. Services, Equipment and Software<\/h2>/);
+  assert.match(html, /provide Services to Customer under the terms of this Agreement and any Sales Agreement executed by both parties\./,
+    "wrapped PDF lines reflow into one continuous paragraph");
+
+  const buf = await renderDocx("MSA", segments);
+  const zip = await JSZip.loadAsync(buf);
+  const documentXml = await zip.file("word/document.xml")!.async("string");
+  assert.ok(!documentXml.includes("Page 1 of 27"), "DOCX body has no inline PDF page footer");
+  assert.match(documentXml, /provide Services to Customer under the terms of this Agreement and any Sales Agreement/);
+  assert.equal((documentXml.match(/<w:p\b/g) ?? []).length, 4, "4 structured paragraphs (title, heading, 1.1 reflowed, 1.2)");
+  assert.ok(zip.file("word/footer1.xml"), "dynamic Word page footer added");
+});

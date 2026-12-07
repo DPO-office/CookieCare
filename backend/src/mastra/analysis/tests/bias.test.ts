@@ -15,7 +15,7 @@ import { PlaybookExtractionSchema } from "../schemas/playbook.js";
 import { buildDocument } from "../utils/build-document.js";
 import { writerPrompt } from "../prompts/writer.js";
 import { PRESENTATION_SKILLS } from "../skills/presentation/index.js";
-import { RUNNER_RULES } from "../specialists/skill/runner-prompt.js";
+import { RUNNER_RULES } from "../prompts/skill-runner.js";
 import { COMPACTION_SYSTEM_PROMPT, SKILL_CHECKPOINT_PROMPT } from "../prompts/compaction.js";
 import { STANDARD_GENERATOR_PROMPT } from "../prompts/standard-generator.js";
 import { issueSpotterPrompt } from "../prompts/issue-spotter.js";

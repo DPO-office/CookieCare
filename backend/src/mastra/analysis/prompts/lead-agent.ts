@@ -12,7 +12,9 @@ export function leadAgentPrompt(documents: AnalysisDocument[], runs: ComplianceR
   const omittedDocs = documents.length - recentDocs.length;
   const list = recentDocs.map(d => {
     const p = d.profile;
-    const facts = [p ? `type: ${p.documentType}` : "not profiled", p?.governingLaw ? `governing law: ${p.governingLaw}` : null,
+    const facts = [p ? `type: ${p.documentType}` : "not profiled",
+      p?.isPlaybook ? "DETECTED PLAYBOOK (rule source, not an agreement under review)" : null,
+      p?.governingLaw ? `governing law: ${p.governingLaw}` : null,
       p?.regimeSignals.length ? `signals: ${[...new Set(p.regimeSignals.map(s => s.regimeId))].join(", ")}` : null,
       p?.parties.length ? `parties: ${p.parties.map(x => `${x.name}${x.roles.length ? ` (${x.roles.join(", ")})` : ""}`).join("; ")}` : null,
       d.derivedFrom ? `what-if copy of ${d.derivedFrom.docId}` : null, d.fetched ? `fetched from ${d.fetched.url}` : null,

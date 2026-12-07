@@ -9,6 +9,7 @@ import type { AnalysisStore, SessionSettings } from "../storage.js";
 import type { ModelCall } from "../utils/assess.js";
 import { buildDocument } from "../utils/build-document.js";
 import { analysisIntake } from "../utils/intake.js";
+import { resolveSectionCitation } from "../utils/section-citations.js";
 import type { LoadedSkill } from "../specialists/skill/run-skill.js";
 
 /**
@@ -321,4 +322,22 @@ export async function analysisSourcePassage(store: AnalysisStore, userId: string
     pdf: !doc.fetched && !doc.derivedFrom &&
       (doc.sourceMimeType === "application/pdf" || (!doc.sourceMimeType && /\.pdf$/i.test(doc.name))),
   };
+}
+
+/**
+ * Looks up an inline section/clause/page reference (e.g. "§23", "Section 19.2", "Appendix A, 3.4, p. 26")
+ * across the session's uploaded documents so hovering any inline citation shows the real clause text.
+ */
+export async function analysisSectionLookup(
+  store: AnalysisStore,
+  userId: string,
+  sessionId: string,
+  rawRef: string
+) {
+  if (await store.sessionOwner(sessionId) !== userId) return null;
+  const [settings, allDocs] = await Promise.all([
+    store.getSessionSettings(sessionId),
+    store.listDocuments(sessionId),
+  ]);
+  return resolveSectionCitation(allDocs, rawRef, settings.playbookDocId);
 }

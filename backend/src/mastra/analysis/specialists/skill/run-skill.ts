@@ -19,7 +19,8 @@ import type { ModelCall } from "../../utils/assess.js";
 import { summarizeSkillCheckpoint } from "../../utils/compaction.js";
 import { effectiveInputTokens, workingContextBudget } from "../../utils/tokens.js";
 import type { ComplianceDeps } from "../compliance/run-compliance-check.js";
-import { skillRunnerPrompt } from "./runner-prompt.js";
+import { skillRunnerPrompt } from "../../prompts/skill-runner.js";
+import { createPeriodicToolNudge, ensureNotAborted } from "../../orchestration/step-processor.js";
 import { outcomeLabels, rulebookDocument } from "../../skills/user/rulebook.js";
 
 /** A skill as a run uses it: the approved version and every skill in its pinned chain. */
@@ -152,7 +153,17 @@ export async function runSkill(deps: SkillRunDeps, skill: SkillVersion, task: st
 
   const MAX_CHECKPOINT_ROUNDS = 3;
   const workingTokens = deps.workingTokens ?? workingContextBudget(deps.model);
-  let promptContent = `${task}\n\nFollow the skill "${skill.name}" for this.`;
+  const sessionDocs = ctx.documents.filter(d => !/^(?:skillrules-|standard-|standardgen-)/.test(d.id));
+  const selectedPbId = ctx.settings?.playbookDocId ?? null;
+  const docContext = sessionDocs.length
+    ? `\n\nDocuments uploaded in this session:\n${sessionDocs.map(d => {
+        const isPb = d.id === selectedPbId || Boolean(d.profile?.isPlaybook);
+        const type = d.profile?.documentType ? `type: ${d.profile.documentType}` : "type: unprofiled";
+        const role = isPb ? "COMPANY PLAYBOOK (use as playbookDocId / rule source, NOT as the agreement under review)" : "agreement/document under review";
+        return `- ${d.id}: ${d.name} (${type}; role: ${role})`;
+      }).join("\n")}`
+    : "";
+  let promptContent = `${task}${docContext}\n\nFollow the skill "${skill.name}" for this.`;
   let previousCheckpoint: string | null = null;
   let lastText = "";
 
@@ -161,14 +172,25 @@ export async function runSkill(deps: SkillRunDeps, skill: SkillVersion, task: st
     let stoppedBy: string | null = null;
 
     for (let round = 0; round < MAX_CHECKPOINT_ROUNDS; round++) {
+      ensureNotAborted(deps.abortSignal);
       const maxSteps = Math.max(1, state.stepsLeft);
+      const phaseNudge = createPeriodicToolNudge({
+        toolName: "phase",
+        interval: 6,
+        maxSteps,
+        message: "Keep progress recorded: call `phase` if you have moved to a new phase or completed one.",
+      });
       const guard = createStepGuard({
         maxSteps,
         contextBudget: { workingTokens, maskAtRatio: 0.55, maskStepRatio: 0.15, checkpointAtRatio: 0.80, keepRecentToolSteps: 3 },
         stateKey: () => `${state.phases.length}|${state.notes.size}|${ctx.runsTouched.length}`,
-        decide: () => state.stepsLeft <= 0 || state.inputTokensLeft <= 0
-          ? { stop: "the budget for this piece of work was used up" }
-          : { activeTools: offered },
+        decide: view => {
+          if (state.stepsLeft <= 0 || state.inputTokensLeft <= 0) {
+            return { stop: "the budget for this piece of work was used up" };
+          }
+          const nudge = phaseNudge(view.step);
+          return nudge ? { activeTools: offered, message: nudge } : { activeTools: offered };
+        },
       });
       let roundSteps = 0;
       const recordedRoundSteps: unknown[] = [];

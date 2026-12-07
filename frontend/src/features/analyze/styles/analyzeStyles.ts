@@ -1167,6 +1167,36 @@ export const ANALYZE_STYLES = `
   box-shadow: 0 2px 4px rgba(79, 91, 217, 0.25);
 }
 
+/* Inline section/clause citation chip (e.g. §23, Section 19.2, 7.1 p. 4) */
+.md-inline-citation {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  margin: 0 2px;
+  font-size: 0.78em;
+  font-weight: 600;
+  line-height: 1.45;
+  color: #4F5BD9;
+  background: #EEF2FF;
+  border: 1px solid rgba(79, 91, 217, 0.22);
+  border-radius: 7px;
+  cursor: pointer;
+  vertical-align: baseline;
+  user-select: none;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+}
+.md-inline-citation:hover,
+.md-inline-citation:focus-visible {
+  background: #4F5BD9;
+  color: #FFFFFF;
+  border-color: #4F5BD9;
+  outline: none;
+  transform: translateY(-0.5px);
+  box-shadow: 0 2px 6px rgba(79, 91, 217, 0.24);
+}
+
 .analyze-citation-popover {
   animation: popoverFadeIn 140ms ease-out forwards;
 }

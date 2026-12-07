@@ -9,7 +9,6 @@ import { SkillPickerSheet } from "./components/SkillPickerSheet";
 import { AnalysisStarters } from "./components/AnalysisStarters";
 import { AnalysisHistoryPanel } from "./components/AnalysisHistoryPanel";
 import { IntakeCard } from "./components/IntakeCard";
-import { PlaybookCheckModal } from "./components/PlaybookCheckModal";
 import { SourcePane } from "./components/SourcePane";
 import { useAnalyzeData } from "./hooks/useAnalyzeData";
 import { useAnalysis } from "./hooks/useAnalysis";
@@ -60,9 +59,6 @@ export default function InteractAnalyze() {
   const [skillId, setSkillId] = useState("");
   const { skills, options: skillOptions, draftCount: draftSkillCount, refresh: refreshSkills } = useAnalyzeSkills();
   const [skillPickerOpen, setSkillPickerOpen] = useState(false);
-  const [playbookPromptOpen, setPlaybookPromptOpen] = useState(false);
-  const [isUploadingPlaybook, setIsUploadingPlaybook] = useState(false);
-  const [playbookUploadError, setPlaybookUploadError] = useState("");
   const [validationMessage, setValidationMessage] = useState("");
 
   // ── Modal open flags ─────────────────────────────────────────────────────
@@ -78,7 +74,6 @@ export default function InteractAnalyze() {
   const [source, setSource] = useState<{ sessionId: string; citation: EvidenceCitation } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const playbookFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     ensureAnalyzeStyles();
@@ -140,12 +135,6 @@ export default function InteractAnalyze() {
   };
 
   const activeSkillOption = skillOptions.find((o) => o.value === skillId) ?? null;
-  const skillExpectsPlaybook = Boolean(
-    activeSkillOption &&
-      /playbook|redlin|review|audit|compliance|negotiat|contract/i.test(
-        `${activeSkillOption.label} ${activeSkillOption.description}`
-      )
-  );
 
   const executeRunAnalysis = (
     overridePlaybookDocId: string | null = playbookDocId,
@@ -191,37 +180,7 @@ export default function InteractAnalyze() {
       setValidationMessage("Tell LORA what you want to know, or pick a suggestion below.");
       return;
     }
-    if (skillExpectsPlaybook && selectedDocuments.length > 0 && !playbookDocId) {
-      setPlaybookUploadError("");
-      setPlaybookPromptOpen(true);
-      return;
-    }
     executeRunAnalysis(playbookDocId);
-  };
-
-  const handlePlaybookFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    e.target.value = "";
-    if (!files?.length) return;
-    setPlaybookUploadError("");
-    setIsUploadingPlaybook(true);
-    try {
-      const result = await upload.quickUploadFiles(files);
-      if (result.fileIds.length > 0) {
-        const added = result.fileIds.map((id) => ({ id, title: result.fileTitles[id] || id }));
-        const newPlaybookId = result.fileIds[0]!;
-        addEphemeralFiles(added);
-        setPlaybookDocId(newPlaybookId);
-        setPlaybookPromptOpen(false);
-        executeRunAnalysis(newPlaybookId, added);
-      } else if (result.error) {
-        setPlaybookUploadError(result.error);
-      }
-    } catch (err) {
-      setPlaybookUploadError(err instanceof Error ? err.message : "Failed to upload playbook.");
-    } finally {
-      setIsUploadingPlaybook(false);
-    }
   };
 
   const handleRemoveDocument = (doc: (typeof selectedDocuments)[number]) => {
@@ -370,7 +329,8 @@ export default function InteractAnalyze() {
             setSkillPickerOpen(true);
           }}
           validationMessage={validationMessage}
-          intake={documents.length > 0 ? <div className="space-y-2">{documents.map(doc => <IntakeCard key={doc.docId} document={doc} />)}</div> : null}
+          intake={documents.length > 0 ? <div className="flex flex-wrap items-start justify-end gap-2">{documents.map(doc => <IntakeCard key={doc.docId} document={doc} />)}</div> : null}
+          sessionId={analysis.sessionId}
           onOpenCitation={(sessionId, citation) => setSource({ sessionId, citation })}
         />
         {source && <SourcePane authToken={authToken} sessionId={source.sessionId} citation={source.citation} onClose={() => setSource(null)} />}
@@ -535,37 +495,6 @@ export default function InteractAnalyze() {
           className="hidden"
           onChange={handleFileInputChange}
         />
-        <input
-          ref={playbookFileInputRef}
-          type="file"
-          accept={ACCEPTED_UPLOAD_ACCEPT_STRING}
-          className="hidden"
-          onChange={handlePlaybookFileInputChange}
-        />
-
-        {playbookPromptOpen && activeSkillOption && (
-          <PlaybookCheckModal
-            skillName={activeSkillOption.label}
-            attachedDocuments={selectedDocuments}
-            isUploading={isUploadingPlaybook}
-            uploadError={playbookUploadError}
-            onUploadPlaybook={() => playbookFileInputRef.current?.click()}
-            onSelectFromVault={() => {
-              setPlaybookPromptOpen(false);
-              setVaultPickerOpen(true);
-            }}
-            onPickAttachedPlaybook={(docId) => {
-              setPlaybookDocId(docId);
-              setPlaybookPromptOpen(false);
-              executeRunAnalysis(docId);
-            }}
-            onContinueWithoutPlaybook={() => {
-              setPlaybookPromptOpen(false);
-              executeRunAnalysis(null);
-            }}
-            onClose={() => setPlaybookPromptOpen(false)}
-          />
-        )}
 
         {vaultPickerOpen && (
           <VaultPickerSheet

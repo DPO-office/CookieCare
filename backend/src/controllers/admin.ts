@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import { pool } from "../config/database.js";
 import { reindexUnchunkedDocuments } from "../RAG/ragService.js";
-import { DOCUMENT_GRAPH_SCHEMA_VERSION, ensureDocumentGraph } from "../modules/analysis/capabilities/ingest/document-structure/index.js";
+import { DOCUMENT_GRAPH_SCHEMA_VERSION, ensureDocumentGraph } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 // The users table is not covered by RLS — all admin queries on it use pool
 // directly. withTransaction sets RLS session variables (app.current_user_id /

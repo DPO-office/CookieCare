@@ -1,8 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildActGraph } from "../src/modules/analysis/skills/runtime/graph/build-act-graph.js";
-import { getSkillById } from "../src/modules/analysis/skills/runtime/catalog/registry.js";
-import type { IntentClassification } from "../src/modules/analysis/models/intent.js";
+import { buildActGraph } from "../src/modules/analysis-legacy/skills/runtime/graph/build-act-graph.js";
+import { getSkillById } from "../src/modules/analysis-legacy/skills/runtime/catalog/registry.js";
+import type { IntentClassification } from "../src/modules/analysis-legacy/models/intent.js";
 
 const baseIntent: IntentClassification = {
   scope: "whole_document",

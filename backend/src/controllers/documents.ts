@@ -11,7 +11,7 @@ import { chunkAndIndexDocument } from "../RAG/ragService.js";
 import { getOrCreateDefaultFolder } from "./folders.js";
 import crypto from "crypto";
 import { fileTypeFromBuffer } from "file-type";
-import { buildDocumentGraph, persistDocumentGraph } from "../modules/analysis/capabilities/ingest/document-structure/index.js";
+import { buildDocumentGraph, persistDocumentGraph } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 export const getDocuments = async (req: Request, res: Response) => {
   const userEmail = req.user!.email.toLowerCase();

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { InMemoryRuleCatalog } from "../catalog.js";
 import { runLeadAgent } from "../lead/run-lead-agent.js";
 import { VERIFIER_PROMPT } from "../prompts/assessor.js";
-import { RUNNER_RULES } from "../specialists/skill/runner-prompt.js";
+import { RUNNER_RULES } from "../prompts/skill-runner.js";
 import { SkillService } from "../skills/user/service.js";
 import { InMemorySkillStore } from "../skills/user/store.js";
 import { InMemoryAnalysisStore } from "../storage.js";

@@ -99,6 +99,20 @@ export async function fetchSourcePassage(authToken: string, sessionId: string, c
   return response.json();
 }
 
+export async function fetchSectionCitation(
+  authToken: string,
+  sessionId: string,
+  ref: string,
+  signal?: AbortSignal
+): Promise<EvidenceCitation | null> {
+  const response = await fetch(
+    apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/section?ref=${encodeURIComponent(ref)}`),
+    { headers: { Authorization: `Bearer ${authToken}` }, signal }
+  );
+  if (!response.ok) return null;
+  return response.json();
+}
+
 export async function fetchSourcePdf(authToken: string, citation: EvidenceCitation, signal: AbortSignal): Promise<File | null> {
   const response = await fetch(apiUrl(`/api/documents/${encodeURIComponent(citation.docId)}/raw`), {
     headers: { Authorization: `Bearer ${authToken}` }, signal,

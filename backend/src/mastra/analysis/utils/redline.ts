@@ -1,11 +1,14 @@
 import {
+  AlignmentType,
   CommentRangeEnd,
   CommentRangeStart,
   CommentReference,
   DeletedTextRun,
   Document,
+  Footer,
   InsertedTextRun,
   Packer,
+  PageNumber,
   Paragraph,
   TextRun,
   type ICommentOptions,
@@ -170,18 +173,261 @@ export function renderMarkdown(segments: Segment[]): string {
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-/** A standalone HTML page: deletions red and struck through, insertions green and bold, with hover reasons. */
-export function renderHtml(title: string, segments: Segment[]): string {
-  const body = segments.map(s => {
-    const t = escape(s.text).replace(/\n/g, "<br>\n");
-    const tip = s.reason ? ` title="${escape(`${s.clauseRef ? `Clause ${s.clauseRef}: ` : ""}${s.reason}`)}"` : "";
-    return s.kind === "same" ? t : s.kind === "del" ? `<del style="color:#b91c1c"${tip}>${t}</del>` : `<ins style="color:#15803d;font-weight:bold;text-decoration:none"${tip}>${t}</ins>`;
-  }).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(title)}</title></head>` +
-    `<body style="font-family:Georgia,serif;line-height:1.6;max-width:820px;margin:40px auto">\n<h1 style="font-size:20px">${escape(title)}</h1>\n${body}\n</body></html>`;
+/* ── Structured Legal Document Reflow (for DOCX & HTML exports) ─────────── */
+
+type LineChunk = Segment;
+interface RawLine {
+  chunks: LineChunk[];
+  plain: string;
+  trimmed: string;
+  hasEdit: boolean;
 }
 
-/** A Word document with real tracked changes and margin drafting comments (accept or reject each one in Word). */
+type BlockKind = "doc-title" | "section-heading" | "sub-heading" | "bullet" | "sub-clause" | "clause" | "body";
+
+interface StructuredBlock {
+  kind: BlockKind;
+  indentLevel: number;
+  chunks: LineChunk[];
+  plain: string;
+}
+
+/** Standalone page-number footers extracted from PDFs (replaced by real Word page numbers in Footer). */
+const PAGE_FURNITURE_RE = /^(?:page\s+\d+(?:\s+of\s+\d+)?|-\s*\d+\s*-|\d+\s+of\s+\d+)$/i;
+
+/** Split segments on `\n` into raw visual lines, preserving every redline segment & metadata. */
+function segmentsToLines(segments: Segment[]): RawLine[] {
+  const lines: RawLine[] = [{ chunks: [], plain: "", trimmed: "", hasEdit: false }];
+  for (const seg of segments) {
+    const parts = seg.text.split("\n");
+    parts.forEach((part, idx) => {
+      if (idx > 0) lines.push({ chunks: [], plain: "", trimmed: "", hasEdit: false });
+      if (!part) return;
+      const cur = lines[lines.length - 1]!;
+      cur.chunks.push({ ...seg, text: part });
+      cur.plain += part;
+      if (seg.kind !== "same") cur.hasEdit = true;
+    });
+  }
+  for (const line of lines) line.trimmed = line.plain.trim();
+  return lines;
+}
+
+const isDocTitleLine = (t: string) =>
+  t.length >= 6 &&
+  t.length <= 95 &&
+  (
+    /^(?:MASTER\s+SERVICE\s+AGREEMENT|SERVICE\s+LEVEL\s+AGREEMENT(?:\s*\(SLA\))?(?:\s+ADDENDUM)?|SLA\s+TERMS\s+AND\s+CONDITIONS|DATA\s+PROCESSING\s+(?:AGREEMENT|ADDENDUM)|NON-DISCLOSURE\s+AGREEMENT|MUTUAL\s+NON-DISCLOSURE\s+AGREEMENT|STATEMENT\s+OF\s+WORK)$/i.test(t) ||
+    /^(?:[A-Z][A-Za-z0-9.,&\s]{2,40}\s+)?Service\s+Level\s+Agreement\s*\(SLA\)\s*Addendum$/i.test(t) ||
+    /^(?:Appendix|Exhibit|Schedule|Annex)\s+[A-Z0-9]+(?:\s*[–—-]\s*.+)?$/i.test(t)
+  );
+
+const isNumberedHeadingOnly = (t: string) =>
+  t.length <= 95 &&
+  !/[.;]$/.test(t) &&
+  !/\.\s+[A-Z]/.test(t.replace(/^\d+(?:\.\d+)*\.?\s+/, "")) &&
+  /^(?:\d+(?:\.\d+)*\.?)\s+[A-Z][^\n]{2,85}$/.test(t) &&
+  !/\b(?:shall|will|agrees|acknowledges|understands|provides|reserves|may|must|is|are|was|were|has|have)\b/i.test(t);
+
+const isSubLabelLine = (t: string) =>
+  t.length >= 3 &&
+  t.length <= 75 &&
+  (
+    /^[A-Z][A-Za-z0-9\s/()&,'-]{2,65}:$/.test(t) ||
+    /^(?:Provisioning Responsibilities Agreement|Notes to Service Level Table|Minimum Site Contact Requirements|Additional Documents included.*|Service Level Table)$/i.test(t)
+  );
+
+const isBulletLine = (t: string) => /^[•●▪◦‣]\s*/.test(t) || /^-\s+[A-Z]/.test(t);
+const isNumberedClauseStart = (t: string) =>
+  /^(?:\d+(?:\.\d+)*\.?|\([a-z0-9]{1,3}\)|Note\s+\d+\s*[–—-])\s+\S/.test(t);
+const isDefinedTermLine = (t: string) => /^[“"][A-Z][^”"]{1,55}[”"]\s+(?:means|shall mean|refers to|is the)\b/.test(t);
+const isContactFooterLine = (t: string) =>
+  /^(?:©?\s*\d{4}\s+\w|\d{3,5}\s+[A-Z].*(?:Street|St\.|Ave|Road|Blvd|Suite)|(?:Los Angeles|New York|San Francisco|London)\b|(?:Telephone|Phone|Tel|Fax):|www\.|https?:\/\/)/i.test(t);
+
+/**
+ * Reflows PDF-extracted visual lines into true legal document paragraphs while preserving
+ * every tracked deletion, insertion, and comment span intact.
+ */
+function buildStructuredBlocks(segments: Segment[]): StructuredBlock[] {
+  const rawLines = segmentsToLines(segments);
+  const blocks: StructuredBlock[] = [];
+  let current: LineChunk[] = [];
+  let currentPlain = "";
+  let prevTrimmed = "";
+
+  const normalizeChunkSpacing = (chunks: LineChunk[]): LineChunk[] => {
+    const merged: LineChunk[] = [];
+    for (const c of chunks) {
+      const prev = merged[merged.length - 1];
+      if (prev && prev.kind === "same" && c.kind === "same") {
+        prev.text += c.text;
+      } else {
+        merged.push({ ...c });
+      }
+    }
+    return merged.map((c, idx) => {
+      if (c.kind !== "same") return c;
+      let text = c.text.replace(/[ \t]{2,}/g, " ");
+      if (idx === 0) text = text.replace(/^\s+/, "");
+      if (idx === merged.length - 1) text = text.replace(/\s+$/, "");
+      return { ...c, text };
+    }).filter(c => c.text.length > 0);
+  };
+
+  const classify = (plain: string): { kind: BlockKind; indentLevel: number } => {
+    const t = plain.trim();
+    if (isDocTitleLine(t)) return { kind: "doc-title", indentLevel: 0 };
+    if (isSubLabelLine(t)) return { kind: "sub-heading", indentLevel: 0 };
+    if (isBulletLine(t)) return { kind: "bullet", indentLevel: 1 };
+    if (isNumberedHeadingOnly(t)) {
+      const m = /^(\d+(?:\.\d+)*)/.exec(t);
+      const depth = m ? m[1]!.split(".").filter(p => p !== "0").length : 1;
+      return { kind: depth <= 1 ? "section-heading" : "sub-heading", indentLevel: 0 };
+    }
+    if (/^\([a-z0-9]{1,3}\)\s+/i.test(t)) return { kind: "sub-clause", indentLevel: 2 };
+    if (/^\d+\.\d+\.\d+\.?\s+/.test(t)) return { kind: "sub-clause", indentLevel: 1 };
+    if (isNumberedClauseStart(t)) return { kind: "clause", indentLevel: 0 };
+    return { kind: "body", indentLevel: 0 };
+  };
+
+  const flush = () => {
+    if (!current.length) return;
+    const cleaned = normalizeChunkSpacing(current);
+    const plain = cleaned.map(c => c.text).join("").trim();
+    if (plain) {
+      const { kind, indentLevel } = classify(plain);
+      blocks.push({ kind, indentLevel, chunks: cleaned, plain });
+    }
+    current = [];
+    currentPlain = "";
+    prevTrimmed = "";
+  };
+
+  const appendToCurrent = (line: RawLine) => {
+    const trimmedChunks = line.chunks.map((c, idx) => {
+      if (c.kind !== "same") return c;
+      let text = c.text;
+      if (idx === 0) text = text.replace(/^\s+/, "");
+      if (idx === line.chunks.length - 1) text = text.replace(/\s+$/, "");
+      return { ...c, text };
+    }).filter(c => c.text.length > 0);
+    if (!trimmedChunks.length) return;
+
+    if (current.length) {
+      // Heal hyphenated line-wraps like "non-\nstandard" -> "non-standard" when unchanged
+      const last = current[current.length - 1]!;
+      const first = trimmedChunks[0]!;
+      const isHyphenWrap = last.kind === "same" && first.kind === "same" &&
+        /[a-zA-Z]-$/.test(last.text) && /^[a-z]/.test(first.text);
+      if (!isHyphenWrap) {
+        const needsSpace = !/\s$/.test(last.text) && !/^\s/.test(first.text);
+        if (needsSpace) current.push({ kind: "same", text: " " });
+      }
+    }
+    current.push(...trimmedChunks);
+    currentPlain = (currentPlain ? `${currentPlain} ` : "") + line.trimmed;
+    prevTrimmed = line.trimmed;
+  };
+
+  for (const line of rawLines) {
+    // Drop inline PDF page numbers when they contain no edits (they move to real Word page footers).
+    if (!line.hasEdit && PAGE_FURNITURE_RE.test(line.trimmed)) continue;
+
+    // Blank line always ends current paragraph.
+    if (!line.trimmed) {
+      flush();
+      continue;
+    }
+
+    const t = line.trimmed;
+    const prevWasHeadingOrLabel =
+      Boolean(prevTrimmed) &&
+      (isDocTitleLine(prevTrimmed) || isNumberedHeadingOnly(prevTrimmed) || isSubLabelLine(prevTrimmed) || isContactFooterLine(prevTrimmed));
+
+    const startsNewBlock =
+      prevWasHeadingOrLabel ||
+      isDocTitleLine(t) ||
+      isNumberedHeadingOnly(t) ||
+      isSubLabelLine(t) ||
+      isBulletLine(t) ||
+      isNumberedClauseStart(t) ||
+      isDefinedTermLine(t) ||
+      isContactFooterLine(t) ||
+      // Short standalone sentence-ending paragraph followed by a fresh capital starter (e.g., standalone survival clause)
+      (Boolean(prevTrimmed) && /[.?!:”"]$/.test(prevTrimmed) && prevTrimmed.length < 58 && /^[A-Z“"]/.test(t) &&
+        !/^(?:The|This|In|If|Any|All|Each|Such|Broadcore|Customer|However|Furthermore)\b/.test(t) === false &&
+        prevTrimmed.length < 48);
+
+    if (startsNewBlock && current.length) flush();
+    appendToCurrent(line);
+  }
+  flush();
+  return blocks;
+}
+
+/** Splits an initial bold clause prefix (e.g. "1.4 Emergency Services, 911." or "7.3 Broadcore may terminate") from body text. */
+function splitClauseLeadIn(text: string): { lead: string; rest: string } | null {
+  // Pattern 1: "1.4 Emergency Services, 911. Rest..." or "23.0 Confidentiality. Rest..."
+  const titled = /^(\d+(?:\.\d+)*\.?\s+[A-Z][A-Za-z0-9\s,&/()-]{1,48}[.:])\s+([\s\S]+)$/.exec(text);
+  if (titled) return { lead: `${titled[1]!} `, rest: titled[2]! };
+  // Pattern 2: Just a clause number "7.1 Customer agrees..." or "(a) Customer shall..."
+  const numOnly = /^((?:\d+(?:\.\d+)*\.?|\([a-z0-9]{1,3}\)|Note\s+\d+\s*[–—-])\s+)([\s\S]+)$/i.exec(text);
+  if (numOnly) return { lead: numOnly[1]!, rest: numOnly[2]! };
+  return null;
+}
+
+/** A standalone HTML page: structured legal typography with red deletions, green insertions, and hover reasons. */
+export function renderHtml(title: string, segments: Segment[]): string {
+  const blocks = buildStructuredBlocks(segments);
+  const renderChunk = (s: LineChunk, boldLead?: boolean) => {
+    const t = escape(s.text);
+    const tip = s.reason ? ` title="${escape(`${s.clauseRef ? `Clause ${s.clauseRef}: ` : ""}${s.reason}`)}"` : "";
+    if (s.kind === "del") return `<del class="del"${tip}>${t}</del>`;
+    if (s.kind === "ins") return `<ins class="ins"${tip}>${t}</ins>`;
+    if (boldLead) {
+      const split = splitClauseLeadIn(s.text);
+      if (split) return `<strong>${escape(split.lead)}</strong>${escape(split.rest)}`;
+    }
+    return t;
+  };
+
+  const parts: string[] = [];
+  let inList = false;
+  for (const b of blocks) {
+    if (b.kind !== "bullet" && inList) { parts.push("</ul>"); inList = false; }
+    if (b.kind === "bullet") {
+      if (!inList) { parts.push("<ul>"); inList = true; }
+      const chunks = b.chunks.map((c, idx) =>
+        idx === 0 && c.kind === "same" ? { ...c, text: c.text.replace(/^[•●▪◦‣-]\s*/, "") } : c
+      );
+      parts.push(`<li>${chunks.map(c => renderChunk(c)).join("")}</li>`);
+      continue;
+    }
+    const inner = b.chunks.map((c, idx) => renderChunk(c, idx === 0 && (b.kind === "clause" || b.kind === "sub-clause"))).join("");
+    if (b.kind === "doc-title") parts.push(`<h1 class="doc-title">${inner}</h1>`);
+    else if (b.kind === "section-heading") parts.push(`<h2 class="sec-h">${inner}</h2>`);
+    else if (b.kind === "sub-heading") parts.push(`<h3 class="sub-h">${inner}</h3>`);
+    else if (b.kind === "sub-clause") parts.push(`<p class="sub-clause indent-${b.indentLevel}">${inner}</p>`);
+    else parts.push(`<p>${inner}</p>`);
+  }
+  if (inList) parts.push("</ul>");
+
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escape(title)}</title><style>
+body{font-family:"Calibri","Segoe UI",Georgia,sans-serif;font-size:14px;line-height:1.65;color:#1a1a1a;max-width:820px;margin:40px auto;padding:0 28px}
+h1.doc-title{font-size:18px;font-weight:700;text-align:center;letter-spacing:0.02em;margin:28px 0 16px}
+h2.sec-h{font-size:15px;font-weight:700;margin:22px 0 8px}
+h3.sub-h{font-size:14px;font-weight:700;margin:16px 0 6px}
+p{margin:0 0 10px;text-align:left}
+p.indent-1{margin-left:20px}
+p.indent-2{margin-left:36px}
+ul{margin:4px 0 12px 24px;padding:0}
+li{margin-bottom:5px}
+del.del{color:#b91c1c;text-decoration:line-through;background:#fef2f2;padding:0 2px;border-radius:2px}
+ins.ins{color:#15803d;font-weight:600;text-decoration:none;background:#f0fdf4;padding:0 2px;border-radius:2px}
+</style></head><body>\n${parts.join("\n")}\n</body></html>`;
+}
+
+/** A properly formatted Word document with real tracked changes, margin drafting comments, reflowed paragraphs, and legal hierarchy. */
 export async function renderDocx(title: string, segments: Segment[], author = "LORA"): Promise<Buffer> {
   const now = new Date();
   const date = now.toISOString();
@@ -191,24 +437,27 @@ export async function renderDocx(title: string, segments: Segment[], author = "L
   const paragraphs: Paragraph[] = [];
   const comments: ICommentOptions[] = [];
   type ParaChild = TextRun | InsertedTextRun | DeletedTextRun | CommentRangeStart | CommentRangeEnd | CommentReference;
-  let runs: ParaChild[] = [];
-  let activeComment: { redlineId: string; id: number } | null = null;
 
-  const closeComment = () => {
+  const blocks = buildStructuredBlocks(segments);
+  const FONT = "Calibri";
+  const BODY_SIZE = 21; // 10.5pt
+
+  let activeComment: { redlineId: string; id: number } | null = null;
+  const closeComment = (runs: ParaChild[]) => {
     if (!activeComment) return;
     runs.push(new CommentRangeEnd(activeComment.id));
     runs.push(new CommentReference(activeComment.id));
     activeComment = null;
   };
 
-  const openCommentIfNeeded = (s: Segment) => {
+  const openCommentIfNeeded = (s: Segment, runs: ParaChild[]) => {
     if (s.kind === "same" || !s.reason?.trim()) {
-      closeComment();
+      closeComment(runs);
       return;
     }
     const key = s.redlineId ?? `anon-${nextCommentId + 1}`;
     if (activeComment && activeComment.redlineId === key) return;
-    closeComment();
+    closeComment(runs);
     const cid = ++nextCommentId;
     activeComment = { redlineId: key, id: cid };
     runs.push(new CommentRangeStart(cid));
@@ -221,35 +470,118 @@ export async function renderDocx(title: string, segments: Segment[], author = "L
       children: [
         new Paragraph({
           children: heading
-            ? [new TextRun({ text: `${heading}: `, bold: true }), new TextRun(s.reason.trim())]
-            : [new TextRun(s.reason.trim())],
+            ? [new TextRun({ text: `${heading}: `, bold: true, font: FONT, size: 19 }), new TextRun({ text: s.reason.trim(), font: FONT, size: 19 })]
+            : [new TextRun({ text: s.reason.trim(), font: FONT, size: 19 })],
         }),
       ],
     });
   };
 
-  const push = (kind: Segment["kind"], text: string) => {
-    if (!text) return;
-    if (kind === "same") runs.push(new TextRun(text));
-    else if (kind === "ins") runs.push(new InsertedTextRun({ text, id: revId++, author, date }));
-    else runs.push(new DeletedTextRun({ text, id: revId++, author, date }));
-  };
+  for (const block of blocks) {
+    const runs: ParaChild[] = [];
+    const isHeading = block.kind === "doc-title" || block.kind === "section-heading" || block.kind === "sub-heading";
+    const fontSize = block.kind === "doc-title" ? 26 : block.kind === "section-heading" ? 22 : BODY_SIZE;
 
-  for (const s of segments) {
-    openCommentIfNeeded(s);
-    const lines = s.text.split("\n");
-    lines.forEach((line, i) => {
-      if (i > 0) { paragraphs.push(new Paragraph({ children: runs })); runs = []; }
-      push(s.kind, line);
+    if (block.kind === "bullet") {
+      runs.push(new TextRun({ text: "•  ", font: FONT, size: BODY_SIZE }));
+    }
+
+    block.chunks.forEach((chunk, idx) => {
+      openCommentIfNeeded(chunk, runs);
+      let text = chunk.text;
+      if (block.kind === "bullet" && idx === 0 && chunk.kind === "same") {
+        text = text.replace(/^[•●▪◦‣-]\s*/, "");
+      }
+      if (!text) return;
+
+      if (chunk.kind === "same") {
+        if (!isHeading && idx === 0 && (block.kind === "clause" || block.kind === "sub-clause")) {
+          const split = splitClauseLeadIn(text);
+          if (split) {
+            runs.push(new TextRun({ text: split.lead, bold: true, font: FONT, size: fontSize }));
+            runs.push(new TextRun({ text: split.rest, font: FONT, size: fontSize }));
+            return;
+          }
+        }
+        runs.push(new TextRun({ text, bold: isHeading, font: FONT, size: fontSize }));
+      } else if (chunk.kind === "ins") {
+        runs.push(new InsertedTextRun({ text, id: revId++, author, date }));
+      } else {
+        runs.push(new DeletedTextRun({ text, id: revId++, author, date }));
+      }
     });
+
+    // Close any comment that does not continue into the next block (safe per-paragraph boundary unless same redline continues)
+    if (block.kind === "doc-title") {
+      paragraphs.push(new Paragraph({
+        alignment: AlignmentType.CENTER,
+        keepNext: true,
+        spacing: { before: paragraphs.length ? 320 : 0, after: 200, line: 276 },
+        children: runs,
+      }));
+    } else if (block.kind === "section-heading") {
+      paragraphs.push(new Paragraph({
+        keepNext: true,
+        spacing: { before: 240, after: 100, line: 276 },
+        children: runs,
+      }));
+    } else if (block.kind === "sub-heading") {
+      paragraphs.push(new Paragraph({
+        keepNext: true,
+        spacing: { before: 160, after: 80, line: 276 },
+        children: runs,
+      }));
+    } else if (block.kind === "bullet") {
+      paragraphs.push(new Paragraph({
+        indent: { left: 540, hanging: 220 },
+        spacing: { after: 80, line: 264 },
+        children: runs,
+      }));
+    } else if (block.kind === "sub-clause") {
+      paragraphs.push(new Paragraph({
+        indent: { left: block.indentLevel === 2 ? 640 : 360 },
+        spacing: { after: 120, line: 264 },
+        children: runs,
+      }));
+    } else {
+      paragraphs.push(new Paragraph({
+        spacing: { after: 120, line: 264 },
+        children: runs,
+      }));
+    }
   }
-  closeComment();
-  paragraphs.push(new Paragraph({ children: runs }));
+
+  if (activeComment) {
+    const tailRuns: ParaChild[] = [];
+    closeComment(tailRuns);
+    paragraphs.push(new Paragraph({ children: tailRuns }));
+  }
+
   const doc = new Document({
     title,
     features: { trackRevisions: true },
     ...(comments.length ? { comments: { children: comments } } : {}),
-    sections: [{ children: paragraphs }],
+    sections: [{
+      properties: {
+        page: { margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 } },
+      },
+      footers: {
+        default: new Footer({
+          children: [
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              children: [
+                new TextRun({ text: "Page ", font: FONT, size: 18, color: "667085" }),
+                new TextRun({ children: [PageNumber.CURRENT], font: FONT, size: 18, color: "667085" }),
+                new TextRun({ text: " of ", font: FONT, size: 18, color: "667085" }),
+                new TextRun({ children: [PageNumber.TOTAL_PAGES], font: FONT, size: 18, color: "667085" }),
+              ],
+            }),
+          ],
+        }),
+      },
+      children: paragraphs.length ? paragraphs : [new Paragraph({ children: [] })],
+    }],
   });
   return Buffer.from(await Packer.toBuffer(doc));
 }
