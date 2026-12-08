@@ -9,12 +9,12 @@ import "../src/config/index.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { buildComplianceSnapshot } from "../src/modules/analysis/capabilities/reporting/compliance-snapshot.js";
-import { renderComplianceReport, createComplianceCompletion } from "../src/modules/analysis/capabilities/reporting/compliance-reporting.js";
-import { buildStructuralNodes } from "../src/modules/analysis/segmentation/structural-nodes.js";
-import { humanizeRequirementId } from "../src/modules/analysis/shared/group-assessments.js";
-import type { AnalysisState } from "../src/modules/analysis/models/analysis-state.js";
-import type { RenderedReport, RenderedRow } from "../src/modules/analysis/capabilities/act/compliance/project-locked-compliance-report.js";
+import { buildComplianceSnapshot } from "../src/modules/analysis-legacy/capabilities/reporting/compliance-snapshot.js";
+import { renderComplianceReport, createComplianceCompletion } from "../src/modules/analysis-legacy/capabilities/reporting/compliance-reporting.js";
+import { buildStructuralNodes } from "../src/modules/analysis-legacy/segmentation/structural-nodes.js";
+import { humanizeRequirementId } from "../src/modules/analysis-legacy/shared/group-assessments.js";
+import type { AnalysisState } from "../src/modules/analysis-legacy/models/analysis-state.js";
+import type { RenderedReport, RenderedRow } from "../src/modules/analysis-legacy/capabilities/act/compliance/project-locked-compliance-report.js";
 
 const argv = process.argv.slice(2);
 function option(name: string, required = true): string {

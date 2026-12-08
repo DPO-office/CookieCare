@@ -12,6 +12,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
   type ReactNode,
 } from "react";
@@ -129,19 +130,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // ── Context value ──────────────────────────────────────────────────────────
 
-  const value: AppContextValue = {
-    authToken,
-    currentUser,
-    isAdmin: currentUser?.role === "ADMIN",
-    handleAuthSuccess,
-    handleLogout,
-    documents,
-    activeDocument,
-    setActiveDocument,
-    fetchDocuments,
-    openDraftId,
-    setOpenDraftId,
-  };
+  const value = useMemo<AppContextValue>(
+    () => ({
+      authToken,
+      currentUser,
+      isAdmin: currentUser?.role === "ADMIN",
+      handleAuthSuccess,
+      handleLogout,
+      documents,
+      activeDocument,
+      setActiveDocument,
+      fetchDocuments,
+      openDraftId,
+      setOpenDraftId,
+    }),
+    [
+      authToken,
+      currentUser,
+      handleAuthSuccess,
+      handleLogout,
+      documents,
+      activeDocument,
+      fetchDocuments,
+      openDraftId,
+    ],
+  );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }

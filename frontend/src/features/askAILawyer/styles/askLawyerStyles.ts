@@ -1,14 +1,14 @@
 /** Ask AI Lawyer landing + chat — aligned with Analyze / DPA surfaces. */
 export const ASK_LAWYER_STYLES = `
 .ask-lawyer-landing.pcl-page {
-  background-color: #eaf2ff;
+  background-color: #EEF3FC;
   background-image:
-    linear-gradient(rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-    url("/images/bg-main.svg");
-  background-size: 56px 56px, 56px 56px, 100% auto;
+    radial-gradient(ellipse 46% 520px at 96% 120px, rgba(124, 135, 251, 0.14) 0%, transparent 72%),
+    radial-gradient(ellipse 42% 480px at 2% 440px, rgba(250, 113, 133, 0.09) 0%, transparent 72%),
+    linear-gradient(180deg, #EAF2FF 0%, #EEF3FC 100%);
+  background-size: 100% 960px, 100% 960px, 100% 100%;
   background-position: top center, top center, top center;
-  background-repeat: repeat, repeat, no-repeat;
+  background-repeat: no-repeat, no-repeat, no-repeat;
 }
 
 .ask-lawyer-landing .pcl-heading {
@@ -95,9 +95,7 @@ export const ASK_LAWYER_STYLES = `
 }
 
 .ask-lawyer-session {
-  background: rgba(255, 255, 255, 0.72);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(255, 255, 255, 0.94);
   border-radius: 999px;
   box-shadow: 0 1px 2px rgba(16,24,40,0.04), 0 0 0 1px rgba(16,24,40,0.06);
 }
@@ -128,7 +126,7 @@ export const ASK_LAWYER_STYLES = `
 }
 
 .ask-lawyer-composer-fade {
-  background: linear-gradient(to top, #eaf2ff 55%, rgba(234, 242, 255, 0));
+  background: linear-gradient(to top, #EEF3FC 55%, rgba(238, 243, 252, 0));
 }
 
 .ask-lawyer-prose {

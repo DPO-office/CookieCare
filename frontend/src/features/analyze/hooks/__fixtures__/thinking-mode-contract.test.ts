@@ -8,16 +8,25 @@ import { describe, it } from "node:test";
 
 function buildInstruction(
   prompt: string,
-  answerStyle: "narrative" | "tabular"
+  answerStyle: "auto" | "narrative" | "tabular"
 ): string {
   const extras: string[] = [];
   if (answerStyle === "tabular") {
     extras.push("Present findings as a table.");
-  } else {
+  } else if (answerStyle === "narrative") {
     extras.push("Present the response in narrative form without tables.");
   }
   return [prompt.trim(), ...extras].join("\n\n");
 }
+
+describe("answer format contract", () => {
+  it("auto adds no format instruction: the writer chooses from the content", () => {
+    assert.equal(buildInstruction("Analyse this NDA.", "auto"), "Analyse this NDA.");
+  });
+  it("an explicit choice is passed on as the user's instruction", () => {
+    assert.match(buildInstruction("Analyse this NDA.", "tabular"), /as a table/);
+  });
+});
 
 describe("thinkingMode FE/BE instruction contract", () => {
   it("does not inject lite/deep prose into the instruction", () => {

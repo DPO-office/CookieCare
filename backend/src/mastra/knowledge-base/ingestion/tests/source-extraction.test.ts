@@ -5,11 +5,9 @@ import { PGlite } from "@electric-sql/pglite";
 import { vector } from "@electric-sql/pglite-pgvector";
 import type { Pool } from "pg";
 import { buildSourceMap } from "../extraction/source-map.js";
-import { IsaacusKanonClient, KanonStructureProvider, codePointBoundaries,
-  kanonProviderConfiguration, projectKanonResponse } from "../extraction/kanon.js";
-import { sourceLocations, type CandidateStructure } from "../extraction/structure-provider.js";
 import { resolveStructureProviderConfig } from "../extraction/structure-provider.js";
-import { LlmStructureProvider } from "../extraction/llm-structure.js";
+import { OUTLINE_SYSTEM_PROMPT } from "../extraction/outline.js";
+import { OutlineStructureProvider, type LlmStructureClient } from "../extraction/outline-structure.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { reconstructSource } from "../extraction/reconstruct.js";
 import { validateReconstruction } from "../extraction/validate-reconstruction.js";
@@ -21,6 +19,7 @@ import { KbIngestionWorker } from "../worker.js";
 import { createPrepareSourceWorkflow } from "../workflows/prepare-source-workflow.js";
 import { DOCLING_CONFIG, DOCLING_VERSION } from "../extraction/docling-pdf.js";
 import { hashRevision } from "../schemas/common.js";
+import { ownedCandidate, ownedSegment } from "./owned-candidate.js";
 
 const docling = {
   schema_name: "DoclingDocument", version: "1", pages: {
@@ -37,24 +36,6 @@ const docling = {
   ] } }],
 };
 
-test("Kanon client sends the exact source text to the configured Isaacus endpoint", async () => {
-  let requested = false;
-  const fetcher: typeof fetch = async (url, options) => {
-    requested = true;
-    assert.equal(url, "https://api.isaacus.com/v1/enrichments");
-    assert.equal(options?.method, "POST");
-    assert.equal((options?.headers as Record<string, string>).Authorization, "Bearer test-key");
-    assert.deepEqual(JSON.parse(String(options?.body)), {
-      model: "kanon-2-enricher", texts: ["Rule 8 🧾"], overflow_strategy: "chunk",
-    });
-    assert.equal(options?.signal?.aborted, false);
-    return new Response(JSON.stringify({ results: [] }), { status: 200 });
-  };
-  const client = new IsaacusKanonClient("test-key", fetcher);
-  assert.deepEqual(await client.enrich("Rule 8 🧾"), { results: [] });
-  assert.equal(requested, true);
-});
-
 test("Docling map preserves characters, UTF-16 offsets, physical pages and cells", () => {
   const map = buildSourceMap(docling, 2);
   assert.equal(map.status, "mapped");
@@ -69,54 +50,22 @@ test("Docling map preserves characters, UTF-16 offsets, physical pages and cells
   assert.equal(buildSourceMap({ ...docling, pages: { "1": docling.pages["1"] } }, 2).status, "needs_review");
 });
 
-test("Kanon code-point spans convert to exact UTF-16 and references scan the source independently", () => {
-  const map = buildSourceMap({ ...docling,
-    texts: [{ ...docling.texts[0], text: "😀 Rule 8 refers to the Third Schedule" }] }, 2);
-  assert.deepEqual(codePointBoundaries("😀x"), [0, 2, 3]);
-  const points = [...map.text];
-  const response = { results: [{ index: 0, document: {
-    version: "ilgs@1", text: map.text, segments: [{ id: "seg:0", kind: "unit", type: "rule",
-      category: "main", parent: null, children: [], span: { start: 2, end: 8 },
-      code: null, title: null }], crossreferences: [],
-  } }] };
-  const candidate = projectKanonResponse(response, map);
-  assert.equal(map.text.slice(candidate.segments[0]!.span.start, candidate.segments[0]!.span.end),
-    points.slice(2, 8).join(""));
-  const refs = detectReferences(map, "v1");
-  assert.ok(refs.references.some(ref => ref.exactMention === "Third Schedule" &&
-    ref.sourceSpans[0]?.physicalPage === 1));
-  assert.ok(refs.references.some(ref => ref.exactMention === "Rule 8"));
-  assert.throws(() => projectKanonResponse({ results: [{ index: 0,
-    document: { ...response.results[0]!.document, text: "modified" } }] }, map), /changed/);
-});
-
-test("reconstruction proposes Rule 8 to Third Schedule but leaves other mentions for review", () => {
+test("reconstruction proposes Rule 8 to Third Schedule, and a schedule's own heading is not a mention of it", () => {
   const first = "Rule 8 refers to Third Schedule.";
   const second = "Third Schedule\nTable of details";
   const map = buildSourceMap({ ...docling, body: { self_ref: "#/body",
     children: [{ $ref: "#/texts/0" }, { $ref: "#/texts/1" }] },
     texts: [{ self_ref: "#/texts/0", text: first, prov: [{ page_no: 1 }] },
       { self_ref: "#/texts/1", text: second, prov: [{ page_no: 2 }] }], tables: [] }, 2);
-  const segment = (id: string, type: string, start: number, end: number) => ({
-    id, kind: "unit", type, category: "main", parent: null, children: [],
-    span: { start, end }, code: null,
-    title: type === "schedule" ? { start, end: start + "Third Schedule".length } : null,
-    sourceSpans: sourceLocations(map, { start, end }),
-  });
-  const candidate: CandidateStructure = { schemaVersion: 1, textHash: map.textHash,
-    provider: "kanon", model: "kanon-2-enricher", promptVersion: null,
-    processingStrategy: "provider_chunk-v1",
-    segments: [segment("seg:rule", "rule", 0, first.length),
-      segment("seg:schedule", "schedule", first.length + 1, map.text.length)],
-    references: [], unresolvedItems: [], warnings: [] };
+  const candidate = ownedCandidate(map, [ownedSegment(map, "seg:rule", ["Rule 8"], "rule", [0]),
+    ownedSegment(map, "seg:schedule", ["Third Schedule"], "schedule", [1])]);
   const draft = reconstructSource(map, candidate, detectReferences(map, "v1"));
   assert.equal(draft.provisions.length, 2);
   assert.ok(draft.relationships.some(relation => relation.exactMention === "Third Schedule" &&
     relation.status === "proposed" && relation.targetProvisionId === draft.provisions[1]?.id));
-  assert.equal(draft.status, "needs_review");
-  const report = validateReconstruction("v1", map, draft);
-  assert.equal(report.status, "needs_review");
-  assert.ok(report.issues.some(issue => issue.code === "unresolved_reference"));
+  assert.deepEqual(draft.relationships.map(relation => relation.start), [first.indexOf("Third Schedule")],
+    "the words that open the schedule name it; they are its heading");
+  assert.equal(draft.status, "candidate_ready");
   const changed = { ...draft, provisions: [{ ...draft.provisions[0]!, text: "invented" },
     ...draft.provisions.slice(1)] };
   assert.ok(validateReconstruction("v1", map, changed).issues.some(issue =>
@@ -139,7 +88,7 @@ test("prepare_source workflow stores raw Docling JSON and a replayable map", asy
     await db.exec("INSERT INTO users VALUES ('alice','USER','APPROVED')");
     const query = async (sql: string, params?: unknown[]) => {
       if (["-- Versioned KB schema", "CREATE TABLE kb_upload_intents", "-- Legal identity", "-- One durable queue",
-        "-- One immutable record"]
+        "-- One immutable record", "-- Additive relation vocabulary", "-- Keep the persisted relation vocabulary", "-- Review candidate sets", "-- Baseline locks", "-- Provision kinds", "-- Review flags", "-- Persisted graph edges", "-- Search index metadata"]
         .some(prefix => sql.startsWith(prefix))) { await db.exec(sql); return { rows: [], rowCount: 0 }; }
       const result = await db.query(sql, params);
       return { ...result, rowCount: result.rows.length || result.affectedRows };
@@ -163,22 +112,35 @@ test("prepare_source workflow stores raw Docling JSON and a replayable map", asy
     const artifacts = new KbArtifactStore(pool, artifactObjects, jobs);
     let conversions = 0;
     const extractor = { extract: async () => { conversions++; return docling; } };
-    let enrichments = 0;
-    const providerFactory = (configuration: ReturnType<typeof kanonProviderConfiguration>) =>
-      new KanonStructureProvider({ enrich: async (text: string) => {
-        enrichments++;
-        return { results: [{ index: 0, document: { version: "ilgs@1", text,
-          segments: [{ id: "seg:0", kind: "unit", type: "rule", category: "main", parent: null,
-            children: [], span: { start: 0, end: [...text].length }, code: null, title: null }],
-          crossreferences: [] } }] };
-      } }, configuration);
-    const structureProvider = kanonProviderConfiguration();
+    let modelCalls = 0;
+    const structureClient: LlmStructureClient = { generate: async ({ systemInstruction }) => {
+      modelCalls++;
+      return { output: systemInstruction === OUTLINE_SYSTEM_PROMPT
+        ? { scheme: "Rules", profile: { instrumentName: null, selfNames: [], levels: [] }, furniture: [], units: [{ address: ["Rule 8"], kind: "rule", title: null, start: "src:0" }],
+          tables: [{ table: "table#0", owner: ["Rule 8"] }] }
+        : { segments: [{ address: ["Rule 8"], kind: "rule", attachments: [],
+          bodyParts: ["src:0", "src:1", "src:2"].map(sourceId => ({ sourceId, startQuote: null, endQuote: null })) }], references: [] },
+      rawResponse: { provider: "local-test" }, usage: { inputTokens: 12, outputTokens: 4, totalTokens: 16 } };
+    } };
+    // The first attempt dies after "record extraction" is saved, as a worker restart or a transient error would.
+    let interrupted = false;
+    const providerFactory = (configuration: ReturnType<typeof resolveStructureProviderConfig>) => {
+      if (!interrupted) { interrupted = true; throw new Error("transient structure failure"); }
+      return new OutlineStructureProvider(configuration, structureClient);
+    };
+    const structureProvider = resolveStructureProviderConfig({});
     const job = await jobs.enqueue({ type: "prepare_source", sourceVersionIds: ["v1"],
       inputDescriptor: { sourceVersionId: "v1", parser: "docling.rs", parserVersion: DOCLING_VERSION,
         configurationHash: hashRevision(DOCLING_CONFIG), checksum, structureProvider } });
     const workflow = createPrepareSourceWorkflow(() => ({ pool, objects: originals, jobs, artifacts,
       extractor, providerFactory }));
     const worker = new KbIngestionWorker(jobs, { prepare_source: workflow });
+    assert.equal(await worker.runOnce(), true);
+    const interruptedJob = await jobs.getAuthorized("alice", job.id);
+    assert.notEqual(interruptedJob.status, "completed");
+    assert.match(interruptedJob.error_message ?? "", /transient structure failure/u, "the step's own error is kept");
+    // The retry reuses the saved steps under its own lease; before, it carried the first attempt's lease and failed.
+    await db.query("UPDATE kb_ingestion_jobs SET next_attempt_at = now() - interval '1 second' WHERE id = $1", [job.id]);
     assert.equal(await worker.runOnce(), true);
     assert.equal((await jobs.getAuthorized("alice", job.id)).status, "completed");
     assert.equal(conversions, 1);
@@ -201,11 +163,16 @@ test("prepare_source workflow stores raw Docling JSON and a replayable map", asy
     assert.ok(artifactObjects.values.has(result.referencesArtifact.objectKey));
     assert.equal(Number((await db.query<{ count: string }>("SELECT count(*) FROM kb_extraction_runs")).rows[0]?.count), 1);
     assert.equal(Number((await db.query<{ count: string }>("SELECT count(*) FROM kb_structure_provider_runs")).rows[0]?.count), 1);
-    assert.equal(enrichments, 1);
+    assert.equal(modelCalls, 2, "one outline call and one call for the only rule");
+    const firstSet = await db.query<{ id: string; job_id: string; provision_count: number }>(
+      "SELECT id, job_id, provision_count FROM kb_review_sets");
+    assert.equal(firstSet.rows[0]?.job_id, job.id, "preparation saves its provisions for human review");
+    assert.ok(Number(firstSet.rows[0]?.provision_count) > 0);
+    assert.equal(Number((await db.query<{ count: string }>("SELECT count(*) FROM kb_review_set_members")).rows[0]?.count),
+      Number(firstSet.rows[0]?.provision_count));
     assert.equal(await worker.runOnce(), false);
 
-    const llmConfiguration = resolveStructureProviderConfig({ KB_STRUCTURE_PROVIDER: "llm",
-      KB_STRUCTURE_LLM_MODEL: "local-test-model" });
+    const llmConfiguration = resolveStructureProviderConfig({ KB_STRUCTURE_LLM_MODEL: "local-test-model" });
     const replayJob = await jobs.enqueue({ type: "prepare_source", sourceVersionIds: ["v1"],
       inputDescriptor: { sourceVersionId: "v1", parser: "docling.rs", parserVersion: DOCLING_VERSION,
         configurationHash: hashRevision(DOCLING_CONFIG), checksum, structureProvider: llmConfiguration,
@@ -213,21 +180,15 @@ test("prepare_source workflow stores raw Docling JSON and a replayable map", asy
           extractionRunId: result.extractionRunId, rawArtifact: result.rawArtifact,
           mapArtifact: result.mapArtifact, textHash: result.textHash } } });
     const llmWorker = new KbIngestionWorker(jobs, { prepare_source: createPrepareSourceWorkflow(() => ({
-      pool, objects: originals, jobs, artifacts, extractor,
-      providerFactory: configuration => new LlmStructureProvider(configuration, { generate: async () => ({
-        output: { segments: [{ id: "llm:0", kind: "unit", type: "rule", category: "main",
-          parent: null, sourceAnchors: [{ sourceId: "src:0", exactQuote: docling.texts[0].text,
-            occurrence: 0 }], codeAnchor: null, titleAnchor: null }], references: [],
-          unresolvedItems: ["Remaining table text requires classification"], warnings: [] },
-        rawResponse: { provider: "local-test" }, usage: { inputTokens: 12, outputTokens: 4, totalTokens: 16 },
-      }) }),
-    })) });
+      pool, objects: originals, jobs, artifacts, extractor, providerFactory })) });
     assert.equal(await llmWorker.runOnce(), true);
     assert.equal((await jobs.getAuthorized("alice", replayJob.id)).status, "completed");
     assert.equal(conversions, 1);
-    const runs = await db.query<{ provider: string; replayed_from_job_id: string | null }>(
-      "SELECT provider, replayed_from_job_id FROM kb_structure_provider_runs ORDER BY created_at");
-    assert.deepEqual(runs.rows.map(row => row.provider), ["kanon", "llm"]);
+    const runs = await db.query<{ model: string; replayed_from_job_id: string | null }>(
+      "SELECT model, replayed_from_job_id FROM kb_structure_provider_runs ORDER BY created_at");
+    assert.deepEqual(runs.rows.map(row => row.model), ["glm-5.3", "local-test-model"]);
     assert.equal(runs.rows[1]?.replayed_from_job_id, job.id);
+    const sets = await db.query<{ job_id: string }>("SELECT job_id FROM kb_review_sets ORDER BY created_at");
+    assert.deepEqual(sets.rows.map(row => row.job_id), [job.id, replayJob.id], "a replay opens a new review set");
   } finally { await db.close(); }
 });

@@ -51,6 +51,8 @@ export default function RichTextEditor({
   const onChangeRef = useRef(onChange);
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onEditorReadyRef = useRef(onEditorReady);
+  // Tracks the last HTML emitted by TipTap itself so keystrokes don't serialize the whole doc twice.
+  const lastEmittedHtmlRef = useRef<string | null>(null);
 
   useEffect(() => { onChangeRef.current = onChange; });
   useEffect(() => { onSelectionChangeRef.current = onSelectionChange; });
@@ -89,7 +91,9 @@ export default function RichTextEditor({
       },
     },
     onUpdate: ({ editor: e }) => {
-      onChangeRef.current(e.getHTML());
+      const html = e.getHTML();
+      lastEmittedHtmlRef.current = html;
+      onChangeRef.current(html);
     },
     onSelectionUpdate: ({ editor: e }) => {
       const handler = onSelectionChangeRef.current;
@@ -133,8 +137,10 @@ export default function RichTextEditor({
 
   useEffect(() => {
     if (!editor) return;
+    if (content === lastEmittedHtmlRef.current) return;
     const next = normalizeHtml(content);
     if (next !== editor.getHTML()) {
+      lastEmittedHtmlRef.current = next;
       editor.commands.setContent(next, { emitUpdate: false });
     }
   }, [content, editor]);

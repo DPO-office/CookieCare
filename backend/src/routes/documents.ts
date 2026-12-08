@@ -2,6 +2,7 @@ import { Router } from "express";
 import { authenticateToken } from "../middleware/auth.js";
 import * as docController from "../controllers/documents.js";
 import multer from "multer";
+import { importFromConnector } from "../controllers/documentImport.js";
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
@@ -16,6 +17,8 @@ router.delete("/:id", authenticateToken, docController.deleteDocument);
 
 // we are using /upload route to upload the playbook
 router.post("/upload", authenticateToken, upload.single("file"), docController.uploadDocument);
+// Import files from a connected account (Google Drive, …) as analysis documents.
+router.post("/import", authenticateToken, importFromConnector);
 router.post("/export", authenticateToken, docController.exportDocument);
 router.post("/:id/share", authenticateToken, docController.shareDocument);
 router.post("/:id/request-signature", authenticateToken, docController.requestSignature);

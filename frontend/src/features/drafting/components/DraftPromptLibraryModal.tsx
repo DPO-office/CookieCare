@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X, Search, Check, Plus } from "lucide-react";
 import { ANALYZE_STYLES } from "../../analyze/styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import {
   LibraryModalColumns,
   libraryModalShellProps,
@@ -31,6 +32,7 @@ export function DraftPromptLibraryModal({
   onRemove,
   onClose,
 }: DraftPromptLibraryModalProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const [activeCategoryId, setActiveCategoryId] = useState<CategoryId>("starter");
   const [selectedItems, setSelectedItems] = useState<Record<string, DraftPrompt>>({});
   const [previewKey, setPreviewKey] = useState<string | null>(null);
@@ -103,7 +105,6 @@ export function DraftPromptLibraryModal({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Draft prompt library" onClose={onClose}>
         <div {...libraryModalShellProps()} onClick={(e) => e.stopPropagation()}>
           <div className="flex shrink-0 items-center gap-5 border-b border-[rgba(16,24,40,0.06)] px-7 py-5">

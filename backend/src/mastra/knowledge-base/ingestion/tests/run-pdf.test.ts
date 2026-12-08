@@ -6,14 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildSourceMap, type SourceMap } from "../extraction/source-map.js";
-import { planStructureChunks } from "../extraction/structure-chunk-plan.js";
-import {
-  sourceLocations,
-  type CandidateSegment,
-  type CandidateStructure,
-  type StructureProvider,
-  type StructureProviderConfig,
-} from "../extraction/structure-provider.js";
+import type { StructureProvider, StructureProviderConfig } from "../extraction/structure-provider.js";
+import { ownedCandidate, ownedSegment } from "./owned-candidate.js";
 import {
   createRunPdfWorkflow,
   RunPdfInputSchema,
@@ -64,40 +58,11 @@ function mockStructureProvider(sourceMap: SourceMap, configuration: StructurePro
   return {
     configuration,
     extract: async input => {
-      const fixed = 100;
-      const plan = planStructureChunks(input.sourceMap, {
-        targetInputCharacters: 190_000,
-        hardInputCharacters: 200_000,
-        fixedInputCharacters: fixed,
-      });
-      await input.checkpoints?.savePlan(plan);
-      const segment: CandidateSegment = {
-        id: "s1",
-        kind: "unit",
-        type: "article",
-        category: "main",
-        parent: null,
-        children: [],
-        span: { start: 0, end: input.canonicalText.length },
-        code: null,
-        title: null,
-        sourceSpans: sourceLocations(input.sourceMap, { start: 0, end: input.canonicalText.length }),
-      };
-      const candidate: CandidateStructure = {
-        schemaVersion: 1,
-        textHash: input.textHash,
-        provider: configuration.provider,
-        model: configuration.model,
-        promptVersion: configuration.promptVersion,
-        processingStrategy: configuration.processingStrategy,
-        segments: [segment],
-        references: [],
-        unresolvedItems: [],
-        warnings: [],
-      };
+      const candidate = { ...ownedCandidate(input.sourceMap, [ownedSegment(input.sourceMap, "s1", ["Article 1"], "article", [0])]),
+        model: configuration.model, promptVersion: configuration.promptVersion, processingStrategy: configuration.processingStrategy };
       return {
         candidate,
-        rawResponse: { chunkPlan: plan, chunks: [] },
+        rawResponse: { outline: null, sections: [] },
         usage: { inputTokens: 50, outputTokens: 25, totalTokens: 75 },
         durationMs: 12,
       };
@@ -136,7 +101,6 @@ test("run two different PDFs and confirm their artifacts remain separate", async
     const resultA = await runA.start({
       inputData: {
         pdfPath: pdfPathA,
-        provider: "llm",
         model: "glm-5.3",
         outputDir: path.join(tempDir, "evaluation-runs", "doc-alpha.pdf", "run-a"),
       },
@@ -146,7 +110,6 @@ test("run two different PDFs and confirm their artifacts remain separate", async
     const resultB = await runB.start({
       inputData: {
         pdfPath: pdfPathB,
-        provider: "llm",
         model: "glm-5.3",
         outputDir: path.join(tempDir, "evaluation-runs", "doc-beta.pdf", "run-b"),
       },
@@ -164,7 +127,6 @@ test("run two different PDFs and confirm their artifacts remain separate", async
         "original.pdf",
         "docling.json",
         "source-map.json",
-        "chunk-plan.json",
         "structure-response.json",
         "structure-candidate.json",
         "references.json",
@@ -218,7 +180,6 @@ test("run the same PDF twice and confirm two distinct run directories", async ()
     const result1 = await run1.start({
       inputData: {
         pdfPath,
-        provider: "llm",
         model: "glm-5.3",
         runId: runId1,
         outputDir: path.join(tempDir, "evaluation-runs", "repeat-document.pdf", runId1),
@@ -229,7 +190,6 @@ test("run the same PDF twice and confirm two distinct run directories", async ()
     const result2 = await run2.start({
       inputData: {
         pdfPath,
-        provider: "llm",
         model: "glm-5.3",
         runId: runId2,
         outputDir: path.join(tempDir, "evaluation-runs", "repeat-document.pdf", runId2),
@@ -280,7 +240,6 @@ test("confirm Docling is invoked during every new execution", async () => {
       const res = await run.start({
         inputData: {
           pdfPath,
-          provider: "llm",
           model: "glm-5.3",
           runId,
           outputDir: path.join(tempDir, "evaluation-runs", "test-docling-calls.pdf", runId),
@@ -290,6 +249,51 @@ test("confirm Docling is invoked during every new execution", async () => {
     }
 
     assert.equal(doclingCalls, 3, "Docling must be called on every run execution");
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("replay reuses verified Docling input and writes semantic provenance to a new run", async () => {
+  const tempDir = path.join(os.tmpdir(), `kb-replay-${randomUUID()}`);
+  await mkdir(tempDir, { recursive: true });
+  try {
+    const pdfPath = path.join(tempDir, "law.pdf");
+    await writeFile(pdfPath, samplePdf("Replay source"));
+    const sourceDir = path.join(tempDir, "source");
+    const replayDir = path.join(tempDir, "replay");
+    let extractorCalls = 0;
+    const workflow = createRunPdfWorkflow(() => ({
+      extractor: { extract: async () => {
+        extractorCalls++;
+        return mockDoclingDocument("Section 1 Scope");
+      } },
+      providerFactory: config => ({ configuration: config,
+        extract: async input => mockStructureProvider(input.sourceMap, config).extract(input) }),
+      semanticFactory: model => ({ model, decide: async () => ({ links: [], issues: [] }) }),
+    }));
+    const first = await (await workflow.createRun()).start({ inputData: {
+      pdfPath, model: "glm-5.3", outputDir: sourceDir,
+    } });
+    assert.equal(first.status, "success");
+    const replay = await (await workflow.createRun()).start({ inputData: {
+      pdfPath, model: "glm-5.3", outputDir: replayDir,
+      replayFrom: sourceDir, semanticMode: "explicit", semanticModel: "glm-5.3-flash",
+    } });
+    assert.equal(replay.status, "success");
+    assert.equal(extractorCalls, 1);
+    assert.ok(existsSync(path.join(replayDir, "semantic-relationships.json")));
+    const semantic = JSON.parse(await readFile(path.join(replayDir, "semantic-relationships.json"), "utf8"));
+    assert.equal(semantic.model, "glm-5.3-flash");
+    const manifest = JSON.parse(await readFile(path.join(replayDir, "manifest.json"), "utf8"));
+    assert.equal(manifest.semanticStatus, "complete");
+    assert.equal(manifest.semanticMode, "explicit");
+
+    const overwrite = await (await workflow.createRun()).start({ inputData: {
+      pdfPath, outputDir: sourceDir, replayFrom: sourceDir,
+    } });
+    assert.equal(overwrite.status, "failed");
+    assert.ok(existsSync(path.join(sourceDir, "docling.json")));
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
@@ -315,7 +319,6 @@ test("reject missing, non-PDF, oversized, or unreadable files", async () => {
     const missingRes = await missingRun.start({
       inputData: {
         pdfPath: path.join(tempDir, "missing-file.pdf"),
-        provider: "llm",
         model: "glm-5.3",
       },
     });
@@ -329,7 +332,6 @@ test("reject missing, non-PDF, oversized, or unreadable files", async () => {
     const nonPdfRes = await nonPdfRun.start({
       inputData: {
         pdfPath: nonPdfPath,
-        provider: "llm",
         model: "glm-5.3",
       },
     });
@@ -345,7 +347,6 @@ test("reject missing, non-PDF, oversized, or unreadable files", async () => {
     const oversizedRes = await oversizedRun.start({
       inputData: {
         pdfPath: oversizedPath,
-        provider: "llm",
         model: "glm-5.3",
       },
     });
@@ -359,7 +360,6 @@ test("reject missing, non-PDF, oversized, or unreadable files", async () => {
     const unreadableRes = await unreadableRun.start({
       inputData: {
         pdfPath: unreadablePath,
-        provider: "llm",
         model: "glm-5.3",
       },
     });
@@ -367,41 +367,6 @@ test("reject missing, non-PDF, oversized, or unreadable files", async () => {
     assert.match(getErrorMessage(unreadableRes), /PDF file is unreadable/);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
-  }
-});
-
-test("confirm chunk requests remain below 200,000 characters", () => {
-  const unitsText = Array.from({ length: 400 }, (_, i) => `Article ${i + 1}\nProvision text paragraph ${i + 1}.`);
-  const rawDoc = {
-    schema_name: "DoclingDocument",
-    version: "1",
-    pages: { "1": { page_no: 1 } },
-    body: { self_ref: "#/body", children: unitsText.map((_, i) => ({ $ref: `#/texts/${i}` })) },
-    furniture: { self_ref: "#/furniture", children: [] },
-    tables: [],
-    texts: unitsText.map((text, i) => ({
-      self_ref: `#/texts/${i}`,
-      text,
-      label: "paragraph",
-      prov: [{ page_no: 1 }],
-    })),
-  };
-  const sourceMap = buildSourceMap(rawDoc, 1);
-  const fixedInputCharacters = 200;
-
-  const plan = planStructureChunks(sourceMap, {
-    targetInputCharacters: 190_000,
-    hardInputCharacters: 200_000,
-    fixedInputCharacters,
-  });
-
-  assert.ok(plan.chunks.length > 0);
-  assert.equal(plan.hardInputCharacters, 200_000);
-  for (const chunk of plan.chunks) {
-    assert.ok(
-      chunk.assembledInputCharacters <= 200_000,
-      `Chunk ${chunk.chunkId} assembledInputCharacters (${chunk.assembledInputCharacters}) exceeds 200,000`,
-    );
   }
 });
 
@@ -431,7 +396,6 @@ test("confirm no GDPR path or extracted GDPR text is required", async () => {
     const result = await run.start({
       inputData: {
         pdfPath: customPdfPath,
-        provider: "llm",
         model: "glm-5.3",
         runId,
         outputDir: path.join(tempDir, "evaluation-runs", "cookiecare-internal-policy.pdf", runId),
@@ -463,38 +427,6 @@ test("confirm no GDPR path or extracted GDPR text is required", async () => {
   }
 });
 
-test("Kanon runs use provider-managed planning and the Kanon model default", async () => {
-  const tempDir = path.join(os.tmpdir(), `kb-test-${randomUUID()}`);
-  await mkdir(tempDir, { recursive: true });
-  try {
-    const pdfPath = path.join(tempDir, "short-law.pdf");
-    await writeFile(pdfPath, samplePdf("Short law"));
-    const outputDir = path.join(tempDir, "run");
-    let observedModel = "";
-    const workflow = createRunPdfWorkflow(() => ({
-      extractor: { extract: async () => mockDoclingDocument("Section 1 Scope") },
-      providerFactory: configuration => ({ configuration, extract: async input => {
-        observedModel = configuration.model;
-        const span = { start: 0, end: input.canonicalText.length };
-        return { candidate: { schemaVersion: 1, textHash: input.textHash, provider: "kanon", model: configuration.model,
-          promptVersion: null, processingStrategy: configuration.processingStrategy, segments: [{ id: "s1", kind: "unit",
-            type: "section", category: "main", parent: null, children: [], span, code: null, title: null,
-            sourceSpans: sourceLocations(input.sourceMap, span) }], references: [], unresolvedItems: [], warnings: [] },
-          rawResponse: { provider: "kanon" }, usage: null, durationMs: 1 };
-      } }),
-    }));
-    const run = await workflow.createRun();
-    const result = await run.start({ inputData: { pdfPath, provider: "kanon", outputDir } });
-    assert.equal(result.status, "success");
-    assert.equal(observedModel, "kanon-2-enricher");
-    const planning = JSON.parse(await readFile(path.join(outputDir, "chunk-plan.json"), "utf8"));
-    assert.equal(planning.strategy, "provider_managed");
-    assert.equal(planning.provider, "kanon");
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
-});
-
 test("a downstream reconstruction failure marks the saved manifest failed", async () => {
   const tempDir = path.join(os.tmpdir(), `kb-test-${randomUUID()}`);
   await mkdir(tempDir, { recursive: true });
@@ -510,7 +442,7 @@ test("a downstream reconstruction failure marks the saved manifest failed", asyn
       } }),
     }));
     const run = await workflow.createRun();
-    const result = await run.start({ inputData: { pdfPath, provider: "llm", outputDir } });
+    const result = await run.start({ inputData: { pdfPath, outputDir } });
     assert.equal(result.status, "failed");
     const manifest = JSON.parse(await readFile(path.join(outputDir, "manifest.json"), "utf8"));
     assert.equal(manifest.status, "failed");

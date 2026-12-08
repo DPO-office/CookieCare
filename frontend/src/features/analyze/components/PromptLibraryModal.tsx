@@ -4,6 +4,7 @@ import { X, Search, MousePointerClick, Check } from "lucide-react";
 import { PromptCategory, DEFAULT_PROMPT_CATEGORIES } from "../constants";
 import { PromptLibraryItem } from "../hooks/useAnalyzeData";
 import { ANALYZE_STYLES } from "../styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { LibraryModalColumns, libraryModalShellProps, LibraryModalOverlay } from "./LibraryModalColumns";
 
 interface PromptLibraryModalProps {
@@ -187,6 +188,7 @@ export default function PromptLibraryModal({
   onApply,
   onClose,
 }: PromptLibraryModalProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const categories = useMemo(() => buildCategories(promptLibrary), [promptLibrary]);
 
   const [activeCategoryId, setActiveCategoryId] = useState<string>(categories[0]?.id ?? "");
@@ -267,7 +269,6 @@ export default function PromptLibraryModal({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Prompt Library" onClose={onClose}>
         <div {...libraryModalShellProps()} onClick={(e) => e.stopPropagation()}>
           <div className="flex shrink-0 items-center gap-5 border-b border-[rgba(16,24,40,0.06)] px-7 py-5">

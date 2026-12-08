@@ -10,6 +10,7 @@ import {
 import type { AiTool, AiToolInput } from "../types";
 import { PremiumDateField, PremiumSelect } from "./FormControls";
 import { INVENTORY_FORM_STYLES } from "../styles/formStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 
 interface ToolFormModalProps {
   open: boolean;
@@ -29,6 +30,7 @@ function Label({ text, required }: { text: string; required?: boolean }) {
 }
 
 export function ToolFormModal({ open, tool, saving, onClose, onSave }: ToolFormModalProps) {
+  useStyleSheet("inventory-form-styles", INVENTORY_FORM_STYLES);
   const [form, setForm] = useState<AiToolInput>(EMPTY_TOOL_FORM);
 
   useEffect(() => {
@@ -67,7 +69,6 @@ export function ToolFormModal({ open, tool, saving, onClose, onSave }: ToolFormM
 
   return (
     <div className="vlt-overlay inv-overlay !items-start overflow-y-auto py-10" onClick={onClose}>
-      <style>{INVENTORY_FORM_STYLES}</style>
       <div
         className="vlt-modal inv-modal my-auto max-w-[640px]"
         onClick={(e) => e.stopPropagation()}

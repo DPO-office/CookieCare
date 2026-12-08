@@ -1,18 +1,21 @@
 import { useState, useCallback } from "react";
+import { fetchJob } from "../../../shared/utils/jobStatus";
 import {
   fetchAnalysisHistory,
   fetchAnalysisSession,
   deleteAnalysisHistoryEntry,
   type AnalysisHistoryItem,
+  type AnalysisSessionSnapshot,
 } from "../api/analyzeApi";
-import type { Message } from "../types";
+import type { Message, ReviewContext } from "../types";
 
 export type { AnalysisHistoryItem };
 
 function snapshotToMessages(
   instruction: string,
   renderedOutput?: string | null,
-  conversation?: { turns?: Array<{ role: "user" | "model"; text: string }> }
+  conversation?: AnalysisSessionSnapshot["conversation"],
+  sessionId?: string
 ): Message[] {
   // Full conversation replay (multi-turn)
   if (conversation?.turns && conversation.turns.length > 0) {
@@ -21,6 +24,13 @@ function snapshotToMessages(
       .map((t) => ({
         sender: t.role === "user" ? ("user" as const) : ("gemini" as const),
         text: t.text,
+        ...(t.traceSteps?.length ? { traceSteps: t.traceSteps } : {}),
+        ...(t.durationMs != null ? { durationMs: t.durationMs } : {}),
+        ...(t.traceSummary ? { traceSummary: t.traceSummary } : {}),
+        ...(t.redlines?.length ? { redlines: t.redlines, ...(sessionId ? { sessionId } : {}) } : {}),
+        ...(t.auditTrail ? { auditTrail: t.auditTrail } : {}),
+        ...(t.coverage ? { coverage: t.coverage } : {}),
+        ...(t.citations?.length ? { citations: t.citations, sessionId } : {}),
       }));
     if (msgs.length > 0) return msgs;
   }
@@ -67,19 +77,11 @@ export function useAnalysisHistory(authToken: string) {
       messages: Message[];
       docName: string;
       sessionId: string | null;
+      review?: ReviewContext;
     } | null> => {
       const docName = item.title || "Untitled analysis";
 
-      // Fast path — renderedOutput is already in the history item
-      if (item.renderedOutput?.trim()) {
-        return {
-          messages: snapshotToMessages(item.title, item.renderedOutput),
-          docName,
-          sessionId: item.sessionId,
-        };
-      }
-
-      // Fetch full session snapshot for conversation turns / rendered output
+      // Fetch full session snapshot first so multi-turn conversations and trace steps restore completely.
       if (item.sessionId) {
         setLoadingSession(true);
         try {
@@ -88,17 +90,29 @@ export function useAnalysisHistory(authToken: string) {
             const messages = snapshotToMessages(
               item.title,
               snapshot.renderedOutput,
-              snapshot.conversation as any
+              snapshot.conversation,
+              snapshot.sessionId
             );
             if (messages.length > 0) {
-              return { messages, docName, sessionId: snapshot.sessionId };
+              return { messages, docName, sessionId: snapshot.sessionId,
+                ...(snapshot.intake && snapshot.settings ? { review: { intake: snapshot.intake, settings: snapshot.settings } } : {}) };
             }
           }
         } catch {
-          // fall through to minimal fallback
+          // fall through to cached renderedOutput fallback
         } finally {
           setLoadingSession(false);
         }
+      }
+
+      // Fallback when snapshot is unavailable — use cached renderedOutput from history item
+      const output = item.renderedOutput ?? (await fetchJob(authToken, item.jobId).catch(() => null))?.result?.renderedOutput;
+      if (typeof output === "string" && output.trim()) {
+        return {
+          messages: snapshotToMessages(item.title, output),
+          docName,
+          sessionId: item.sessionId,
+        };
       }
 
       // Last resort — show at least the prompt so the view isn't empty

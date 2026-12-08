@@ -22,7 +22,6 @@ export default function WorkspacePanel() {
     { name: "Slack",           icon: "??", connected: true,  desc: "Post alerts to channels" },
     { name: "Jira",            icon: "??", connected: false, desc: "Create issues from risks" },
     { name: "Microsoft Teams", icon: "??", connected: false, desc: "Team notifications" },
-    { name: "Google Drive",    icon: "??", connected: true,  desc: "Import/export documents" },
   ];
 
   return (

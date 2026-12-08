@@ -36,6 +36,8 @@ drafting-module-context.md
 /.pdfium/
 
 /test
+/backend/evaluation-runs
+/evaluation-runs
 # Diagnostic / debug scripts output
 backend/scripts/diag-*.ts
 backend/scripts/diagnose-*.ts
@@ -50,7 +52,7 @@ backend/scripts/live-job-eval.json
 backend/scripts/mastercard-replay-summary.json
 backend/scripts/_*.txt
 backend/out/
-backend/evaluation-runs/
+
 backend/server.js.map
 backend/tsc-*.txt
 backend/_tmp_check_packages.*
@@ -63,4 +65,4 @@ tsc-errors.txt
 # Generated negotiation evaluation outputs
 backend/src/modules/negotiate/eval/_out/
 
-DPDPA-2023 Act.pdf
+/DPDPA-2023 Act.pdf

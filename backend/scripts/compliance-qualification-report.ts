@@ -32,7 +32,7 @@
 
 import fs from "fs";
 import path from "path";
-import { qualifyOutcomeEvents } from "../src/modules/analysis/capabilities/act/compliance/diagnostics/index.js";
+import { qualifyOutcomeEvents } from "../src/modules/analysis-legacy/capabilities/act/compliance/diagnostics/index.js";
 
 interface Event {
   event: string;

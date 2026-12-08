@@ -1,7 +1,5 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import { convertWithDoclingService, doclingServiceConfigured } from "../../../../services/docling-client.js";
 
 export const DOCLING_VERSION = "2.51.3";
@@ -115,8 +113,7 @@ export class DoclingPdfExtractor implements PdfExtractor {
       return JSON.parse(result.content) as unknown;
     } catch (err: any) {
       if (err?.code === "MODULE_NOT_FOUND" || err?.message?.includes("docling.rs-darwin-arm64")) {
-        process.stdout.write("      ℹ Falling back to verified PDF page extraction on macOS ARM64...\n");
-        return await fallbackExtractDoclingDocument(bytes);
+        throw new Error("Docling is unavailable. Configure DOCLING_SERVICE_URL or install the local Docling dependencies. No substitute PDF text was used.", { cause: err });
       }
       throw err;
     }

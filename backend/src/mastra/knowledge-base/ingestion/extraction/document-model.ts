@@ -1,6 +1,8 @@
 import { hashRevision } from "../schemas/common.js";
 import type { SourceMap, SourceSpan } from "./source-map.js";
 import type { DraftProvision, DraftRelationship, ReconstructionDraft } from "./reconstruct.js";
+import { collectDefinitions, definitionScopeFor, type DefinitionScopeReading } from "./definitions.js";
+import { ownSourceRanges, relationshipUsable } from "./graph-evidence.js";
 
 export interface DocumentDirectoryEntry {
   provisionId: string;
@@ -35,12 +37,10 @@ export interface ReconstructedTable {
   issues: string[];
 }
 
-export interface DefinitionScope {
+export interface DefinitionScope extends DefinitionScopeReading {
   definitionProvisionId: string;
-  scopeProvisionId: string | null;
-  scopeStatus: "document" | "structural_parent" | "unresolved";
+  /** Only a scope two independent readings agree on stands without review. */
   reviewStatus: "candidate" | "needs_review";
-  basis: "structural_parent_heuristic" | "document_default_heuristic";
 }
 
 export interface FootnoteAttachment {
@@ -62,14 +62,21 @@ export interface InferredLinkCandidate {
 export interface ContextManifest {
   targetProvisionId: string;
   includedProvisionIds: string[];
-  selections: Array<{ provisionId: string; reason: "target" | "parent_condition" | "explicit_reference" | "contained_provision" }>;
+  selections: Array<{ provisionId: string; reason: "target" | "parent_condition" | "explicit_reference" | "contained_provision" | "incoming_modifier" }>;
   unresolvedRelationshipIds: string[];
   unavailableExternalRelationshipIds: string[];
   missingTargetIds: string[];
   selectedPaths: Array<{ provisionId: string; path: string[] }>;
   omitted: Array<{ provisionId: string; reason: "character_limit" | "cycle" }>;
   characterCount: number;
+  /** Everything it needs from this instrument was found and fits. */
+  internallyComplete: boolean;
+  /** Other laws it depends on, listed rather than hidden; they are not in the knowledge base. */
+  externalDependencies: Array<{ relationshipId: string; instrument: string }>;
+  /** Internally complete and depends on no other law. */
   complete: boolean;
+  parentConditionRanges?: Array<{ provisionId: string; start: number; end: number; text: string }>;
+  conditions?: Array<{ relationshipId: string; text: string; applicability: "requires_case_facts" }>;
 }
 
 export interface DocumentModel {
@@ -79,6 +86,7 @@ export interface DocumentModel {
   directory: DocumentDirectoryEntry[];
   tables: ReconstructedTable[];
   footnotes: FootnoteAttachment[];
+  attachments?: Array<{ ownerProvisionId: string; kind: string; ranges: Array<{ start: number; end: number }> }>;
   definitionScopes: DefinitionScope[];
   relationships: DraftRelationship[];
   inferredLinkCandidates: InferredLinkCandidate[];
@@ -99,19 +107,34 @@ function buildTables(map: SourceMap, provisions: DraftProvision[]): Reconstructe
   }
   // Docling item references identify physical table objects. Keep them distinct even
   // when two tables share a schedule or annex owner.
-  const groups = sourceTables;
+  const groups = new Map<string, SourceSpan[]>();
+  for (const [key, spans] of sourceTables) {
+    const owners = provisions.filter(p => p.kind === "table" && p.ownRanges &&
+      spans.every(s => p.textPieces?.some(r => r.start <= s.start && r.end >= s.end)));
+    const group = owners.length === 1 ? `owned:${owners[0]!.id}` : key;
+    groups.set(group, [...(groups.get(group) ?? []), ...spans]);
+  }
   return [...groups.entries()].map(([key, spans]) => {
     const tableStart = Math.min(...spans.map(span => span.start));
     const tableEnd = Math.max(...spans.map(span => span.end));
-    const owner = provisions.filter(provision => provision.start <= tableStart && provision.end >= tableEnd)
+    const captionRefs = new Set(map.spans.filter(span => span.parentRef === key).map(span => span.itemRef));
+    const captionOwner = provisions.find(provision => ["schedule", "annex"].includes(provision.kind) &&
+      provision.sourceSpans.some(location => captionRefs.has(location.itemRef)));
+    const owner = (key.startsWith("owned:") ? provisions.find(p => p.id === key.slice(6)) : null) ?? captionOwner ?? provisions.filter(provision => provision.kind !== "table_row" &&
+      provision.start <= tableStart && provision.end >= tableEnd)
       .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0] ?? null;
+    const logicalRows = provisions.filter(p => p.kind === "table_row" && p.ownRanges &&
+      spans.some(s => p.ownRanges!.some(r => r.start <= s.start && r.end >= s.end)))
+      .sort((a, b) => a.start - b.start);
     const cells = new Map<string, ReconstructedTableCell>();
     const issues: string[] = [];
     for (const span of spans) {
-      const row = span.row ?? -1, column = span.column ?? -1;
+      const rowOwner = key.startsWith("owned:") ? logicalRows.findIndex(p =>
+        p.ownRanges!.some(r => r.start <= span.start && r.end >= span.end)) : -1;
+      const row = rowOwner >= 0 ? rowOwner : span.row ?? -1, column = span.column ?? -1;
       if (row < 0 || column < 0) issues.push(`missing_coordinates:${span.itemRef}:${span.start}`);
       issues.push(...(span.extractionWarnings ?? []).map(warning => `${warning}:${span.itemRef}:${span.start}`));
-      const cellKey = `${row}:${column}`;
+      const cellKey = `${rowOwner >= 0 ? "owned" : span.itemRef}:${row}:${column}`;
       const existing = cells.get(cellKey);
       if (existing) {
         existing.text += `\n${map.text.slice(span.start, span.end)}`;
@@ -160,6 +183,8 @@ function buildManifest(target: DraftProvision, provisions: DraftProvision[], rel
   const unresolvedRelationshipIds: string[] = [], unavailableExternalRelationshipIds: string[] = [];
   const missingTargetIds: string[] = [], selectedPaths: ContextManifest["selectedPaths"] = [];
   const omitted: ContextManifest["omitted"] = [], visited = new Set<string>(), queued = new Set<string>();
+  const parentConditionRanges: NonNullable<ContextManifest["parentConditionRanges"]> = [];
+  const conditions: NonNullable<ContextManifest["conditions"]> = [];
   const queue: Array<{ id: string; reason: ContextManifest["selections"][number]["reason"]; path: string[] }> = [
     { id: target.id, reason: "target", path: [] },
     ...target.inheritedParentIds.map(id => ({ id, reason: "parent_condition" as const, path: [target.id] })),
@@ -168,17 +193,26 @@ function buildManifest(target: DraftProvision, provisions: DraftProvision[], rel
   while (queue.length) {
     const next = queue.shift()!;
     queued.delete(next.id);
-    if (next.path.includes(next.id)) { omitted.push({ provisionId: next.id, reason: "cycle" }); continue; }
+    if (next.path.includes(next.id)) {
+      continue;
+    }
     if (visited.has(next.id)) continue;
     visited.add(next.id);
     const provision = byId.get(next.id);
     if (!provision) { missingTargetIds.push(next.id); continue; }
-    if (characterCount + provision.text.length > maxCharacters) {
+    const ranges = next.reason === "parent_condition" ? ownSourceRanges(provision, provisions) : [];
+    const textSize = next.reason === "parent_condition" ? ranges.reduce((n, r) => n + r.end - r.start, 0) : provision.text.length;
+    if (characterCount + textSize > maxCharacters) {
       omitted.push({ provisionId: provision.id, reason: "character_limit" }); continue;
     }
     selected.push(provision); selections.push({ provisionId: provision.id, reason: next.reason });
     selectedPaths.push({ provisionId: provision.id, path: [...next.path, provision.id] });
-    characterCount += provision.text.length;
+    characterCount += textSize;
+    for (const range of ranges) parentConditionRanges.push({ provisionId: provision.id, ...range,
+      text: provision.textPieces ? provision.textPieces.filter(p => p.start < range.end && p.end > range.start)
+        .map(p => provision.text.slice(p.textStart + Math.max(range.start, p.start) - p.start,
+          p.textStart + Math.min(range.end, p.end) - p.start)).join("\n") :
+        provision.text.slice(range.start - provision.start, range.end - provision.start) });
     // Expand selected targets, but not every sibling merely because an ancestor was
     // included to supply introductory wording. Child-owned table references matter.
     if (next.reason !== "parent_condition") for (const child of provisions.filter(p => p.parentId === provision.id)) {
@@ -189,23 +223,39 @@ function buildManifest(target: DraftProvision, provisions: DraftProvision[], rel
     }
     for (const relation of relationships.filter(item => item.sourceProvisionId === provision.id)) {
       if (relation.status === "external_unavailable") unavailableExternalRelationshipIds.push(relation.id);
-      else if (relation.status !== "proposed" || !relation.targetProvisionIds.length) unresolvedRelationshipIds.push(relation.id);
+      else if (!relationshipUsable(relation) || !relation.targetProvisionIds.length) unresolvedRelationshipIds.push(relation.id);
       else for (const targetId of relation.targetProvisionIds) {
         const pathToSource = [...next.path, provision.id];
         if (pathToSource.includes(targetId)) {
-          omitted.push({ provisionId: targetId, reason: "cycle" });
+          continue;
         } else if (!visited.has(targetId) && !queued.has(targetId)) {
           queue.push({ id: targetId, reason: "explicit_reference", path: pathToSource }); queued.add(targetId);
         }
       }
+      if (relationshipUsable(relation) && relation.semanticCondition) conditions.push({ relationshipId: relation.id,
+        text: relation.semanticCondition, applicability: "requires_case_facts" });
+    }
+    for (const relation of relationships.filter(item => item.targetProvisionId === provision.id &&
+      relationshipUsable(item) && ["penalty_for", "exempts_from", "exception_to", "defines",
+        "interprets"].includes(item.relationType))) {
+      const sourceId = relation.sourceProvisionId;
+      if (sourceId && !visited.has(sourceId) && !queued.has(sourceId)) {
+        queue.push({ id: sourceId, reason: "incoming_modifier", path: [...next.path, provision.id] });
+        queued.add(sourceId);
+      }
     }
   }
+  const internallyComplete = !unresolvedRelationshipIds.length && !missingTargetIds.length && !omitted.length;
+  const externalDependencies = [...new Set(unavailableExternalRelationshipIds)].map(id => {
+    const relation = relationships.find(item => item.id === id);
+    return { relationshipId: id, instrument: relation?.externalTarget?.instrumentHint ?? relation?.exactMention ?? id };
+  });
   return { targetProvisionId: target.id, includedProvisionIds: selected.map(provision => provision.id),
     selections, unresolvedRelationshipIds: [...new Set(unresolvedRelationshipIds)],
     unavailableExternalRelationshipIds: [...new Set(unavailableExternalRelationshipIds)],
     missingTargetIds: [...new Set(missingTargetIds)], selectedPaths, omitted,
-    characterCount, complete: !unresolvedRelationshipIds.length && !unavailableExternalRelationshipIds.length &&
-      !missingTargetIds.length && !omitted.length };
+    characterCount, parentConditionRanges, conditions, internallyComplete, externalDependencies,
+    complete: internallyComplete && !externalDependencies.length };
 }
 
 export function buildDocumentModel(map: SourceMap, draft: ReconstructionDraft,
@@ -223,12 +273,17 @@ export function buildDocumentModel(map: SourceMap, draft: ReconstructionDraft,
       reviewStatus: "requires_review" as const,
       basis: target ? "nearest_preceding_provision" as const : "none" as const };
   });
-  const definitionScopes = draft.provisions.filter(provision => provision.kind === "definition").map(definition => ({
-    definitionProvisionId: definition.id, scopeProvisionId: definition.parentId,
-    scopeStatus: definition.parentId ? "structural_parent" as const : "document" as const,
-    reviewStatus: "needs_review" as const,
-    basis: definition.parentId ? "structural_parent_heuristic" as const : "document_default_heuristic" as const,
-  }));
+  const scopeOf = (definitionProvisionId: string, reading: DefinitionScopeReading): DefinitionScope => ({
+    definitionProvisionId, scope: reading.scope, scopeProvisionIds: reading.scopeProvisionIds, basis: reading.basis,
+    scopeQuote: reading.scopeQuote, note: reading.note,
+    reviewStatus: reading.basis === "checked" ? "candidate" : "needs_review" });
+  const definitionScopes = [...new Map(collectDefinitions(draft).map(definition =>
+    [definition.provisionId, scopeOf(definition.provisionId, definition)])).values()];
+  // Definitions the structure model classified without a quoted term (e.g. table definitions) get the same reading.
+  for (const provision of draft.provisions.filter(p => p.kind === "definition")) {
+    if (!definitionScopes.some(d => d.definitionProvisionId === provision.id))
+      definitionScopes.push(scopeOf(provision.id, definitionScopeFor(draft, provision)));
+  }
   const sourceQualityIssues = [
     ...map.pages.filter(page => page.status === "missing" || page.itemCount === 0).map(page => ({
       code: "missing_or_empty_page", detail: `Physical page ${page.physicalPage} has no mapped content`,
@@ -242,10 +297,13 @@ export function buildDocumentModel(map: SourceMap, draft: ReconstructionDraft,
     buildManifest(provision, draft.provisions, draft.relationships, maxContextCharacters));
   const inferredLinkCandidates = inferredRecitalCandidates(draft.provisions);
   const needsReview = draft.status === "needs_review" || tables.some(table => table.reviewStatus === "needs_review") ||
-    footnotes.length > 0 || definitionScopes.length > 0 || sourceQualityIssues.length > 0 ||
-    contextManifests.some(manifest => !manifest.complete) || inferredLinkCandidates.length > 0;
+    footnotes.length > 0 || definitionScopes.some(scope => scope.reviewStatus === "needs_review") || sourceQualityIssues.length > 0 ||
+    contextManifests.some(manifest => !manifest.internallyComplete) || inferredLinkCandidates.length > 0;
   return { schemaVersion: 1, sourceVersionId: draft.sourceVersionId, textHash: map.textHash,
-    directory, tables, footnotes, definitionScopes, relationships: draft.relationships,
+    directory, tables, footnotes,
+    attachments: draft.provisions.flatMap(p => (p.attachments ?? []).map(a => ({
+      ownerProvisionId: p.id, kind: a.kind, ranges: a.ranges }))),
+    definitionScopes, relationships: draft.relationships,
     inferredLinkCandidates, contextManifests, sourceQualityIssues,
     reviewStatus: needsReview ? "needs_review" : "candidate" };
 }

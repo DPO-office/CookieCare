@@ -1,4 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=Fredoka:wght@300..700&family=Mona+Sans:ital,wght@0,200..900;1,200..900&display=swap");
 @import "tailwindcss";
 
 /* ── LORA Design System Tokens ─────────────────────────────────────────
@@ -199,23 +198,27 @@
 }
 
 @utility inset-shadow {
-  box-shadow: inset 0 0 12px 0 rgba(36, 99, 235, 0.2);
-  backdrop-filter: blur(10px);
+  box-shadow: inset 0 0 12px 0 rgba(36, 99, 235, 0.16);
 }
 
 @utility gradient-hover {
   @apply bg-gradient-to-b from-light-blue-100 to-light-blue-200;
 }
 
+/* Lightweight GPU-friendly canvas: replaces the heavy bg-main.svg (2× stdDeviation=250
+   feGaussianBlur filters + 1px repeating grid) and uses background-attachment: local
+   on an opaque base so overflow-y-auto scrollers stay on the GPU compositor with
+   crisp subpixel text rendering. */
 @utility dpa-results-bg {
-  background-color: #eaf2ff;
+  background-color: #EEF3FC;
   background-image:
-    linear-gradient(rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-    url("/images/bg-main.svg");
-  background-size: 56px 56px, 56px 56px, 100% auto;
+    radial-gradient(ellipse 46% 520px at 96% 120px, rgba(124, 135, 251, 0.14) 0%, transparent 72%),
+    radial-gradient(ellipse 42% 480px at 2% 440px, rgba(250, 113, 133, 0.09) 0%, transparent 72%),
+    linear-gradient(180deg, #EAF2FF 0%, #EEF3FC 100%);
+  background-size: 100% 960px, 100% 960px, 100% 100%;
   background-position: top center, top center, top center;
-  background-repeat: repeat, repeat, no-repeat;
+  background-repeat: no-repeat, no-repeat, no-repeat;
+  background-attachment: local;
 }
 
 @keyframes fadeIn {
@@ -234,10 +237,8 @@
     gap: 2px;
     padding: 4px;
     border-radius: 9999px;
-    background: rgba(199, 210, 254, 0.38);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    box-shadow: inset 0 0 0 1px rgba(167, 191, 241, 0.4);
+    background: rgba(224, 231, 255, 0.85);
+    box-shadow: inset 0 0 0 1px rgba(167, 191, 241, 0.45);
   }
 
   .segmented-control-btn {
@@ -319,16 +320,10 @@
     cursor: not-allowed;
   }
 
-  /* Application shell */
+  /* Application shell — solid opaque base so route scrollers never double-paint
+     an SVG background behind themselves. */
   .app-shell {
-    background-color: #eaf2ff;
-    background-image:
-      linear-gradient(rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(124, 135, 251, 0.045) 1px, transparent 1px),
-      url("/images/bg-main.svg");
-    background-size: 56px 56px, 56px 56px, 100% auto;
-    background-position: top center, top center, top center;
-    background-repeat: repeat, repeat, no-repeat;
+    background-color: #EEF3FC;
   }
 
   .topnav-shell {

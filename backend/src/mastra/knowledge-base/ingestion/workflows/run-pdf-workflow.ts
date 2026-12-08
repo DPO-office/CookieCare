@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createStep, createWorkflow } from "@mastra/core/workflows";
 import { z } from "zod";
@@ -8,33 +8,28 @@ import { DoclingPdfExtractor, type PdfExtractor } from "../extraction/docling-pd
 import { buildSourceMap, type SourceMap } from "../extraction/source-map.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { reconstructSource } from "../extraction/reconstruct.js";
+import { enrichSemanticRelationships, type SemanticDecisionClient } from "../extraction/semantic-relationships.js";
+import { DigitalOceanSemanticClient } from "../extraction/do-semantic.js";
 import { buildDocumentModel } from "../extraction/document-model.js";
 import { validateReconstruction } from "../extraction/validate-reconstruction.js";
 import {
-  LLM_MAX_INPUT_CHARACTERS,
-  LLM_PROCESSING_STRATEGY,
-  LLM_TARGET_INPUT_CHARACTERS,
-  STRUCTURE_PROMPT_VERSION,
-  StructureProviderConfigSchema,
   StructureProviderNameSchema,
+  resolveStructureProviderConfig,
   structureConfigurationHash,
   type StructureProvider,
   type StructureProviderConfig,
-  type StructureProviderName,
 } from "../extraction/structure-provider.js";
-import {
-  LLM_STRUCTURE_RESPONSE_SCHEMA,
-  LLM_STRUCTURE_SYSTEM_PROMPT,
-} from "../extraction/llm-structure.js";
-import { planStructureChunks, type StructureChunkPlan } from "../extraction/structure-chunk-plan.js";
 import { createAuthorizedProductionStructureProvider } from "../extraction/structure-provider-factory.js";
 import { MAX_PDF_BYTES } from "../storage/object-store.js";
 import { inspectOriginalPdf, MAX_PDF_PAGES } from "../storage/pdf-metadata.js";
 
 export const RunPdfInputSchema = z.object({
   pdfPath: z.string().min(1),
-  provider: StructureProviderNameSchema.default("llm"),
   model: z.string().trim().min(1).optional(),
+  semanticMode: z.enum(["explicit", "off"]).optional(),
+  semanticModel: z.string().trim().min(1).optional(),
+  replayFrom: z.string().min(1).optional(),
+  resumeFrom: z.literal("step-6").optional(),
   datasetId: z.string().trim().min(1).optional(),
   runId: z.string().min(1).optional(),
   outputDir: z.string().min(1).optional(),
@@ -49,33 +44,13 @@ export const RunPdfOutputSchema = z.object({
   provisionCount: z.number().int().nonnegative(),
   relationshipCount: z.number().int().nonnegative(),
   validationStatus: z.enum(["needs_review", "candidate_ready"]),
+  semanticStatus: z.enum(["complete", "partial", "not_run"]).optional(),
   validationIssueCount: z.number().int().nonnegative(),
   manifestPath: z.string().min(1),
 });
 export type RunPdfOutput = z.infer<typeof RunPdfOutputSchema>;
 
-export function buildStructureConfig(provider: StructureProviderName, model?: string): StructureProviderConfig {
-  const base = provider === "kanon"
-    ? {
-        provider: "kanon" as const,
-        model: model || "kanon-2-enricher",
-        promptVersion: null,
-        processingStrategy: "provider_chunk-v1",
-        configurationVersion: "kanon-v1",
-      }
-    : {
-        provider: "llm" as const,
-        model: model || process.env.KB_STRUCTURE_LLM_MODEL?.trim() ||
-          process.env.DO_LLM_REASONING_MODEL?.trim() || "glm-5.3",
-        promptVersion: STRUCTURE_PROMPT_VERSION,
-        processingStrategy: LLM_PROCESSING_STRATEGY,
-        configurationVersion: "llm-digitalocean-v3",
-      };
-  return StructureProviderConfigSchema.parse({
-    ...base,
-    configurationHash: structureConfigurationHash(base),
-  });
-}
+const structureConfig = (model?: string) => resolveStructureProviderConfig(process.env, model);
 
 export function resolveDefaultOutputDir(pdfFileName: string, runId: string): string {
   const cwd = process.cwd();
@@ -90,6 +65,7 @@ export function resolveDefaultOutputDir(pdfFileName: string, runId: string): str
 export interface RunPdfWorkflowServices {
   extractor?: PdfExtractor;
   providerFactory?: (configuration: StructureProviderConfig) => StructureProvider;
+  semanticFactory?: (model: string) => SemanticDecisionClient;
 }
 
 async function withStageFailure<T>(inputData: { outputDir?: string }, stage: "S1" | "S2" | "S3",
@@ -131,6 +107,10 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
       pageCount: z.number(),
       provider: StructureProviderNameSchema,
       model: z.string(),
+      semanticMode: z.enum(["explicit", "off"]),
+      semanticModel: z.string().nullable(),
+      replayFrom: z.string().nullable(),
+      resumeFrom: z.literal("step-6").nullable(),
       datasetId: z.string().nullable(),
       runId: z.string(),
       outputDir: z.string(),
@@ -160,14 +140,24 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         throw new Error(`PDF exceeds the page limit of ${MAX_PDF_PAGES}`);
       }
       const pdfHash = createHash("sha256").update(bytes).digest("hex");
+      const replayFrom = inputData.replayFrom ? path.resolve(inputData.replayFrom) : null;
+      const resumeFrom = inputData.resumeFrom ?? null;
+      if (replayFrom) {
+        const oldManifest = JSON.parse(await readFile(path.join(replayFrom, "manifest.json"), "utf8"));
+        if (oldManifest.pdfSha256 !== pdfHash || oldManifest.pageCount !== inspection.pageCount) {
+          throw new Error("Replay source PDF does not match the saved run");
+        }
+      }
       const pdfFileName = path.basename(resolvedPath);
       const runId = inputData.runId || randomUUID();
       const outputDir = inputData.outputDir
         ? path.resolve(inputData.outputDir)
         : resolveDefaultOutputDir(pdfFileName, runId);
-      const provider = inputData.provider ?? "llm";
-      const configuration = buildStructureConfig(provider, inputData.model);
-      const model = configuration.model;
+      if (replayFrom && path.normalize(outputDir).toLowerCase() === path.normalize(replayFrom).toLowerCase()) {
+        throw new Error("Replay output must use a new run directory");
+      }
+      const configuration = structureConfig(inputData.model);
+      const { provider, model } = configuration;
 
       process.stdout.write(`[1/8] Verifying PDF: ${pdfFileName} (${(bytes.length / 1024 / 1024).toFixed(2)} MB, ${inspection.pageCount} pages)...\n`);
       process.stdout.write(`      ✓ Valid PDF verified (SHA-256: ${pdfHash.slice(0, 16)}...)\n`);
@@ -184,6 +174,10 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         readability: inspection.readability,
         provider,
         model,
+        semanticMode: inputData.semanticMode ?? "off",
+        semanticModel: inputData.semanticModel ?? null,
+        replayFrom,
+        resumeFrom,
         datasetId: inputData.datasetId ?? null,
         runId,
         outputDir,
@@ -224,6 +218,10 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         pageCount: inspection.pageCount,
         provider,
         model,
+        semanticMode: inputData.semanticMode ?? "off",
+        semanticModel: inputData.semanticModel ?? null,
+        replayFrom,
+        resumeFrom,
         datasetId: inputData.datasetId ?? null,
         runId,
         outputDir,
@@ -232,16 +230,23 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     }),
   });
 
+
   const extractDocling = createStep({
     id: "extract-docling-source-v1",
     inputSchema: z.any(),
     outputSchema: z.any(),
     execute: async ({ inputData }) => withStageFailure(inputData, "S2", "docling_extraction", async () => {
       const started = Date.now();
-      process.stdout.write(`[2/8] Extracting text and layout with Docling (${inputData.pageCount} pages)...\n`);
+      if (inputData.resumeFrom === "step-6") {
+        const doclingDocument = JSON.parse(await readFile(path.join(inputData.outputDir, "docling.json"), "utf8"));
+        process.stdout.write(`[2/8] Resume mode: loaded saved Docling extraction\n`);
+        return { ...inputData, doclingDocument };
+      }
+      process.stdout.write(`[2/8] ${inputData.replayFrom ? "Loading saved Docling extraction" : "Extracting text and layout with Docling"} (${inputData.pageCount} pages)...\n`);
       const { extractor = new DoclingPdfExtractor() } = resolveServices();
-      const bytes = await readFile(inputData.pdfPath);
-      const doclingDocument = await extractor.extract(bytes, inputData.pdfFileName);
+      const doclingDocument = inputData.replayFrom
+        ? JSON.parse(await readFile(path.join(inputData.replayFrom, "docling.json"), "utf8"))
+        : await extractor.extract(await readFile(inputData.pdfPath), inputData.pdfFileName);
       const durationSec = ((Date.now() - started) / 1000).toFixed(1);
       process.stdout.write(`      ✓ Docling extraction finished in ${durationSec}s\n`);
 
@@ -262,6 +267,14 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     outputSchema: z.any(),
     execute: async ({ inputData }) => withStageFailure(inputData, "S2", "source_mapping", async () => {
       const started = Date.now();
+      if (inputData.resumeFrom === "step-6") {
+        const saved: SourceMap = JSON.parse(await readFile(path.join(inputData.outputDir, "source-map.json"), "utf8"));
+        const sourceMap = buildSourceMap(inputData.doclingDocument, inputData.pageCount);
+        if (sourceMap.textHash !== saved.textHash) throw new Error("Source text changed; start a new run instead of resuming");
+        if (sourceMap.pages.length !== inputData.pageCount) throw new Error("Saved source map page count does not match the PDF");
+        process.stdout.write(`[3/8] Resume mode: rebuilt source metadata with unchanged text offsets (${sourceMap.text.length.toLocaleString()} characters)\n`);
+        return { ...inputData, sourceMap };
+      }
       process.stdout.write(`[3/8] Building canonical source map and text offsets...\n`);
       const sourceMap = buildSourceMap(inputData.doclingDocument, inputData.pageCount);
       const durationSec = ((Date.now() - started) / 1000).toFixed(1);
@@ -300,60 +313,53 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     inputSchema: z.any(),
     outputSchema: z.any(),
     execute: async ({ inputData }) => withStageFailure(inputData, "S3", "structure_extraction", async () => {
+      if (inputData.resumeFrom === "step-6") {
+        const [candidate, structureResponse] = await Promise.all([
+          readFile(path.join(inputData.outputDir, "structure-candidate.json"), "utf8").then(JSON.parse),
+          readFile(path.join(inputData.outputDir, "structure-response.json"), "utf8").then(JSON.parse),
+        ]);
+        let configuration = structureConfig(inputData.model);
+        // A semantic-only resume reads an already completed structure, including v1 artifacts.
+        if (candidate.promptVersion === "legal-outline-v1" && candidate.processingStrategy === configuration.processingStrategy) {
+          const { configurationHash: _hash, ...base } = configuration;
+          const legacy = { ...base, promptVersion: candidate.promptVersion };
+          configuration = { ...legacy, configurationHash: structureConfigurationHash(legacy) };
+        }
+        if (candidate.textHash !== inputData.sourceMap.textHash) throw new Error("Saved structure candidate does not match the source map");
+        if (candidate.provider !== configuration.provider || candidate.model !== configuration.model ||
+            candidate.promptVersion !== configuration.promptVersion ||
+            candidate.processingStrategy !== configuration.processingStrategy) {
+          throw new Error("Saved structure candidate does not match the requested provider configuration");
+        }
+        process.stdout.write(`[4/8] Resume mode: loaded saved structure candidate (${candidate.segments.length} segments)\n`);
+        return { ...inputData, candidate, structureResponse, structureUsage: null, structureConfiguration: configuration };
+      }
       process.stdout.write(`[4/8] Extracting legal structure (${inputData.provider} / ${inputData.model})...\n`);
       const { providerFactory = createAuthorizedProductionStructureProvider } = resolveServices();
       const sourceMap: SourceMap = inputData.sourceMap;
-      const configuration = buildStructureConfig(inputData.provider, inputData.model);
+      const configuration = structureConfig(inputData.model);
       const providerInstance = providerFactory(configuration);
-
-      let chunkPlan: StructureChunkPlan | { schemaVersion: 1; strategy: "provider_managed";
-        provider: "kanon"; processingStrategy: string } | null = null;
-      const extractionAttempts: unknown[] = [];
-      const fixedInputCharacters =
-        LLM_STRUCTURE_SYSTEM_PROMPT.length + JSON.stringify(LLM_STRUCTURE_RESPONSE_SCHEMA).length;
+      const checkpointDir = path.join(inputData.outputDir, "checkpoints");
 
       let providerResult;
       try {
         providerResult = await providerInstance.extract({
-          doclingDocument: inputData.doclingDocument,
           canonicalText: sourceMap.text,
           textHash: sourceMap.textHash,
           sourceMap,
           configuration,
           checkpoints: {
-            savePlan: async plan => {
-              chunkPlan = plan;
-              await writeFile(path.join(inputData.outputDir, "chunk-plan.json"),
-                `${JSON.stringify(plan, null, 2)}\n`);
+            load: async (step, inputHash) => {
+              const saved = await readFile(path.join(checkpointDir, `${step}.json`), "utf8")
+                .then(text => JSON.parse(text) as { inputHash: string; value: unknown }).catch(() => null);
+              return saved?.inputHash === inputHash ? saved.value : null;
             },
-            loadChunk: async chunk => {
-              const checkpointPath = path.join(inputData.outputDir, "checkpoints", `${chunk.chunkId}.json`);
-              if (existsSync(checkpointPath)) {
-                try {
-                  const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
-                  if (checkpoint?.checkpointSchemaVersion !== 1 ||
-                      checkpoint.sourceTextHash !== sourceMap.textHash ||
-                      checkpoint.chunk?.inputHash !== chunk.inputHash ||
-                      checkpoint.configurationHash !== configuration.configurationHash ||
-                      checkpoint.promptVersion !== configuration.promptVersion ||
-                      checkpoint.processingStrategy !== configuration.processingStrategy) return null;
-                  return checkpoint;
-                } catch {
-                  return null;
-                }
-              }
-              return null;
-            },
-            saveChunk: async checkpoint => {
-              const checkpointDir = path.join(inputData.outputDir, "checkpoints");
+            save: async (step, inputHash, value) => {
               await mkdir(checkpointDir, { recursive: true });
-              const checkpointPath = path.join(checkpointDir, `${checkpoint.chunk.chunkId}.json`);
-              await writeFile(checkpointPath, `${JSON.stringify(checkpoint, null, 2)}\n`);
-            },
-            saveAttempt: async attempt => {
-              extractionAttempts.push(attempt);
-              await writeFile(path.join(inputData.outputDir, "structure-attempts.json"),
-                `${JSON.stringify(extractionAttempts, null, 2)}\n`);
+              const target = path.join(checkpointDir, `${step}.json`);
+              const temp = target + "." + randomUUID() + ".tmp";
+              await writeFile(temp, `${JSON.stringify({ inputHash, value }, null, 2)}\n`);
+              await rename(temp, target);
             },
           },
         });
@@ -379,36 +385,25 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         throw error;
       }
 
-      if (!chunkPlan) {
-        chunkPlan = inputData.provider === "kanon" ? {
-          schemaVersion: 1, strategy: "provider_managed", provider: "kanon",
-          processingStrategy: configuration.processingStrategy,
-        } : (providerResult.rawResponse as { chunkPlan?: StructureChunkPlan } | null | undefined)?.chunkPlan ??
-          planStructureChunks(sourceMap, {
-            targetInputCharacters: LLM_TARGET_INPUT_CHARACTERS,
-            hardInputCharacters: LLM_MAX_INPUT_CHARACTERS,
-            fixedInputCharacters,
-          });
-      }
-
       process.stdout.write(`      ✓ Structure extraction complete (${providerResult.candidate.segments.length} segments identified)\n`);
 
-      // Immediately save chunk-plan.json, structure-response.json, structure-candidate.json
+      await rm(path.join(inputData.outputDir, "stage-s3-error.json"), { force: true });
+      const warnings = providerResult.candidate.warnings;
       await Promise.all([
-        writeFile(path.join(inputData.outputDir, "chunk-plan.json"), `${JSON.stringify(chunkPlan, null, 2)}\n`),
         writeFile(path.join(inputData.outputDir, "structure-response.json"), `${JSON.stringify(providerResult.rawResponse, null, 2)}\n`),
         writeFile(path.join(inputData.outputDir, "structure-candidate.json"), `${JSON.stringify(providerResult.candidate, null, 2)}\n`),
+        writeFile(path.join(inputData.outputDir, "coverage-report.json"), `${JSON.stringify({
+          status: warnings.length ? "needs_review" : "candidate_ready", warnings,
+          coverage: providerResult.candidate.unresolvedItems.length ? "partial" : warnings.length ? "needs_review" : "complete",
+          unresolvedItems: providerResult.candidate.unresolvedItems }, null, 2)}\n`),
       ]);
-      process.stdout.write(`      ✓ Saved structure artifacts (chunk-plan.json, structure-candidate.json) to ${inputData.outputDir}\n`);
+      process.stdout.write(`      ✓ Saved structure artifacts (structure-response.json, structure-candidate.json) to ${inputData.outputDir}\n`);
 
       return {
         ...inputData,
-        chunkPlan,
         candidate: providerResult.candidate,
         structureResponse: providerResult.rawResponse,
         structureUsage: providerResult.usage,
-        structureUsageAccounting: providerResult.usageAccounting ?? { status: "unavailable",
-          attemptedCalls: 0, callsWithUsage: 0, includesDiscardedAttempts: false },
         structureConfiguration: configuration,
       };
     }),
@@ -420,6 +415,12 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     outputSchema: z.any(),
     execute: async ({ inputData }) => withStageFailure(inputData, "S3", "reference_detection", async () => {
       const started = Date.now();
+      if (inputData.resumeFrom === "step-6") {
+        const sourceVersionId = `pdf-${inputData.pdfHash.slice(0, 16)}`;
+        const references = detectReferences(inputData.sourceMap, sourceVersionId);
+        process.stdout.write(`[5/8] Resume mode: loaded ${references.references.length} saved references\n`);
+        return { ...inputData, sourceVersionId, references };
+      }
       process.stdout.write(`[5/8] Detecting legal references and cross-references...\n`);
       const sourceVersionId = `pdf-${inputData.pdfHash.slice(0, 16)}`;
       const references = detectReferences(inputData.sourceMap, sourceVersionId);
@@ -444,6 +445,16 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     outputSchema: z.any(),
     execute: async ({ inputData }) => withStageFailure(inputData, "S3", "reconstruction", async () => {
       const started = Date.now();
+      if (inputData.resumeFrom === "step-6") {
+        // Rebuild from immutable extraction, never enrich a previously enriched graph twice.
+        const reconstruction = reconstructSource(inputData.sourceMap, inputData.candidate, inputData.references);
+        if (reconstruction.textHash !== inputData.sourceMap.textHash ||
+            reconstruction.sourceVersionId !== inputData.sourceVersionId) {
+          throw new Error("Saved reconstruction does not match the source map or source version");
+        }
+        process.stdout.write(`[6/8] Resume mode: rebuilt reconstruction from saved extraction (${reconstruction.provisions.length} provisions, ${reconstruction.relationships.length} relationships)\n`);
+        return { ...inputData, reconstruction };
+      }
       process.stdout.write(`[6/8] Reconstructing legal provisions and relationships...\n`);
       const reconstruction = reconstructSource(inputData.sourceMap, inputData.candidate, inputData.references);
       const durationSec = ((Date.now() - started) / 1000).toFixed(1);
@@ -497,6 +508,44 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     }),
   });
 
+  const enrichRelationships = createStep({
+    id: "enrich-explicit-relationships-v1",
+    inputSchema: z.any(), outputSchema: z.any(),
+    execute: async ({ inputData }) => withStageFailure(inputData, "S3", "semantic_relationships", async () => {
+      if (inputData.semanticMode !== "explicit") return inputData;
+      const model = inputData.semanticModel ??
+        process.env.KB_SEMANTIC_LLM_MODEL?.trim() ??
+        process.env.DO_LLM_FAST_MODEL?.trim() ??
+        "glm-5.3-flash";
+      const { semanticFactory = (name: string) => new DigitalOceanSemanticClient(name) } = resolveServices();
+      const { draft, report } = await enrichSemanticRelationships(inputData.sourceMap,
+        inputData.reconstruction, semanticFactory(model), Number.MAX_SAFE_INTEGER, {
+          load: async key => {
+            try { return JSON.parse(await readFile(path.join(inputData.outputDir, `semantic-${key}.json`), "utf8")); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+          },
+          save: async (key, decision) => { await writeFile(path.join(inputData.outputDir,
+            `semantic-${key}.json`), JSON.stringify(decision)); },
+        });
+      const documentModel = buildDocumentModel(inputData.sourceMap, draft);
+      const stageS3 = {
+        stage: "S3", stageName: "Document tree and relationships",
+        directoryCount: documentModel.directory.length, tableCount: documentModel.tables.length,
+        relationshipCount: draft.relationships.length, provisionCount: draft.provisions.length,
+        definitionScopeCount: documentModel.definitionScopes.length,
+        footnoteCount: documentModel.footnotes.length, reviewStatus: documentModel.reviewStatus,
+        directory: documentModel.directory,
+      };
+      await Promise.all([
+        writeFile(path.join(inputData.outputDir, "reconstruction.json"), `${JSON.stringify(draft, null, 2)}\n`),
+        writeFile(path.join(inputData.outputDir, "semantic-relationships.json"), `${JSON.stringify(report, null, 2)}\n`),
+        writeFile(path.join(inputData.outputDir, "document-model.json"), `${JSON.stringify(documentModel, null, 2)}\n`),
+        writeFile(path.join(inputData.outputDir, "stage-s3.json"), `${JSON.stringify(stageS3, null, 2)}\n`),
+      ]);
+      return { ...inputData, reconstruction: draft, documentModel, semanticReport: report };
+    }),
+  });
+
   const validateReconstructionStructure = createStep({
     id: "validate-reconstruction-structure-v1",
     inputSchema: z.any(),
@@ -515,6 +564,14 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
 
       // Immediately save validation.json
       await writeFile(path.join(inputData.outputDir, "validation.json"), `${JSON.stringify(validation, null, 2)}\n`);
+      await writeFile(path.join(inputData.outputDir, "quality-report.json"), `${JSON.stringify({
+        execution: "completed", structure: validation.status,
+        semantic: inputData.semanticReport ? {
+          analyzed: inputData.semanticReport.analyzedRelationIds.length,
+          notAnalyzed: inputData.semanticReport.notAnalyzedRelationIds.length,
+          issues: inputData.semanticReport.issues.length,
+        } : { status: "not_run" }, issues: validation.issues,
+      }, null, 2)}\n`);
       process.stdout.write(`      ✓ Saved validation.json to ${inputData.outputDir}\n`);
 
       return {
@@ -537,9 +594,7 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
       const originalPdfPath = path.join(outputDir, "original.pdf");
       const doclingPath = path.join(outputDir, "docling.json");
       const sourceMapPath = path.join(outputDir, "source-map.json");
-      const chunkPlanPath = path.join(outputDir, "chunk-plan.json");
       const structureResponsePath = path.join(outputDir, "structure-response.json");
-      const structureAttemptsPath = path.join(outputDir, "structure-attempts.json");
       const structureCandidatePath = path.join(outputDir, "structure-candidate.json");
       const referencesPath = path.join(outputDir, "references.json");
       const reconstructionPath = path.join(outputDir, "reconstruction.json");
@@ -564,7 +619,9 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         datasetId: inputData.datasetId,
         structureConfiguration: inputData.structureConfiguration,
         outputDir,
-        status: "completed",
+        status: inputData.validation.status === "candidate_ready" &&
+          (!inputData.semanticReport || !inputData.semanticReport.notAnalyzedRelationIds.length &&
+            !inputData.semanticReport.issues.length) ? "completed" : "partial",
         currentStage: "S3",
         stages: {
           S1: "completed",
@@ -574,13 +631,19 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         stageArtifacts: {
           S1: ["original.pdf", "stage-s1.json"],
           S2: ["docling.json", "source-map.json", "stage-s2.json"],
-          S3: ["chunk-plan.json", "structure-attempts.json", "structure-response.json", "structure-candidate.json", "references.json", "reconstruction.json", "document-model.json", "stage-s3.json", "validation.json"],
+          S3: ["structure-response.json", "structure-candidate.json", "coverage-report.json", "references.json", "reconstruction.json", "document-model.json", "stage-s3.json", "validation.json", "quality-report.json",
+            ...(inputData.semanticReport ? ["semantic-relationships.json"] : [])],
         },
         provisionCount: inputData.reconstruction.provisions.length,
         relationshipCount: inputData.reconstruction.relationships.length,
         tableCount: inputData.documentModel.tables.length,
         validationStatus: inputData.validation.status,
         validationIssueCount: inputData.validation.issues.length,
+        semanticStatus: inputData.semanticReport ?
+          inputData.semanticReport.notAnalyzedRelationIds.length || inputData.semanticReport.issues.length
+            ? "partial" as const : "complete" as const : "not_run" as const,
+        semanticModel: inputData.semanticReport?.model ?? null,
+        semanticMode: inputData.semanticMode,
         durationMs,
         createdAt: new Date().toISOString(),
       };
@@ -608,29 +671,33 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
           { stage: "S2", task: "text_extraction", provider: "docling", model: "docling.rs-1.41.0", reasoning_setting: null, prompt_version: null },
           { stage: "S3", task: "structure_extraction", provider: inputData.structureConfiguration.provider,
             model: inputData.structureConfiguration.model,
-            reasoning_setting: inputData.provider === "llm" ? process.env.KB_STRUCTURE_REASONING_EFFORT ?? "low" : null,
+            reasoning_setting: process.env.KB_STRUCTURE_REASONING_EFFORT ?? "low",
             prompt_version: inputData.structureConfiguration.promptVersion,
             processing_strategy: inputData.structureConfiguration.processingStrategy,
             configuration_hash: inputData.structureConfiguration.configurationHash },
+          ...(inputData.semanticReport ? [{ stage: "S3", task: "semantic_relationships",
+            provider: "llm", model: inputData.semanticReport.model,
+            reasoning_setting: null, prompt_version: inputData.semanticReport.promptVersion,
+            ontology_version: inputData.semanticReport.ontologyVersion }] : []),
         ],
         artifacts: {
           page_inventory: { pages: inputData.sourceMap.pages },
           unicode_source_output: { spans: unicodeSpans },
           docling: inputData.doclingDocument,
           source_map: inputData.sourceMap,
-          chunk_plan: inputData.chunkPlan,
+          structure_response: inputData.structureResponse,
           structure_candidate: inputData.candidate,
           references: inputData.references,
           reconstruction: inputData.reconstruction,
           document_model: inputData.documentModel,
           validation: inputData.validation,
+          semantic_relationships: inputData.semanticReport ?? null,
         },
         metrics: {
           duration_ms: durationMs,
           input_tokens: inputData.structureUsage?.inputTokens ?? null,
           output_tokens: inputData.structureUsage?.outputTokens ?? null,
           total_tokens: inputData.structureUsage?.totalTokens ?? null,
-          usage_accounting: inputData.structureUsageAccounting,
           estimated_cost_usd: null,
         },
         results: [],
@@ -640,10 +707,7 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         writeFile(originalPdfPath, pdfBytes),
         writeFile(doclingPath, `${JSON.stringify(inputData.doclingDocument, null, 2)}\n`),
         writeFile(sourceMapPath, `${JSON.stringify(inputData.sourceMap, null, 2)}\n`),
-        writeFile(chunkPlanPath, `${JSON.stringify(inputData.chunkPlan, null, 2)}\n`),
         writeFile(structureResponsePath, `${JSON.stringify(inputData.structureResponse, null, 2)}\n`),
-        writeFile(structureAttemptsPath, `${JSON.stringify(
-          (inputData.structureResponse as { attempts?: unknown[] } | null)?.attempts ?? [], null, 2)}\n`),
         writeFile(structureCandidatePath, `${JSON.stringify(inputData.candidate, null, 2)}\n`),
         writeFile(referencesPath, `${JSON.stringify(inputData.references, null, 2)}\n`),
         writeFile(reconstructionPath, `${JSON.stringify(inputData.reconstruction, null, 2)}\n`),
@@ -663,6 +727,9 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
         provisionCount: inputData.reconstruction.provisions.length,
         relationshipCount: inputData.reconstruction.relationships.length,
         validationStatus: inputData.validation.status,
+        semanticStatus: inputData.semanticReport ?
+          inputData.semanticReport.notAnalyzedRelationIds.length || inputData.semanticReport.issues.length
+            ? "partial" as const : "complete" as const : "not_run" as const,
         validationIssueCount: inputData.validation.issues.length,
         manifestPath,
       };
@@ -680,6 +747,7 @@ export function createRunPdfWorkflow(resolveServices: () => RunPdfWorkflowServic
     .then(extractStructure)
     .then(detectStructureReferences)
     .then(reconstructStructure)
+    .then(enrichRelationships)
     .then(modelDocumentStructure)
     .then(validateReconstructionStructure)
     .then(saveRunOutput)

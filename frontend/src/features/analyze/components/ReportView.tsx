@@ -1,23 +1,50 @@
+import { RedlineActions } from "./RedlineActions";
+import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
 import React, { useRef, useEffect, useState, useMemo, memo, useSyncExternalStore } from "react";
 import {
-  ArrowLeft,
   Copy,
   Printer,
-  Send,
   Check,
-  BookOpen,
   ExternalLink,
+  FileText,
+  Folder,
+  Layers,
   Link2,
-  History,
   X,
 } from "lucide-react";
-import { Message } from "../types";
+import type { AnalysisDepth, AnalysisTraceStep, EvidenceCitation, Message, PendingUpload } from "../types";
+import type { SelectedDocument } from "../documentSelection";
 import { renderContentText, StreamingPlainText } from "../utils";
 import { ensureAnalyzeStyles } from "../ensureAnalyzeStyles";
 import { useReportScroll } from "../hooks/useReportScroll";
 import type { StreamingStore } from "../streamingStore";
 import type { AnalysisOpenQuestion } from "../api/analysisJobs";
 import QuestionLibraryModal from "./QuestionLibraryModal";
+import { AnalysisComposer } from "./AnalysisComposer";
+import { ThinkingSteps } from "./ThinkingSteps";
+import { LoraAvatar } from "../../../shared/components/LoraAvatar";
+import { useAppContext } from "../../../contexts/AppContext";
+import { fetchSectionCitation } from "../api/analyzeApi";
+import { CitationButtons, FindingActions } from "./ReviewEvidence";
+
+function hasWideTableInMessages(messages: Message[]): boolean {
+  return messages.some((m) => {
+    if (m.sender !== "gemini" || !m.text) return false;
+    if (/\|\s*Requirement\s*\|\s*Status\s*\|\s*Evidence\s*\|\s*Finding\s*\|\s*Action\s*\|/i.test(m.text)) {
+      return true;
+    }
+    return m.text.split("\n").some(
+      (line) => line.startsWith("|") && /\|\s*Requirement\s*\|/i.test(line) && /\|\s*Status\s*\|/i.test(line)
+    );
+  });
+}
+
+function resolveReportColumnMaxWidth(hasRefs: boolean, hasWideTable: boolean): string {
+  if (hasWideTable && hasRefs) return "100%";
+  if (hasWideTable) return "980px";
+  if (hasRefs) return "760px";
+  return "840px";
+}
 
 interface ReportViewProps {
   activeReportDocName: string;
@@ -34,9 +61,46 @@ interface ReportViewProps {
   isStreaming?: boolean;
   progressMessage?: string;
   streamingStore?: StreamingStore;
+  activeTraceSteps?: AnalysisTraceStep[];
+  turnStartedAt?: number | null;
+  /** Stops the running analysis (shown while it runs). */
+  onStop?: () => void;
   onSendFollowUp?: (text: string) => void;
   questionsLibrary?: string[];
   onOpenHistory?: () => void;
+  followUpDocuments?: SelectedDocument[];
+  onRemoveFollowUpDocument?: (doc: SelectedDocument) => void;
+  followUpPlaybookDocId?: string | null;
+  onToggleFollowUpPlaybook?: (doc: SelectedDocument) => void;
+  onAttachFiles?: () => void;
+  onOpenVault?: () => void;
+  onAddFromDrive?: () => void;
+  connectorApps?: import("./ComposerToolbarMenus").ComposerConnectorApp[];
+  /** Opens the Google Drive picker with a search filled in (from a "Pick from Google Drive" card). */
+  onPickFromDrive?: (query: string) => void;
+  driveStatus?: string;
+  driveConnected?: boolean;
+  driveAccount?: string | null;
+  onManageConnections?: () => void;
+  isUploading?: boolean;
+  pendingUploads?: PendingUpload[];
+  isDragging?: boolean;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDragLeave?: () => void;
+  onDrop?: (e: React.DragEvent) => void;
+  analysisDepth?: AnalysisDepth;
+  onSetAnalysisDepth?: (depth: AnalysisDepth) => void;
+  skillOptions?: { value: string; label: string }[];
+  skillId?: string;
+  draftSkillCount?: number;
+  onSetSkill?: (skillId: string) => void;
+  onOpenSkills?: () => void;
+  validationMessage?: string;
+  reviewSettings?: React.ReactNode;
+  reviewSettingsSaving?: boolean;
+  intake?: React.ReactNode;
+  sessionId?: string | null;
+  onOpenCitation?: (sessionId: string, citation: EvidenceCitation) => void;
 }
 
 /** Unique source entry for the references panel */
@@ -293,8 +357,6 @@ function AskQuestionCard({
   );
 }
 
-const LORA_MARK = "/images/logo/favicon.png";
-
 function StreamStatus({ message }: { message: string }) {
   return (
     <span className="analyze-status-shimmer" aria-live="polite">
@@ -303,34 +365,103 @@ function StreamStatus({ message }: { message: string }) {
   );
 }
 
-function LiveStreamHeader({
+function LiveThinkingPanel({
   store,
+  steps,
   progressMessage,
+  startedAt,
 }: {
   store: StreamingStore;
+  steps: AnalysisTraceStep[];
   progressMessage?: string;
+  startedAt?: number | null;
 }) {
   const text = useSyncExternalStore(store.subscribe, store.getText, store.getText);
-  if (!text) {
-    return <StreamStatus message={progressMessage || "Thinking…"} />;
-  }
   return (
-    <p className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-[#1a1a1a]">
-      Writing…
-    </p>
+    <ThinkingSteps
+      steps={steps}
+      isRunning
+      isStreamingText={Boolean(text)}
+      progressMessage={progressMessage}
+      startedAt={startedAt}
+    />
   );
 }
 
+const USER_URL_RE = /https?:\/\/[^\s<>"'\]…]+/gi;
+
+function splitUserUrlTrailing(raw: string): { url: string; trailing: string } {
+  let url = raw;
+  let trailing = "";
+  while (url.length > 0) {
+    const last = url[url.length - 1]!;
+    if (/[.,;:!?]/.test(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+function renderUserMessageWithLinks(text: string): React.ReactNode {
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(USER_URL_RE)) {
+    const start = match.index ?? 0;
+    if (start > cursor) {
+      nodes.push(text.slice(cursor, start));
+    }
+    const raw = match[0];
+    const { url, trailing } = splitUserUrlTrailing(raw);
+    if (url) {
+      nodes.push(
+        <a
+          key={`${start}-${url}`}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="analyze-user-link"
+        >
+          {url}
+        </a>
+      );
+    }
+    if (trailing) nodes.push(trailing);
+    cursor = start + raw.length;
+  }
+  if (cursor === 0) return text;
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+}
+
 interface ReportMessageListProps {
+  onPickFromDrive?: (query: string) => void;
+  driveBusy?: boolean;
   chatMessages: Message[];
   openQuestions: AnalysisOpenQuestion[];
   progressMessage?: string;
   askResolved: boolean;
   askDisabled: boolean;
   streamingStore?: StreamingStore;
+  activeTraceSteps: AnalysisTraceStep[];
+  turnStartedAt?: number | null;
   onAskSubmit?: (answers: Record<string, string>) => void;
   onCopy: () => void;
   onPrint: () => void;
+  onOpenCitation?: (sessionId: string, citation: EvidenceCitation) => void;
+  onNextStep?: (text: string) => void;
+  nextStepsDisabled?: boolean;
 }
 
 const ReportMessageList = memo(function ReportMessageList({
@@ -340,28 +471,21 @@ const ReportMessageList = memo(function ReportMessageList({
   askResolved,
   askDisabled,
   streamingStore,
+  activeTraceSteps,
+  turnStartedAt,
   onAskSubmit,
   onCopy,
   onPrint,
+  onOpenCitation,
+  onNextStep,
+  nextStepsDisabled,
+  onPickFromDrive,
+  driveBusy = false,
 }: ReportMessageListProps) {
   const primaryReport = chatMessages.find(
     (m) => m.sender === "gemini" && !m.loading && !m.streaming && Boolean(m.text)
   );
-  const hasRequirementsTable = chatMessages.some(
-    (m) =>
-      m.sender === "gemini" &&
-      /\|\s*Requirement\s*\|\s*Status\s*\|\s*Evidence\s*\|\s*Finding\s*\|\s*Action\s*\|/i.test(
-        m.text || ""
-      )
-  );
-  const hasComplianceTable = chatMessages.some(
-    (m) =>
-      m.sender === "gemini" &&
-      (m.text || "").split("\n").some((line) =>
-        line.startsWith("|") && /\|\s*Requirement\s*\|/i.test(line) && /\|\s*Status\s*\|/i.test(line)
-      )
-  );
-  const hasWideTable = hasRequirementsTable || hasComplianceTable;
+  const hasWideTable = hasWideTableInMessages(chatMessages);
   const hasRefs = useMemo(() => buildRefList(chatMessages).length > 0, [chatMessages]);
 
   return (
@@ -372,13 +496,7 @@ const ReportMessageList = memo(function ReportMessageList({
     >
       {chatMessages.length === 0 && openQuestions.length === 0 && (
         <div className="analyze-report-message flex items-center gap-2.5">
-          <img
-            src={LORA_MARK}
-            alt=""
-            width={32}
-            height={32}
-            className="h-8 w-8 shrink-0 rounded-[9px] object-cover"
-          />
+          <LoraAvatar isLoading size={28} />
           <StreamStatus message={progressMessage || "Thinking…"} />
         </div>
       )}
@@ -391,35 +509,84 @@ const ReportMessageList = memo(function ReportMessageList({
 
         if (isUser) {
           return (
-            <div key={idx} className="analyze-report-message no-print flex justify-end">
+            <div key={idx} className="analyze-report-message no-print flex flex-col items-end gap-1.5">
+              {message.attachments && message.attachments.length > 0 && (
+                <div className="flex max-w-[min(85%,38rem)] flex-wrap justify-end gap-1.5">
+                  {message.attachments.map((att, aIdx) =>
+                    att.kind === "skill" ? (
+                      <span
+                        key={`${att.kind}-${att.label}-${aIdx}`}
+                        title={att.label}
+                        className="inline-flex max-w-[240px] items-center gap-1.5 rounded-xl border border-[#C7D2FE] bg-[#EEF2FF] px-2.5 py-1.5 text-[12px] font-medium text-[#3730A3] shadow-[0_1px_2px_rgba(16,24,40,0.03)]"
+                      >
+                        <Layers className="h-3.5 w-3.5 shrink-0 text-[#4F5BD9]" strokeWidth={1.9} />
+                        <span className="truncate">{att.label}</span>
+                      </span>
+                    ) : (
+                      <span
+                        key={`${att.kind}-${att.label}-${aIdx}`}
+                        title={att.label}
+                        className="inline-flex max-w-[260px] items-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#1F2937] shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+                      >
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[#EEF2FF] text-[#4F5BD9]">
+                          {att.kind === "folder" ? (
+                            <Folder className="h-3 w-3" strokeWidth={2} />
+                          ) : (
+                            <FileText className="h-3 w-3" strokeWidth={2} />
+                          )}
+                        </span>
+                        <span className="truncate">{att.label}</span>
+                        {att.isPlaybook && (
+                          <span className="shrink-0 rounded-md bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#4F5BD9]">
+                            Playbook
+                          </span>
+                        )}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
               <div className="analyze-user-bubble max-w-[min(80%,36rem)] whitespace-pre-wrap px-4 py-2.5">
-                {message.text}
+                {renderUserMessageWithLinks(message.text)}
               </div>
             </div>
           );
         }
 
+        const hasTrace = Boolean(
+          (isStreamingMsg && streamingStore) ||
+          (message.traceSteps && message.traceSteps.length > 0) ||
+          message.traceSummary
+        );
+
         return (
           <div key={idx} className="analyze-report-message w-full">
-            <div className={`flex items-center gap-3 ${isStreamingMsg ? "" : "mb-3"}`}>
-              <img
-                src={LORA_MARK}
-                alt=""
-                width={32}
-                height={32}
-                className="h-8 w-8 shrink-0 rounded-[9px] object-cover"
-              />
-              {isStreamingMsg && streamingStore ? (
-                <LiveStreamHeader store={streamingStore} progressMessage={progressMessage} />
-              ) : (
-                <p className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-[#1a1a1a]">
-                  Control Centre
-                </p>
-              )}
+            <div className="mb-2 flex items-center gap-2">
+              <LoraAvatar isLoading={isStreamingMsg} size={24} className="-ml-[5px]" />
+              <p className="m-0 text-[13px] font-semibold leading-none tracking-[-0.01em] text-[#111827]">
+                LORA
+              </p>
             </div>
 
-            {(isStreamingMsg && streamingStore) || message.text ? (
-              <div className={hasWideTable ? "min-w-0" : "pl-[42px]"}>
+            {hasTrace || message.text ? (
+              <div className="min-w-0">
+                {!isStreamingMsg && (message.coverage?.standards?.length ?? 0) > 0 && onNextStep && <FindingActions onSend={onNextStep} disabled={nextStepsDisabled} />}
+                {isStreamingMsg && streamingStore ? (
+                  <LiveThinkingPanel
+                    store={streamingStore}
+                    steps={activeTraceSteps}
+                    progressMessage={progressMessage}
+                    startedAt={turnStartedAt}
+                  />
+                ) : (message.traceSteps?.length || message.traceSummary) ? (
+                  <ThinkingSteps
+                    steps={message.traceSteps ?? []}
+                    isRunning={false}
+                    durationMs={message.durationMs}
+                    summary={message.traceSummary}
+                  />
+                ) : null}
+
                 <div
                   className={`analyze-report-prose${
                     isStreamingMsg ? " is-streaming" : ""
@@ -428,11 +595,20 @@ const ReportMessageList = memo(function ReportMessageList({
                   {isStreamingMsg && streamingStore ? (
                     <StreamingPlainText store={streamingStore} />
                   ) : message.text ? (
-                    renderContentText(message.text)
+                    renderContentText(message.text, message.citations)
                   ) : null}
                 </div>
+                {!isStreamingMsg && message.sessionId && !!message.citations?.length && onOpenCitation ? (
+                  <CitationButtons citations={message.citations} onOpen={citation => onOpenCitation(message.sessionId!, citation)} />
+                ) : null}
+                {!isStreamingMsg && (message.redlines?.length || message.auditTrail) ? (
+                  <RedlineActions redlines={message.redlines ?? []} sessionId={message.sessionId} auditTrail={message.auditTrail} />
+                ) : null}
+                {!isStreamingMsg && message.drivePick && onPickFromDrive ? (
+                  <DrivePickCard query={message.drivePick.query} busy={driveBusy} onPick={onPickFromDrive} />
+                ) : null}
                 {isFirstAi && primaryReport && (
-                  <div className="no-print mt-3 flex items-center gap-0.5">
+                  <div className="no-print mt-3 -ml-2.5 flex items-center gap-0.5">
                     {[
                       { icon: Copy, label: "Copy", onClick: onCopy },
                       { icon: Printer, label: "Print", onClick: onPrint },
@@ -442,10 +618,10 @@ const ReportMessageList = memo(function ReportMessageList({
                         type="button"
                         onClick={onClick}
                         title={label}
-                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-none bg-transparent px-2.5 text-[11px] font-medium text-[#667085] transition-colors hover:bg-[#EEF2FF] hover:text-[#4F5BD9]"
+                        className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-none bg-transparent px-2.5 text-[11px] font-medium leading-none text-[#667085] transition-colors hover:bg-[#EEF2FF] hover:text-[#4F5BD9]"
                       >
-                        <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        <span className="hidden sm:inline">{label}</span>
+                        <Icon className="block h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span className="hidden leading-none sm:inline">{label}</span>
                       </button>
                     ))}
                   </div>
@@ -471,79 +647,6 @@ const ReportMessageList = memo(function ReportMessageList({
   );
 });
 
-interface ReportFollowUpComposerProps {
-  chatInput: string;
-  isStreaming: boolean;
-  openQuestions: AnalysisOpenQuestion[];
-  askResolved: boolean;
-  hasRequirementsTable: boolean;
-  hasMarkdownTable: boolean;
-  hasRefs: boolean;
-  onChatInputChange: (value: string) => void;
-  onSendMessage: (e: React.FormEvent) => void;
-  onOpenQuestions: () => void;
-}
-
-const ReportFollowUpComposer = memo(function ReportFollowUpComposer({
-  chatInput,
-  isStreaming,
-  openQuestions,
-  askResolved,
-  hasRequirementsTable,
-  hasMarkdownTable,
-  hasRefs,
-  onChatInputChange,
-  onSendMessage,
-  onOpenQuestions,
-}: ReportFollowUpComposerProps) {
-  const followUpBlocked = isStreaming || (openQuestions.length > 0 && !askResolved);
-
-  return (
-    <div className="analyze-composer-fade no-print shrink-0 px-6 pb-5 pt-8">
-      <form
-        onSubmit={onSendMessage}
-        className="analyze-report-composer mx-auto"
-        style={{
-          maxWidth: hasRequirementsTable ? 1360 : hasMarkdownTable ? 1100 : hasRefs ? 720 : 768,
-        }}
-      >
-        <button
-          type="button"
-          onClick={onOpenQuestions}
-          disabled={followUpBlocked}
-          className="analyze-icon-btn shrink-0"
-          aria-label="Browse questions"
-          title="Browse questions"
-        >
-          <BookOpen className="h-[15px] w-[15px]" strokeWidth={1.75} />
-        </button>
-        <input
-          type="text"
-          placeholder={
-            isStreaming
-              ? "Analysis is still writing…"
-              : openQuestions.length > 0 && !askResolved
-              ? "Answer the questions above to continue…"
-              : "Ask a follow-up…"
-          }
-          value={chatInput}
-          onChange={(e) => onChatInputChange(e.target.value)}
-          disabled={followUpBlocked}
-          className="min-w-0 flex-1 border-none bg-transparent px-2 py-1 text-[14px] text-[#1a1a1a] outline-none placeholder:text-[#98A2B3] disabled:opacity-50"
-        />
-        <button
-          type="submit"
-          disabled={followUpBlocked || !chatInput.trim()}
-          className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full border-none primary-gradient text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-          aria-label="Send follow-up"
-        >
-          <Send className="h-4 w-4" strokeWidth={1.75} />
-        </button>
-      </form>
-    </div>
-  );
-});
-
 export default function ReportView({
   activeReportDocName,
   chatMessages,
@@ -559,11 +662,59 @@ export default function ReportView({
   isStreaming = false,
   progressMessage,
   streamingStore,
+  activeTraceSteps = [],
+  onStop,
+  turnStartedAt = null,
   onSendFollowUp,
   questionsLibrary = [],
   onOpenHistory,
+  followUpDocuments = [],
+  onRemoveFollowUpDocument,
+  followUpPlaybookDocId = null,
+  onToggleFollowUpPlaybook,
+  onAttachFiles,
+  onOpenVault,
+  onAddFromDrive,
+  connectorApps,
+  onPickFromDrive,
+  driveStatus,
+  driveConnected,
+  driveAccount,
+  onManageConnections,
+  isUploading = false,
+  pendingUploads = [],
+  isDragging = false,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  analysisDepth = "lite",
+  onSetAnalysisDepth,
+  skillOptions = [],
+  skillId = "",
+  draftSkillCount = 0,
+  onSetSkill,
+  onOpenSkills,
+  validationMessage,
+  reviewSettings: _reviewSettings,
+  reviewSettingsSaving,
+  intake,
+  sessionId: propSessionId,
+  onOpenCitation,
 }: ReportViewProps) {
+  const { authToken } = useAppContext();
+  const effectiveSessionId =
+    propSessionId ??
+    [...chatMessages].reverse().find((m) => m.sessionId)?.sessionId ??
+    null;
+  const sessionIdRef = useRef<string | null>(effectiveSessionId);
+  sessionIdRef.current = effectiveSessionId;
+  const authTokenRef = useRef<string | null>(authToken);
+  authTokenRef.current = authToken;
+  const sectionCacheRef = useRef<Map<string, EvidenceCitation | null>>(new Map());
+  const lookupAbortRef = useRef<AbortController | null>(null);
+
   const reportBodyRef = useRef<HTMLDivElement>(null);
+  const popoverCloseTimerRef = useRef<number | null>(null);
   const [questionModalOpen, setQuestionModalOpen] = useState(false);
   const [mobileRefsOpen, setMobileRefsOpen] = useState(false);
   const [chatInput, setChatInput] = useState("");
@@ -571,9 +722,24 @@ export default function ReportView({
     docTitle: string;
     pointer: string;
     quote: string;
+    loading?: boolean;
     x: number;
     y: number;
+    citation?: EvidenceCitation;
+    sessionId?: string;
   } | null>(null);
+
+  const citationIndex = useMemo(() => {
+    const map = new Map<string, { citation: EvidenceCitation; sessionId?: string }>();
+    for (const msg of chatMessages) {
+      for (const c of msg.citations ?? []) {
+        map.set(c.id, { citation: c, sessionId: msg.sessionId });
+      }
+    }
+    return map;
+  }, [chatMessages]);
+  const citationIndexRef = useRef(citationIndex);
+  citationIndexRef.current = citationIndex;
 
   useEffect(() => {
     ensureAnalyzeStyles();
@@ -581,10 +747,35 @@ export default function ReportView({
 
   useReportScroll(reportBodyRef);
 
-  const handleSendFollowUp = (e: React.FormEvent) => {
-    e.preventDefault();
+  // Follow live streamed tokens gently while staying responsive if the user scrolls up to read.
+  useEffect(() => {
+    if (!isStreaming || !streamingStore) return;
+    let rafId: number | null = null;
+    const scrollIfNearBottom = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const el = reportBodyRef.current;
+        if (!el) return;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distFromBottom < 140) {
+          el.scrollTop = el.scrollHeight;
+        }
+      });
+    };
+    scrollIfNearBottom();
+    const unsubscribe = streamingStore.subscribe(scrollIfNearBottom);
+    return () => {
+      unsubscribe();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [isStreaming, streamingStore]);
+
+  const followUpBlocked = isStreaming || reviewSettingsSaving || (openQuestions.length > 0 && !askResolved);
+
+  const handleSendFollowUp = () => {
     const text = chatInput.trim();
-    if (!text || !onSendFollowUp) return;
+    if (!text || !onSendFollowUp || followUpBlocked) return;
     setChatInput("");
     onSendFollowUp(text);
   };
@@ -634,116 +825,260 @@ export default function ReportView({
     container.addEventListener("click", handleToggleClick);
     container.addEventListener("keydown", handleToggleKeyDown);
 
-    function handleCitationHover(e: MouseEvent) {
-      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge");
-      if (!target) return;
+    function cancelPopoverClose() {
+      if (popoverCloseTimerRef.current !== null) {
+        window.clearTimeout(popoverCloseTimerRef.current);
+        popoverCloseTimerRef.current = null;
+      }
+    }
+
+    function schedulePopoverClose() {
+      cancelPopoverClose();
+      popoverCloseTimerRef.current = window.setTimeout(() => {
+        setActivePopover(null);
+      }, 180);
+    }
+
+    function openCitationFromElement(target: HTMLElement) {
+      cancelPopoverClose();
+      lookupAbortRef.current?.abort();
+      lookupAbortRef.current = null;
 
       const doc = target.getAttribute("data-doc") || "Document";
-      const pointer = target.getAttribute("data-pointer") || "Clause";
+      const label = target.getAttribute("data-label") || "";
+      const pointer = target.getAttribute("data-pointer") || label || "Clause";
       const quote = target.getAttribute("data-quote") || "";
+      const citationId = target.getAttribute("data-citation-id") || "";
+      const isInline = target.classList.contains("md-inline-citation");
 
-      if (!quote) return;
+      if (!quote && !isInline) return;
 
+      const linked = citationId ? citationIndexRef.current.get(citationId) : undefined;
       const rect = target.getBoundingClientRect();
-      const popoverWidth = Math.min(420, window.innerWidth - 32);
-      const popoverHeight = 320;
+      const popoverWidth = Math.min(390, window.innerWidth - 32);
+      const popoverHeight = 250;
       const x = Math.min(rect.left, window.innerWidth - popoverWidth - 16);
-      const y = Math.min(rect.bottom + 8, window.innerHeight - popoverHeight - 16);
+      const fitsBelow = rect.bottom + 8 + popoverHeight < window.innerHeight - 12;
+      const y = fitsBelow
+        ? rect.bottom + 8
+        : Math.max(16, rect.top - popoverHeight - 8);
+      const pos = { x: Math.max(16, x), y: Math.max(16, y) };
+
+      if (quote) {
+        setActivePopover({
+          docTitle: doc,
+          pointer,
+          quote,
+          ...pos,
+          citation: linked?.citation,
+          sessionId: linked?.sessionId ?? sessionIdRef.current ?? undefined,
+        });
+        return;
+      }
+
+      // On-demand section lookup from the session's uploaded documents so every citation shows real clause text.
+      const sid = sessionIdRef.current;
+      const token = authTokenRef.current;
+      const refKey = label || pointer;
+      if (!sid || !token || !refKey) return;
+
+      const cacheKey = `${sid}:${refKey.toLowerCase()}`;
+      if (sectionCacheRef.current.has(cacheKey)) {
+        const cached = sectionCacheRef.current.get(cacheKey);
+        if (!cached) {
+          setActivePopover({
+            docTitle: refKey,
+            pointer: "Not found in uploaded files",
+            quote: "",
+            ...pos,
+          });
+          return;
+        }
+        setActivePopover({
+          docTitle: cached.docName,
+          pointer: cached.where,
+          quote: cached.text,
+          ...pos,
+          citation: cached,
+          sessionId: sid,
+        });
+        return;
+      }
 
       setActivePopover({
         docTitle: doc,
-        pointer,
-        quote,
-        x: Math.max(16, x),
-        y: Math.max(16, y),
+        pointer: refKey,
+        quote: "",
+        loading: true,
+        ...pos,
       });
+
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      void fetchSectionCitation(token, sid, refKey, controller.signal)
+        .then((found) => {
+          if (controller.signal.aborted) return;
+          sectionCacheRef.current.set(cacheKey, found);
+          if (!found) {
+            setActivePopover((prev) =>
+              prev && prev.pointer === refKey
+                ? { ...prev, loading: false, docTitle: refKey, pointer: "Not found in uploaded files", quote: "" }
+                : prev
+            );
+            return;
+          }
+          setActivePopover((prev) =>
+            prev && prev.pointer === refKey
+              ? {
+                  ...prev,
+                  loading: false,
+                  docTitle: found.docName,
+                  pointer: found.where,
+                  quote: found.text,
+                  citation: found,
+                  sessionId: sid,
+                }
+              : prev
+          );
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setActivePopover((prev) => (prev && prev.pointer === refKey ? { ...prev, loading: false } : prev));
+        });
     }
 
-    container.addEventListener("mouseover", handleCitationHover);
-    container.addEventListener("click", handleCitationHover);
+    function handleCitationPointer(e: MouseEvent) {
+      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation, .md-citation-card");
+      if (!target) return;
+      // Clicking a bottom citation card opens SourcePane directly via its own onClick; hover shows the preview card.
+      if (e.type === "click" && target.classList.contains("md-citation-card")) {
+        setActivePopover(null);
+        return;
+      }
+      openCitationFromElement(target);
+    }
+
+    function handleCitationMouseOut(e: MouseEvent) {
+      const leaving = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation, .md-citation-card");
+      if (!leaving) return;
+      const next = e.relatedTarget as HTMLElement | null;
+      if (next?.closest(".analyze-citation-popover, .md-citation-badge, .md-inline-citation, .md-citation-card")) return;
+      schedulePopoverClose();
+    }
+
+    function handleCitationKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const target = (e.target as HTMLElement).closest<HTMLElement>(".md-citation-badge, .md-inline-citation");
+      if (!target) return;
+      e.preventDefault();
+      openCitationFromElement(target);
+    }
+
+    container.addEventListener("mouseover", handleCitationPointer);
+    container.addEventListener("mouseout", handleCitationMouseOut);
+    container.addEventListener("click", handleCitationPointer);
+    container.addEventListener("keydown", handleCitationKeyDown);
 
     return () => {
+      cancelPopoverClose();
       container.removeEventListener("click", handleToggleClick);
       container.removeEventListener("keydown", handleToggleKeyDown);
-      container.removeEventListener("mouseover", handleCitationHover);
-      container.removeEventListener("click", handleCitationHover);
+      container.removeEventListener("mouseover", handleCitationPointer);
+      container.removeEventListener("mouseout", handleCitationMouseOut);
+      container.removeEventListener("click", handleCitationPointer);
+      container.removeEventListener("keydown", handleCitationKeyDown);
     };
   }, []);
 
   const allRefs = useMemo(() => buildRefList(chatMessages), [chatMessages]);
   const hasRefs = allRefs.length > 0;
-  const hasMarkdownTable = useMemo(
-    () => chatMessages.some((m) => m.sender === "gemini" && /\|.+\|/.test(m.text || "")),
-    [chatMessages]
-  );
-  const hasRequirementsTable = useMemo(
-    () =>
-      chatMessages.some(
-        (m) =>
-          m.sender === "gemini" &&
-          (/\|\s*Requirement\s*\|\s*Status\s*\|\s*Evidence\s*\|\s*Finding\s*\|\s*Action\s*\|/i.test(
-            m.text || ""
-          ) ||
-            (m.text || "").split("\n").some((line) =>
-              line.startsWith("|") && /\|\s*Requirement\s*\|/i.test(line) && /\|\s*Status\s*\|/i.test(line)
-            ))
-      ),
-    [chatMessages]
-  );
+  const hasWideTable = useMemo(() => hasWideTableInMessages(chatMessages), [chatMessages]);
+  const columnMaxWidth = resolveReportColumnMaxWidth(hasRefs, hasWideTable);
 
   return (
     <>
-      <div className="dpa-results-bg flex min-h-0 flex-1 flex-col overflow-hidden font-sans">
-        {/* Header */}
-        <header className="no-print flex shrink-0 items-center justify-center px-6 pt-4 pb-2">
-          <div className="analyze-chat-session flex h-11 w-full max-w-[768px] items-center justify-between gap-3 pl-3 pr-2">
-            <button
-              type="button"
-              onClick={onBack}
-              className="flex min-w-0 cursor-pointer items-center gap-2.5 border-none bg-transparent p-0 text-left"
-            >
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#EEF2FF] text-[#4F5BD9]">
-                <ArrowLeft className="h-4 w-4" strokeWidth={1.75} />
-              </span>
-              <div className="min-w-0">
-                <p className="m-0 truncate text-[13px] font-semibold tracking-[-0.02em] text-[#1a1a1a]">
-                  {activeReportDocName}
-                </p>
-              </div>
-            </button>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {hasRefs && (
-                <button
-                  type="button"
-                  onClick={() => setMobileRefsOpen(true)}
-                  className="lg:hidden no-print inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-semibold bg-[#EEF2FF] text-[#4F5BD9] hover:bg-[#e0e7ff] transition-colors"
-                >
-                  <Link2 className="h-3.5 w-3.5" />
-                  <span>Refs ({allRefs.length})</span>
-                </button>
-              )}
-
-              {onOpenHistory && (
-                <button
-                  type="button"
-                  onClick={onOpenHistory}
-                  className="no-print analyze-history-btn"
-                  aria-label="Analysis history"
-                >
-                  <History className="h-[13px] w-[13px]" strokeWidth={1.75} />
-                  <span>History</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </header>
-
-        {/* Body: main content + optional RHS references panel */}
+      <div className="analyze-report-surface flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Body: main column (header + messages + composer share one aligned width) + optional RHS references panel */}
         <div className="min-h-0 flex-1 flex min-w-0">
-          {/* Main scrollable report area */}
-          <div className="min-h-0 flex-1 flex flex-col min-w-0">
+          {/* Main left column */}
+          <div
+            className="min-h-0 flex-1 flex flex-col min-w-0"
+            style={{ ["--analyze-col-max-width" as string]: columnMaxWidth }}
+          >
+            {/* Header */}
+            <header className="no-print flex shrink-0 items-center justify-center border-b border-[#EAECF0]/80 bg-white/85 px-6 py-2.5 backdrop-blur-md">
+              <div
+                className="analyze-chat-session flex h-9 w-full items-center justify-between gap-3"
+                style={{ maxWidth: columnMaxWidth }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-transparent bg-transparent px-2 text-[12.5px] font-medium text-[#475467] transition-colors hover:border-[#EAECF0] hover:bg-[#F9FAFB] hover:text-[#101828]"
+                    aria-label="Back to Analyze"
+                    title="New analysis"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M9.75 3.5L5.25 8L9.75 12.5"
+                        stroke="currentColor"
+                        strokeWidth="1.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span className="hidden sm:inline">Back</span>
+                  </button>
+                  <span className="h-4 w-px shrink-0 bg-[#E4E7EC]" aria-hidden="true" />
+                  <p
+                    className="m-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] text-[#101828]"
+                    title={activeReportDocName}
+                  >
+                    {activeReportDocName}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {hasRefs && (
+                    <button
+                      type="button"
+                      onClick={() => setMobileRefsOpen(true)}
+                      className="lg:hidden no-print inline-flex items-center gap-1.5 rounded-lg bg-[#EEF2FF] px-2.5 py-1 text-[12px] font-semibold text-[#4F5BD9] transition-colors hover:bg-[#e0e7ff]"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      <span>Refs ({allRefs.length})</span>
+                    </button>
+                  )}
+
+                  {onOpenHistory && (
+                    <button
+                      type="button"
+                      onClick={onOpenHistory}
+                      className="no-print analyze-history-btn"
+                      aria-label="Analysis history"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                        <rect x="2.5" y="3" width="13" height="12" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+                        <path d="M5.75 6.75H12.25M5.75 9.5H10.25M5.75 12.25H8.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                      </svg>
+                      <span>History</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </header>
+
             <div ref={reportBodyRef} className="analyze-report-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-4 pt-6">
+              {intake && (
+                <div
+                  className="mx-auto mb-3 analyze-prose-container"
+                  data-has-refs={hasRefs ? "true" : "false"}
+                  data-has-wide-table={hasWideTable ? "true" : "false"}
+                >
+                  {intake}
+                </div>
+              )}
               <ReportMessageList
                 chatMessages={chatMessages}
                 openQuestions={openQuestions}
@@ -751,24 +1086,68 @@ export default function ReportView({
                 askResolved={askResolved}
                 askDisabled={askDisabled}
                 streamingStore={streamingStore}
+                activeTraceSteps={activeTraceSteps}
+                turnStartedAt={turnStartedAt}
                 onAskSubmit={onAskSubmit}
                 onCopy={onCopy}
                 onPrint={onPrint}
+                onOpenCitation={onOpenCitation}
+                onNextStep={onSendFollowUp}
+                nextStepsDisabled={followUpBlocked}
+                onPickFromDrive={onPickFromDrive}
+                driveBusy={!!driveStatus}
               />
             </div>
 
-            <ReportFollowUpComposer
-              chatInput={chatInput}
-              isStreaming={isStreaming}
-              openQuestions={openQuestions}
-              askResolved={askResolved}
-              hasRequirementsTable={hasRequirementsTable}
-              hasMarkdownTable={hasMarkdownTable}
-              hasRefs={hasRefs}
-              onChatInputChange={setChatInput}
-              onSendMessage={handleSendFollowUp}
-              onOpenQuestions={() => setQuestionModalOpen(true)}
-            />
+            <div className="analyze-composer-fade no-print shrink-0 px-6 pb-5 pt-6">
+              <AnalysisComposer
+                variant="followup"
+                maxWidth={columnMaxWidth}
+                value={chatInput}
+                onChange={setChatInput}
+                onAnalyze={handleSendFollowUp}
+                onAttachFiles={onAttachFiles ?? (() => {})}
+                onOpenVault={onOpenVault}
+                onAddFromDrive={onAddFromDrive}
+                connectorApps={connectorApps}
+                driveStatus={driveStatus}
+                driveConnected={driveConnected}
+                driveAccount={driveAccount}
+                onManageConnections={onManageConnections}
+                onOpenQuestions={() => setQuestionModalOpen(true)}
+                documents={followUpDocuments}
+                onRemoveDocument={onRemoveFollowUpDocument ?? (() => {})}
+                playbookDocId={followUpPlaybookDocId}
+                onTogglePlaybook={onToggleFollowUpPlaybook}
+                allowSinglePlaybookToggle
+                analysisDepth={analysisDepth}
+                showDepth
+                onSetAnalysisDepth={onSetAnalysisDepth ?? (() => {})}
+                skillOptions={skillOptions}
+                skillId={skillId}
+                draftSkillCount={draftSkillCount}
+                onSetSkill={onSetSkill}
+                onOpenSkills={onOpenSkills}
+                canAnalyze={Boolean(chatInput.trim()) && !followUpBlocked}
+                isAnalyzing={followUpBlocked}
+                onStop={isStreaming ? onStop : undefined}
+                isStopping={progressMessage === "Stopping…"}
+                isUploading={isUploading}
+                pendingUploads={pendingUploads}
+                isDragging={isDragging}
+                onDragOver={onDragOver}
+                onDragLeave={onDragLeave}
+                onDrop={onDrop}
+                validationMessage={validationMessage}
+                placeholder={
+                  isStreaming
+                    ? "Analysis is still writing…"
+                    : openQuestions.length > 0 && !askResolved
+                    ? "Answer the questions above to continue…"
+                    : "Ask a follow-up or attach another document…"
+                }
+              />
+            </div>
           </div>
 
           {/* RHS references panel — only shown when there are sources */}
@@ -837,38 +1216,78 @@ export default function ReportView({
         {/* Floating Citation Clause Popover Card */}
         {activePopover && (
           <div
-            className="analyze-citation-popover fixed z-50 rounded-xl border border-[#E4E4E7] bg-white p-4 shadow-2xl"
+            className="analyze-citation-popover fixed z-50 rounded-2xl border border-[#EAECF0] bg-white p-3.5 shadow-[0_16px_36px_-4px_rgba(16,24,40,0.18)]"
             style={{
               top: `${activePopover.y}px`,
               left: `${activePopover.x}px`,
-              width: "420px",
+              width: "390px",
               maxWidth: "calc(100vw - 32px)",
+            }}
+            onMouseEnter={() => {
+              if (popoverCloseTimerRef.current !== null) {
+                window.clearTimeout(popoverCloseTimerRef.current);
+                popoverCloseTimerRef.current = null;
+              }
             }}
             onMouseLeave={() => setActivePopover(null)}
           >
-            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#F4F4F5]">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="shrink-0 rounded bg-[#EEF2FF] px-1.5 py-0.5 text-[10px] font-bold text-[#4F5BD9]">
-                  PDF
+            <div className="flex items-center justify-between gap-2 border-b border-[#F2F4F7] pb-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#EEF2FF] text-[#4F5BD9]">
+                  <FileText className="h-3.5 w-3.5" strokeWidth={1.9} />
                 </span>
-                <span className="text-[12px] font-semibold text-[#18181B] truncate" title={activePopover.docTitle}>
-                  {activePopover.docTitle}
-                </span>
+                <div className="min-w-0">
+                  <p className="m-0 truncate text-[12px] font-semibold text-[#101828]" title={activePopover.docTitle}>
+                    {activePopover.docTitle}
+                  </p>
+                  <p className="m-0 truncate text-[11px] font-medium text-[#4F5BD9]">
+                    {activePopover.pointer}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setActivePopover(null)}
-                className="shrink-0 rounded-md p-1 text-[#A1A1AA] hover:bg-[#F4F4F5] hover:text-[#18181B] border-none bg-transparent cursor-pointer"
+                className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent text-[#98A2B3] transition-colors hover:bg-[#F2F4F7] hover:text-[#344054]"
+                aria-label="Close citation preview"
               >
-                ✕
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <p className="mt-2.5 mb-1 text-[11px] font-bold uppercase tracking-wider text-[#4F5BD9]">
-              {activePopover.pointer}
-            </p>
-            <div className="mt-1 max-h-[220px] overflow-y-auto pr-1 text-[12.5px] leading-relaxed text-[#3F3F46] whitespace-pre-wrap font-serif bg-[#FAFAFA] p-3 rounded-lg border border-[#F4F4F5]">
-              “{activePopover.quote}”
-            </div>
+
+            {activePopover.loading ? (
+              <div className="mt-2.5 space-y-2 rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-3">
+                <div className="h-3 w-11/12 rounded bg-[#EAECF0] animate-pulse" />
+                <div className="h-3 w-4/5 rounded bg-[#EAECF0] animate-pulse" />
+                <div className="h-3 w-2/3 rounded bg-[#EAECF0] animate-pulse" />
+              </div>
+            ) : activePopover.quote ? (
+              <div className="mt-2.5 max-h-[180px] overflow-y-auto rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-2.5 text-[12.5px] leading-relaxed text-[#344054] whitespace-pre-wrap [scrollbar-width:thin]">
+                “{activePopover.quote}”
+              </div>
+            ) : (
+              <p className="m-0 mt-2.5 rounded-xl border border-[#F2F4F7] bg-[#F9FAFB] px-3 py-2.5 text-[12px] text-[#667085]">
+                No matching clause found in the uploaded documents for this reference.
+              </p>
+            )}
+
+            {activePopover.citation && activePopover.sessionId && onOpenCitation && (
+              <div className="mt-2.5 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const c = activePopover.citation!;
+                    const sid = activePopover.sessionId!;
+                    setActivePopover(null);
+                    onOpenCitation(sid, c);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border-none bg-[#EEF2FF] px-2.5 py-1 text-[11.5px] font-semibold text-[#4F5BD9] transition-colors hover:bg-[#E0E7FF]"
+                >
+                  <span>Open in document</span>
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -881,5 +1300,24 @@ export default function ReportView({
         )}
       </div>
     </>
+  );
+}
+
+/** Shown when the agent could not find a file the user named: opens the Google Drive picker with that search. */
+function DrivePickCard({ query, busy, onPick }: { query: string; busy: boolean; onPick: (query: string) => void }) {
+  return (
+    <div className="no-print mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-[#E4E7EC] bg-[#F8FAFC] px-3.5 py-3">
+      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-[#EAECF0] bg-white">
+        <GoogleDriveIcon size={16} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="m-0 text-[12.5px] font-semibold text-[#101828]">Can't see “{query}” yet</p>
+        <p className="m-0 mt-0.5 text-[11.5px] text-[#667085]">Pick it once in Google Drive, then send your request again.</p>
+      </div>
+      <button type="button" disabled={busy} onClick={() => onPick(query)}
+        className="analyze-popover-connect-pill disabled:opacity-60">
+        Pick from Google Drive
+      </button>
+    </div>
   );
 }

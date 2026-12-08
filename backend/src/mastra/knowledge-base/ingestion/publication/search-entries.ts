@@ -1,5 +1,5 @@
 import { hashRevision, hashText, KB_SCHEMA_VERSION } from "../schemas/common.js";
-import { SearchEntrySchema, type SearchEntry } from "../schemas/publication.js";
+import { SearchEntrySchema, type SearchEntry, type SearchEntryMetadata } from "../schemas/publication.js";
 
 export interface SearchRecord {
   kind: "provision" | "requirement" | "profile";
@@ -9,6 +9,10 @@ export interface SearchRecord {
   citation: string;
   text: string;
   proofElementId?: string;
+  /** Index-only lead text (breadcrumb, parent lead-in); repeated on every chunk. Defaults to the citation. */
+  header?: string;
+  /** Filter fields and context pack stored beside each of the record's entries. */
+  metadata?: SearchEntryMetadata;
 }
 export interface SearchTextDraft {
   id: string;
@@ -22,6 +26,9 @@ export interface SearchTextDraft {
   textHash: string;
   sourceStart: number;
   sourceEnd: number;
+  chunkIndex: number;
+  chunkCount: number;
+  metadata?: SearchEntryMetadata;
 }
 export interface EmbeddingBatchProvider {
   model: string;
@@ -30,6 +37,26 @@ export interface EmbeddingBatchProvider {
   documentTask: string;
   queryTask: string;
   embed(texts: string[], task: string): Promise<number[][]>;
+}
+
+/**
+ * Where to end a chunk: the last line break, list item or sentence end in the back half of the window, so a
+ * clause is not cut mid-sentence; a hard cut only when the window has none.
+ */
+function chunkEnd(text: string, start: number, capacity: number): number {
+  const hard = Math.min(text.length, start + capacity);
+  if (hard === text.length) return hard;
+  const window = text.slice(start, hard);
+  const floor = Math.floor(window.length / 2);
+  let best = -1;
+  for (const pattern of [/\n(?=\s*\S)/gu, /[.;:](?=\s+(?:\(|[A-Z0-9]))/gu]) {
+    for (const match of window.matchAll(pattern)) {
+      const at = match.index! + 1;
+      if (at >= floor && at > best) best = at;
+    }
+    if (best > 0) break;
+  }
+  return best > 0 ? start + best : hard;
 }
 
 /** Covers every character of a long record; a chunk still points to the whole record revision. */
@@ -48,11 +75,12 @@ export function buildSearchTextDrafts(indexVersion: string, records: SearchRecor
     if (purpose === "evidence_query" && !record.proofElementId) {
       throw new Error("Evidence queries need a proof element");
     }
-    const prefix = `${record.citation.trim()}\n`;
+    const prefix = `${(record.header ?? record.citation).trim()}\n`;
     const capacity = maxCharacters - prefix.length;
     if (capacity < 1) throw new Error("Citation exceeds search entry limit");
+    const first = drafts.length;
     for (let start = 0; start < record.text.length;) {
-      let end = Math.min(record.text.length, start + capacity);
+      let end = chunkEnd(record.text, start, capacity);
       if (end < record.text.length && /[\uD800-\uDBFF]/.test(record.text[end - 1]!) &&
           /[\uDC00-\uDFFF]/.test(record.text[end]!)) end--;
       if (end <= start) throw new Error("Search chunk cannot hold a Unicode code point");
@@ -62,9 +90,11 @@ export function buildSearchTextDrafts(indexVersion: string, records: SearchRecor
         indexVersion, sourceVersionId: record.sourceVersionId, recordKind: record.kind,
         record: { id: record.id, revision: record.revision }, purpose,
         proofElementId: record.proofElementId ?? null, text, textHash: hashText(text),
-        sourceStart: start, sourceEnd: end });
+        sourceStart: start, sourceEnd: end, chunkIndex: drafts.length - first, chunkCount: 0,
+        ...(record.metadata ? { metadata: record.metadata } : {}) });
       start = end;
     }
+    for (let index = first; index < drafts.length; index++) drafts[index]!.chunkCount = drafts.length - first;
   }
   return drafts;
 }
@@ -90,7 +120,9 @@ export async function embedSearchDrafts(drafts: SearchTextDraft[], provider: Emb
         embedding: { model: provider.model, dimensions: provider.dimensions,
           configurationVersion: provider.configurationVersion,
           documentTask: provider.documentTask, queryTask: provider.queryTask,
-          vector: vectors[index] } }));
+          vector: vectors[index] },
+        chunk: { index: draft.chunkIndex, count: draft.chunkCount },
+        ...(draft.metadata ? { metadata: draft.metadata } : {}) }));
     }
   }
   return entries;

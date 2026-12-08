@@ -5,7 +5,7 @@ import {
   LayoutDashboard, Scale, ScanSearch, PenTool,
   MessageSquare, Handshake, GitCompare, Archive,
   ShieldCheck, Cookie, FileCheck, Building2,
-  ShieldAlert, Brain, Layers, Shield,
+  ShieldAlert, Brain, Layers, Shield, Library,
 } from "lucide-react";
 import type { ElementType } from "react";
 
@@ -67,6 +67,7 @@ export function buildNav(isAdmin: boolean): NavEntry[] {
         { id: "legal-negotiate", label: "Negotiate",  icon: Handshake,     path: "/negotiate"   },
         { id: "legal-compare",   label: "Compare",    icon: GitCompare,    path: "/compare"     },
         { id: "legal-vault",     label: "Vault",      icon: Archive,       path: "/vault"       },
+        { id: "legal-skills",    label: "Skills",     icon: Layers,        path: "/skills"      },
       ],
     },
     {
@@ -105,6 +106,7 @@ export function buildNav(isAdmin: boolean): NavEntry[] {
       icon: Shield,
       children: [
         { id: "admin-panel", label: "Admin Panel", icon: Shield, path: "/admin" },
+        { id: "admin-kb-ingestion", label: "Knowledge ingestion", icon: Library, path: "/knowledge-base" },
       ],
     });
   }

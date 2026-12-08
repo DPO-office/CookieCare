@@ -7,6 +7,21 @@ export const ReviewDecisionSchema = z.strictObject({
   decision: z.enum(["approve", "reject", "request_changes"]), reason: IdSchema, reviewedAt: TimestampSchema,
 });
 
+/** Filters a query narrows on before searching, and the stored context pack. Derived, never model output. */
+export const SearchEntryMetadataSchema = z.strictObject({
+  sourceId: IdSchema, instrumentId: IdSchema, jurisdiction: z.string().nullable(), language: z.string().nullable(),
+  visibility: z.enum(["private", "workspace", "curated_shared"]), workspaceId: z.string().nullable(),
+  ownerUserId: z.string().nullable(), provisionKind: z.string(), isOperative: z.boolean(),
+  citationLabel: z.string(), citationPath: z.array(z.string()), citationAliases: z.array(z.string()),
+  tags: z.array(z.string()), effectiveFrom: z.string().nullable(), effectiveUntil: z.string().nullable(),
+  dependencyProvisionIds: z.array(IdSchema),
+  dependencyReasons: z.array(z.strictObject({ provisionId: IdSchema,
+    reason: z.enum(["parent", "definition", "exception", "penalty", "reference"]),
+    hop: z.number().int().nonnegative(), viaRelationId: z.string().nullable() })),
+  externalDependencies: z.array(z.strictObject({ exactMention: z.string(), instrumentHint: z.string().nullable(),
+    provisionHint: z.string().nullable(), relationId: IdSchema })),
+});
+
 export const SearchEntrySchema = z.strictObject({
   schemaVersion: z.literal(KB_SCHEMA_VERSION), id: IdSchema, indexVersion: IdSchema, sourceVersionId: IdSchema,
   recordKind: z.enum(["provision", "requirement", "profile"]), record: RevisionRefSchema,
@@ -16,6 +31,8 @@ export const SearchEntrySchema = z.strictObject({
     model: IdSchema, dimensions: z.number().int().positive(), configurationVersion: IdSchema,
     documentTask: IdSchema, queryTask: IdSchema, vector: z.array(z.number().finite()).min(1),
   }),
+  chunk: z.strictObject({ index: z.number().int().nonnegative(), count: z.number().int().positive() }).optional(),
+  metadata: SearchEntryMetadataSchema.optional(),
 }).superRefine((entry, ctx) => {
   if (entry.textHash !== hashText(entry.text)) ctx.addIssue({ code: "custom", message: "Search text hash mismatch" });
   if (entry.embedding.vector.length !== entry.embedding.dimensions) ctx.addIssue({ code: "custom", message: "Vector dimension mismatch" });
@@ -41,5 +58,6 @@ export const IngestionStateSchema = z.strictObject({
 
 export type ReviewDecision = z.infer<typeof ReviewDecisionSchema>;
 export type SearchEntry = z.infer<typeof SearchEntrySchema>;
+export type SearchEntryMetadata = z.infer<typeof SearchEntryMetadataSchema>;
 export type PublicationManifest = z.infer<typeof PublicationManifestSchema>;
 export type IngestionState = z.infer<typeof IngestionStateSchema>;

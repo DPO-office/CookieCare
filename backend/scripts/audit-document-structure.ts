@@ -5,7 +5,7 @@ import {
   benchmarkDocumentGraph,
   buildDocumentGraph,
   type GoldDocumentGraph,
-} from "../src/modules/analysis/capabilities/ingest/document-structure/index.js";
+} from "../src/modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".pdf": "application/pdf",

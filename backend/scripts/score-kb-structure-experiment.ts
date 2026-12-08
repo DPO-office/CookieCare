@@ -6,19 +6,21 @@ import { config } from "dotenv";
 import { evaluateReviewDataset, expectedForJudge } from "../src/mastra/knowledge-base/ingestion/evaluation/review-dataset.js";
 import { DigitalOceanEvaluationJudge } from "../src/mastra/knowledge-base/ingestion/evaluation/digitalocean-judge.js";
 import { FocusedGraphJudge, focusGraphJudgeInput } from "../src/mastra/knowledge-base/ingestion/evaluation/focused-graph-judge.js";
+import { hashRevision } from "../src/mastra/knowledge-base/ingestion/schemas/common.js";
 
 config({ path: "backend/.env", quiet: true });
 config({ path: ".env", quiet: true });
 config({ path: "../.env", quiet: true });
 const { values } = parseArgs({ options: { run: { type: "string" }, source: { type: "string" },
-  fixture: { type: "string" }, "judge-model": { type: "string" },
-  "prepare-only": { type: "boolean" }, "case": { type: "string" },
+  fixture: { type: "string" }, "judge-model": { type: "string" }, "fast-judge-model": { type: "string" },
+  "prepare-only": { type: "boolean" }, "free-only": { type: "boolean" }, "case": { type: "string" },
   stage: { type: "string" } }, strict: true });
 if (!values.run || !values.source || !values.fixture) throw new Error("--run --source --fixture are required");
 const read = async (base: string, file: string) => JSON.parse(await readFile(path.join(base, file), "utf8"));
 const dataset = await read(values.fixture, "dataset.json"), pack = await read(values.fixture, "source-passages.json");
 const template = await read(values.fixture, "run-results.template.json");
 const draft = await read(values.run, "reconstruction.json"), model = await read(values.run, "document-model.json");
+const sourceMap = await read(values.source, "source-map.json");
 const experiment = existsSync(path.join(values.run, "experiment.json"))
   ? await read(values.run, "experiment.json") as Record<string, any>
   : null;
@@ -38,6 +40,13 @@ if (!selectedCases.length) throw new Error(`No test case matches ${values.case ?
 const artifacts: Record<string, unknown> = {};
 const results = [];
 for (const row of selectedCases) {
+  const stageAvailable = row.stage === "S1" || row.stage === "S2" || row.stage === "S3";
+  if (!stageAvailable) {
+    results.push({ case_id: row.id, status: "not_run", observed: null,
+      evidence_refs: [], failed_expected_fields: [], forbidden_claims_found: [],
+      reviewer_notes: `The saved ingestion run has no ${row.stage} output.` });
+    continue;
+  }
   const pages = new Set(row.physical_pages ?? []);
   const pageSpans = draft.provisions.flatMap((p: any) => p.sourceSpans.filter((s: any) =>
     pages.has(s.physicalPage)));
@@ -47,7 +56,7 @@ for (const row of selectedCases) {
   // The rubric selects an evaluation scope only; it never goes to the extractor.
   // Keep source text, IDs and explicit pending states. No expected fact is inserted.
   const seeds = draft.provisions.filter((p: any) =>
-    (p.sourceSpans.some((s: any) => pages.has(s.physicalPage)) || nearPage(p)) && p.text.length < 12_000);
+    (p.sourceSpans.some((s: any) => pages.has(s.physicalPage)) || nearPage(p)));
   const ids = new Set<string>(seeds.map((p: any) => p.id));
   let grew = true;
   while (grew) {
@@ -57,24 +66,31 @@ for (const row of selectedCases) {
     }
   }
   const byId = new Map<string, any>(draft.provisions.map((p: any) => [p.id, p]));
-  const selected = draft.provisions.filter((p: any) => ids.has(p.id));
+  const selected = draft.provisions;
   const label = (id: string) => byId.get(id)?.canonicalCitation ?? byId.get(id)?.label ?? id;
   const tables = model.tables.filter((t: any) => ids.has(t.provisionId) ||
     t.cells.some((cell: any) => cell.pages?.some((page: number) => pages.has(page))));
   artifacts[row.id] = {
-    selection: { physicalPages: [...pages], policy: "page-scoped nodes, adjacent unpaged nodes, outgoing reference targets",
+    ...(row.stage === "S1" ? { sourcePageInventory: sourceMap.pages } : {}),
+    selection: { physicalPages: [...pages], completeGraph: true, scopeProvisionIds: seeds.map((p: any) => p.id),
+      policy: "complete graph for fact checks; page scope retained separately for context selection",
       includedUnpagedAdjacentNodeIds: seeds.filter((p: any) => nearPage(p)).map((p: any) => p.id),
-      excludedOversizedSeedNodes: draft.provisions.filter((p: any) => p.text.length >= 12_000 &&
-        p.sourceSpans.some((s: any) => pages.has(s.physicalPage))).map((p: any) => p.id) },
-    provisions: selected.map((p: any) => ({ id: p.id, kind: p.kind, label: p.label, text: p.text,
+      excludedOversizedSeedNodes: [] },
+    provisions: selected.map((p: any) => ({ id: p.id, kind: p.kind, label: p.label, canonicalCitation: p.canonicalCitation, text: p.text,
+      start: p.start, end: p.end,
       parentId: p.parentId, parentLabel: p.parentId ? label(p.parentId) : null,
       structuralPath: p.structuralPath, boundaryStatus: p.boundaryStatus, status: p.status,
+      numbering: p.identity,
+      sourceMarker: sourceMap.spans.find((s: any) => s.start === p.start)?.marker ?? null,
       sourceRanges: p.sourceSpans.map((s: any) => ({ page: s.physicalPage, start: s.start, end: s.end })) })),
-    relationships: draft.relationships.filter((r: any) => ids.has(r.sourceProvisionId)).map((r: any) => ({
+    relationships: draft.relationships.map((r: any) => ({
       sourceId: r.sourceProvisionId, sourceLabel: label(r.sourceProvisionId),
       targetIds: r.targetProvisionIds?.length ? r.targetProvisionIds : (r.targetProvisionId ? [r.targetProvisionId] : []),
       targetLabels: (r.targetProvisionIds?.length ? r.targetProvisionIds : (r.targetProvisionId ? [r.targetProvisionId] : [])).map(label),
       relationType: r.relationType ?? "explicit_reference",
+      referenceType: r.referenceType, semanticRole: r.semanticRole,
+      semanticCondition: r.semanticCondition,
+      semanticStatus: r.semanticStatus, semanticIssues: r.semanticIssues,
       exactMention: r.exactMention, status: r.status, range: r.rangeTarget, external: r.externalTarget,
     })),
     contextPaths: model.contextManifests.filter((m: any) => ids.has(m.targetProvisionId)).map((m: any) => ({
@@ -87,20 +103,25 @@ for (const row of selectedCases) {
   results.push({ case_id: row.id, status: "completed", observed: null, evidence_refs: [`${row.id}#`],
     failed_expected_fields: [], forbidden_claims_found: [], reviewer_notes: "Frozen candidate structure; not a published KB." });
 }
+// The judge receives JSON evidence. Normalize optional undefined fields before both
+// hashing and evaluation so the checkpoint identity matches the actual payload.
+const serializedArtifacts = JSON.parse(JSON.stringify(artifacts)) as typeof artifacts;
 const run = { ...template, run_id: path.basename(values.run), provider: configuration.provider,
   model: configuration.model, prompt_version: configuration.promptVersion,
-  pipeline_version: configuration.processingStrategy, artifacts, results,
+  pipeline_version: configuration.processingStrategy, artifacts: serializedArtifacts, results,
   metrics: { duration_ms: experiment?.durationMs ?? manifest?.durationMs ?? null,
     input_tokens: experiment?.usage?.inputTokens ?? null,
     output_tokens: experiment?.usage?.outputTokens ?? null, estimated_cost_usd: null } };
 await writeFile(path.join(values.run, "evaluation-input.json"), JSON.stringify(run, null, 2));
 const preview = selectedCases.map((row: any) => {
+  if (!artifacts[row.id]) return { caseId: row.id, fieldCount: 0, forbiddenCount: 0,
+    fields: [], status: "not_run" };
   const expected = expectedForJudge(row.expected);
   const input = { caseId: row.id, method: row.grading.method, grading: row.grading,
     evaluationScope: row.evaluation_scope ?? null, expected, forbidden: row.must_not,
     source: row.source_refs.map((ref: string) => ({ ref,
       text: pack.units[ref]?.comparison_text ?? pack.units[ref]?.fragments?.map((f: any) => f.text).join("\n") ?? "" })),
-    evidence: [{ ref: `${row.id}#`, value: artifacts[row.id] }] };
+    evidence: [{ ref: `${row.id}#`, value: serializedArtifacts[row.id] }] };
   return { caseId: row.id, fieldCount: Object.keys(expected).length, forbiddenCount: row.must_not.length,
     fields: Object.entries(expected).map(([field, value]) => {
       try {
@@ -114,6 +135,10 @@ const preview = selectedCases.map((row: any) => {
     }) };
 });
 await writeFile(path.join(values.run, "evaluation-focus-preview.json"), JSON.stringify(preview, null, 2));
+const judgeModel = values["judge-model"] ?? (process.env.DO_LLM_REASONING_MODEL || "glm-5.3");
+const fastJudgeModel = values["fast-judge-model"] ?? (process.env.DO_LLM_FAST_MODEL || "deepseek-v4-flash-0731");
+const evidenceHash = hashRevision({ datasetId: dataset.dataset_id, selectedCases,
+  artifacts: serializedArtifacts, sourcePackHash: hashRevision(pack), judgeModel, fastJudgeModel, evaluatorVersion: "focused-graph-v8" });
 if (values["prepare-only"]) {
   console.log(JSON.stringify({ status: "prepared", cases: preview.length,
     fields: preview.reduce((n, row) => n + row.fieldCount, 0),
@@ -121,30 +146,33 @@ if (values["prepare-only"]) {
     previewFile: path.join(values.run, "evaluation-focus-preview.json") }));
   process.exit(0);
 }
-const focusedCallCount = preview.reduce((sum, row) => sum + row.fieldCount + row.forbiddenCount, 0);
-process.stdout.write(`Prepared ${selectedCases.length} case(s), ${focusedCallCount} focused judge calls. Starting judge requests...\n`);
-const judgeModel = values["judge-model"] ?? "glm-5.3";
+const checkCount = preview.reduce((sum, row) => sum + row.fieldCount + row.forbiddenCount, 0);
+process.stdout.write(values["free-only"]
+  ? `Prepared ${selectedCases.length} case(s), ${checkCount} checks. Free-only: no model is called; checks code cannot decide are left for review.\n`
+  : `Prepared ${selectedCases.length} case(s), ${checkCount} checks (Reasoning: ${judgeModel}, Fast: ${fastJudgeModel}). Checks code cannot decide are judged in batches...\n`);
 const stageLabel = targetStage === "ALL" || !targetStage ? (values.case ?? "all-cases") : (values.case ?? targetStage);
-const suffix = `${stageLabel}.${judgeModel}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+const suffix = `${stageLabel}.${values["free-only"] ? "free-only" : judgeModel}`.replace(/[^a-zA-Z0-9._-]/g, "_");
 const checkpointPath = path.join(values.run, `evaluation-judge-checkpoint.${suffix}.json`);
 const rawAttemptsPath = path.join(values.run, `evaluation-judge-raw.${suffix}.jsonl`);
 let previousCalls: any[] = [];
 if (existsSync(checkpointPath)) {
   try {
     const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
-    if (checkpoint.schemaVersion === "focused-graph-checkpoint/2.0" &&
+    if (checkpoint.schemaVersion === "focused-graph-checkpoint/3.0" &&
         checkpoint.runId === run.run_id && checkpoint.judgeModel === judgeModel &&
+        checkpoint.evidenceHash === evidenceHash &&
         Array.isArray(checkpoint.calls)) previousCalls = checkpoint.calls;
   } catch { /* An unreadable checkpoint is ignored; the new run starts cleanly. */ }
 }
 if (!previousCalls.length) await writeFile(rawAttemptsPath, "");
 const baseJudge = new DigitalOceanEvaluationJudge(judgeModel, undefined, async attempt => {
   await appendFile(rawAttemptsPath, `${JSON.stringify(attempt)}\n`);
-});
-const judge = new FocusedGraphJudge(baseJudge, { previousCalls, maxAttempts: 2,
+}, fastJudgeModel);
+const judge = new FocusedGraphJudge(baseJudge, { previousCalls, maxAttempts: 2, freeOnly: values["free-only"],
   onProgress: async calls => {
-    await writeFile(checkpointPath, JSON.stringify({ schemaVersion: "focused-graph-checkpoint/2.0",
-      runId: run.run_id, caseId: values.case ?? null, judgeModel, updatedAt: new Date().toISOString(),
+    await writeFile(checkpointPath, JSON.stringify({ schemaVersion: "focused-graph-checkpoint/3.0",
+      runId: run.run_id, caseId: values.case ?? null, judgeModel, evidenceHash,
+      updatedAt: new Date().toISOString(),
       calls }, null, 2));
   } });
 const report = await evaluateReviewDataset({ ...dataset, cases: selectedCases }, run, pack,

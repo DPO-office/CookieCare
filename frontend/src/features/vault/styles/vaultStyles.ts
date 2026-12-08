@@ -133,8 +133,7 @@ export const VAULT_STYLES = `
 
 .vlt-overlay {
   position: fixed; inset: 0; z-index: 50;
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(8px);
+  background: rgba(16, 24, 40, 0.32);
   display: flex; align-items: center; justify-content: center; padding: 16px;
   overflow-y: auto;
 }

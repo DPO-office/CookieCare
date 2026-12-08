@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   selectSkills,
   SKILL_SCORE_THRESHOLD,
-} from "../src/modules/analysis/skills/runtime/selection/select-skills.js";
+} from "../src/modules/analysis-legacy/skills/runtime/selection/select-skills.js";
 
 describe("selectSkills", () => {
   it("Path A resolves privacy category without LLM", () => {

@@ -5,13 +5,14 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import { config } from "./src/config/index.js";
 import { validateEnv } from "./src/config/validate.js";
+import { validateConnectorsEnv } from "./src/platform/connectors/config.js";
 import { initSentry, initSentryErrorHandler } from "./src/config/sentry.js";
 import apiRoutes from "./src/routes/index.js";
 import { corsMiddleware } from "./src/middleware/cors.js";
 import { errorHandler } from "./src/middleware/error.js";
 import { initQueryLogger } from "./src/middleware/queryLogger.js";
 import { logger } from "./src/utils/logger.js";
-import { getDocumentParserReadiness } from "./src/modules/analysis/capabilities/ingest/document-structure/index.js";
+import { getDocumentParserReadiness } from "./src/modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 import { pool } from "./src/config/database.js";
 import { startStaleJobSweep } from "./src/services/jobs/staleJobSweep.js";
 
@@ -21,6 +22,10 @@ console.log(
 
 const app = express();
 const httpServer = http.createServer(app);
+httpServer.requestTimeout = 0;
+httpServer.timeout = 0;
+httpServer.keepAliveTimeout = 65_000;
+httpServer.headersTimeout = 70_000;
 
 // Get absolute path context for ES Modules safely
 const __filename = fileURLToPath(import.meta.url);
@@ -129,6 +134,7 @@ app.use(errorHandler);
 
 async function configureRuntime() {
   validateEnv();
+  validateConnectorsEnv({ warn: message => logger.warn(message), info: message => logger.info(message) });
 
   const kbEnabled = process.env.KB_INGESTION_ENABLED?.trim().toLowerCase();
   if (kbEnabled && kbEnabled !== "true" && kbEnabled !== "false") {

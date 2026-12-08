@@ -13,6 +13,7 @@ import {
   runningJobs,
 } from "./utils";
 import { DASHBOARD_STYLES } from "./styles/dashboardStyles";
+import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { WelcomeBand } from "./components/WelcomeBand";
 import { MetricCards } from "./components/MetricCards";
 import { JobsRunning } from "./components/PriorityWork";
@@ -36,6 +37,7 @@ function formatDateLabel(): string {
 }
 
 export default function DashboardHome() {
+  useStyleSheet("dashboard-styles", DASHBOARD_STYLES);
   const { currentUser, documents, authToken } = useAppContext();
   const navigate = useNavigate();
   const userName = currentUser?.name ?? "";
@@ -52,8 +54,6 @@ export default function DashboardHome() {
   const docRows = recentDocuments(documents);
 
   return (
-    <>
-      <style>{DASHBOARD_STYLES}</style>
       <div className="dpa-results-bg flex-1 overflow-y-auto min-h-0 font-sans">
         <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-10 sm:py-8">
           <div className="dashboard-root flex flex-col gap-5">
@@ -95,6 +95,5 @@ export default function DashboardHome() {
           </div>
         </div>
       </div>
-    </>
   );
 }

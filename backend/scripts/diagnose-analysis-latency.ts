@@ -11,13 +11,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PacController } from "../src/modules/analysis/pac/controller.js";
-import { defaultPacCapabilities } from "../src/modules/analysis/capabilities/index.js";
-import type { CritiqueReport } from "../src/modules/analysis/models/critique-report.js";
-import type { AnalysisState } from "../src/modules/analysis/models/analysis-state.js";
-import { initAgentRunState } from "../src/modules/analysis/pac/types.js";
-import { CLAUSE_TAXONOMY_VERSION } from "../src/modules/analysis/taxonomies/clause-taxonomy.js";
-import { RISK_TAXONOMY_VERSION } from "../src/modules/analysis/taxonomies/index.js";
+import { PacController } from "../src/modules/analysis-legacy/pac/controller.js";
+import { defaultPacCapabilities } from "../src/modules/analysis-legacy/capabilities/index.js";
+import type { CritiqueReport } from "../src/modules/analysis-legacy/models/critique-report.js";
+import type { AnalysisState } from "../src/modules/analysis-legacy/models/analysis-state.js";
+import { initAgentRunState } from "../src/modules/analysis-legacy/pac/types.js";
+import { CLAUSE_TAXONOMY_VERSION } from "../src/modules/analysis-legacy/taxonomies/clause-taxonomy.js";
+import { RISK_TAXONOMY_VERSION } from "../src/modules/analysis-legacy/taxonomies/index.js";
 import { initQueryLogger } from "../src/middleware/queryLogger.js";
 
 const ART28_INSTRUCTION =

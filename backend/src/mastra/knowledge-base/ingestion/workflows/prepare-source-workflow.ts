@@ -6,17 +6,20 @@ import { DOCLING_CONFIG, DOCLING_VERSION, DoclingPdfExtractor, type PdfExtractor
 import { buildSourceMap, type SourceMap } from "../extraction/source-map.js";
 import { detectReferences } from "../extraction/reference-detection.js";
 import { reconstructSource } from "../extraction/reconstruct.js";
+import { enrichSemanticRelationships, SEMANTIC_ONTOLOGY_VERSION,
+  SEMANTIC_PROMPT_VERSION, type SemanticDecisionClient } from "../extraction/semantic-relationships.js";
+import { DigitalOceanSemanticClient } from "../extraction/do-semantic.js";
 import { validateReconstruction } from "../extraction/validate-reconstruction.js";
 import { buildDocumentModel, type DocumentModel } from "../extraction/document-model.js";
-import { kanonProviderConfiguration } from "../extraction/kanon.js";
 import { createAuthorizedProductionStructureProvider } from "../extraction/structure-provider-factory.js";
 import { StructureProviderConfigSchema, type CandidateStructure,
-  type StructureChunkCheckpoint,
   type StructureProvider, type StructureProviderConfig,
   type StructureProviderResult } from "../extraction/structure-provider.js";
 import { hashRevision } from "../schemas/common.js";
 import { KbArtifactStore, S3ArtifactObjectStore, type ArtifactReference } from "../storage/artifact-store.js";
 import { KbJobStore } from "../storage/job-store.js";
+import { buildReviewCandidates, persistReviewCandidates, reviewSetIdFor } from "../storage/review-candidates.js";
+import type { SourceValidationReport } from "../extraction/validate-reconstruction.js";
 import { type ObjectStore, S3ObjectStore } from "../storage/object-store.js";
 
 const JobInput = z.strictObject({ jobId: z.string().min(1), leaseOwner: z.string().min(1) });
@@ -27,7 +30,8 @@ const Artifact = z.object({ id: z.string(), jobId: z.string(), stage: z.string()
 const Extracted = JobInput.extend({ sourceVersionId: z.string(), inputHash: z.string(),
   originalPageCount: z.number().int().positive(), rawArtifact: Artifact,
   existingMapArtifact: Artifact.nullable(), extractionRunId: z.string().nullable(),
-  providerConfiguration: StructureProviderConfigSchema, replayedFromJobId: z.string().nullable() });
+  providerConfiguration: StructureProviderConfigSchema, replayedFromJobId: z.string().nullable(),
+  semanticMode: z.enum(["explicit", "off"]), semanticModel: z.string().nullable() });
 const Mapped = Extracted.omit({ existingMapArtifact: true }).extend({ mapArtifact: Artifact,
   mappingStatus: z.enum(["mapped", "needs_review"]), warningCount: z.number().int().nonnegative(),
   textHash: z.string() });
@@ -39,23 +43,26 @@ const Prepared = Projected.extend({ referencesArtifact: Artifact,
   preparationStatus: z.enum(["candidate_ready", "needs_review"]) });
 const Reconstructed = Prepared.extend({ reconstructionArtifact: Artifact,
   provisionCount: z.number().int().nonnegative(), relationshipCount: z.number().int().nonnegative() });
-const Modeled = Reconstructed.extend({ documentModelArtifact: Artifact,
+const Enriched = Reconstructed.extend({ semanticArtifact: Artifact.nullable() });
+const Modeled = Enriched.extend({ documentModelArtifact: Artifact,
   tableCount: z.number().int().nonnegative(), incompleteContextCount: z.number().int().nonnegative() });
 const Validated = Modeled.extend({ validationArtifact: Artifact,
   validationIssueCount: z.number().int().nonnegative() });
-const FinalOutput = Validated.omit({ jobId: true, leaseOwner: true, inputHash: true });
+const Persisted = Validated.extend({ reviewSetId: z.string(),
+  reviewProvisionCount: z.number().int().nonnegative() });
+const FinalOutput = Persisted.omit({ jobId: true, leaseOwner: true, inputHash: true });
 
 type ProviderEnvelope = StructureProviderResult;
 type PrepareDescriptor = Record<string, unknown> & {
   sourceVersionId?: string; checksum?: string; parser?: string; parserVersion?: string;
-  configurationHash?: string; structureProvider?: unknown; kanonConfigurationHash?: unknown;
+  configurationHash?: string; structureProvider?: unknown;
+  semanticMode?: "explicit" | "off"; semanticModel?: string;
   replay?: { sourceJobId: string; originalPageCount: number; extractionRunId: string;
     rawArtifact: ArtifactReference; mapArtifact: ArtifactReference; textHash: string };
 };
 
 function providerConfiguration(descriptor: PrepareDescriptor): StructureProviderConfig {
   if (descriptor.structureProvider) return StructureProviderConfigSchema.parse(descriptor.structureProvider);
-  if (descriptor.kanonConfigurationHash) return kanonProviderConfiguration();
   throw new Error("Preparation job has no saved structure-provider configuration");
 }
 
@@ -63,6 +70,7 @@ export interface PrepareSourceServices {
   pool: Pool; objects: ObjectStore; jobs: KbJobStore; artifacts: KbArtifactStore;
   extractor: PdfExtractor;
   providerFactory?: (configuration: StructureProviderConfig) => StructureProvider;
+  semanticFactory?: (model: string) => SemanticDecisionClient;
 }
 
 /** Fixed flow: Docling/map -> selected structure provider -> shared reconstruction/validation. */
@@ -83,6 +91,8 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
       if (!row?.source_version_id || !row.original_page_count) throw new Error("Preparation job or page count is invalid");
       const descriptor = row.input_descriptor;
       const configuration = providerConfiguration(descriptor);
+      const semanticMode = descriptor.semanticMode === "explicit" ? "explicit" as const : "off" as const;
+      const semanticModel = descriptor.semanticModel ?? null;
       if (descriptor.sourceVersionId !== row.source_version_id || descriptor.checksum !== row.checksum ||
           descriptor.parser !== "docling.rs" || descriptor.parserVersion !== DOCLING_VERSION ||
           descriptor.configurationHash !== hashRevision(DOCLING_CONFIG)) {
@@ -97,7 +107,8 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
         return { ...inputData, sourceVersionId: row.source_version_id, inputHash: row.input_hash,
           originalPageCount: row.original_page_count, rawArtifact: replay.rawArtifact,
           existingMapArtifact: replay.mapArtifact, extractionRunId: replay.extractionRunId,
-          providerConfiguration: configuration, replayedFromJobId: replay.sourceJobId };
+          providerConfiguration: configuration, replayedFromJobId: replay.sourceJobId,
+          semanticMode, semanticModel };
       }
       const stageHash = KbJobStore.stageHash(row.source_version_id, row.input_hash,
         "extract_docling", EXTRACT_STAGE_VERSION);
@@ -119,7 +130,8 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
         }
         return { ...inputData, sourceVersionId: row.source_version_id, inputHash: row.input_hash,
           originalPageCount: row.original_page_count, rawArtifact, existingMapArtifact: null,
-          extractionRunId: null, providerConfiguration: configuration, replayedFromJobId: null };
+          extractionRunId: null, providerConfiguration: configuration, replayedFromJobId: null,
+          semanticMode, semanticModel };
       } catch (error) {
         await jobs.recordStageFailure(inputData.jobId, inputData.leaseOwner,
           "extract_docling", EXTRACT_STAGE_VERSION, stageHash, error).catch(() => undefined);
@@ -132,15 +144,24 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
       const { jobs, artifacts } = resolve();
       let mapArtifact = inputData.existingMapArtifact;
       let sourceMap: SourceMap;
-      if (mapArtifact) sourceMap = await artifacts.readVerified(mapArtifact) as SourceMap;
+      if (mapArtifact) {
+        sourceMap = await artifacts.readVerified(mapArtifact) as SourceMap;
+        if (sourceMap.spans.some(span => span.kind === "table_cell") &&
+          !sourceMap.spans.some(span => span.parentRef?.startsWith("#/tables/"))) {
+          sourceMap = buildSourceMap(await artifacts.readVerified(inputData.rawArtifact), inputData.originalPageCount);
+          const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash, "source_map", "3");
+          mapArtifact = await artifacts.writeCheckpointedJson(inputData.jobId, inputData.leaseOwner,
+            "source_map", "3", stageHash, "source_map", sourceMap);
+        }
+      }
       else {
-        const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash, "source_map", "2");
-        const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId, "source_map", "2", stageHash);
+        const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash, "source_map", "3");
+        const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId, "source_map", "3", stageHash);
         if (cached) { sourceMap = await artifacts.readVerified(cached) as SourceMap; mapArtifact = cached; }
         else {
           sourceMap = buildSourceMap(await artifacts.readVerified(inputData.rawArtifact), inputData.originalPageCount);
           mapArtifact = await artifacts.writeCheckpointedJson(inputData.jobId, inputData.leaseOwner,
-            "source_map", "2", stageHash, "source_map", sourceMap);
+            "source_map", "3", stageHash, "source_map", sourceMap);
         }
       }
       const { existingMapArtifact: _unused, ...rest } = inputData;
@@ -157,8 +178,11 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash, "record_extraction", "2");
       await artifacts.readVerified(inputData.rawArtifact);
       await artifacts.readVerified(inputData.mapArtifact);
-      return jobs.checkpoint(inputData.jobId, inputData.leaseOwner, "record_extraction", "2", stageHash,
-        { ...inputData, extractionRunId }, async client => {
+      // A retry finds this step already saved. Only its result is reused: the job, lease and inputs are this attempt's,
+      // or every later write would carry an earlier attempt's lease and be refused.
+      const { jobId: _job, leaseOwner: _lease, ...saved } = inputData;
+      const recorded = await jobs.checkpoint(inputData.jobId, inputData.leaseOwner, "record_extraction", "2", stageHash,
+        { ...saved, extractionRunId }, async client => {
           await client.query(`INSERT INTO kb_extraction_runs
             (id, source_version_id, parser_name, parser_version, configuration,
              configuration_hash, artifact_object_key, artifact_hash)
@@ -166,16 +190,17 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
             extractionRunId, inputData.sourceVersionId, DOCLING_VERSION, JSON.stringify(DOCLING_CONFIG),
             hashRevision(DOCLING_CONFIG), inputData.rawArtifact.objectKey, inputData.rawArtifact.contentHash]);
         });
+      return { ...inputData, extractionRunId: recorded.extractionRunId };
     } });
 
   const callProvider = createStep({ id: "extract-provider-structure-v1", inputSchema: Recorded,
     outputSchema: ProviderCalled, execute: async ({ inputData }) => {
       const { jobs, artifacts, providerFactory = createAuthorizedProductionStructureProvider } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "structure_provider_response", "1");
+        "structure_provider_response", "2");
       try {
         const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-          "structure_provider_response", "1", stageHash);
+          "structure_provider_response", "2", stageHash);
         let providerResponseArtifact: ArtifactReference;
         if (cached) {
           await artifacts.readVerified(cached);
@@ -184,45 +209,27 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
           const sourceMap = await artifacts.readVerified(inputData.mapArtifact) as SourceMap;
           const provider = providerFactory(inputData.providerConfiguration);
           const response = await provider.extract({ canonicalText: sourceMap.text,
-            doclingDocument: await artifacts.readVerified(inputData.rawArtifact),
             textHash: sourceMap.textHash, sourceMap,
             configuration: inputData.providerConfiguration,
             checkpoints: {
-              savePlan: async plan => {
-                const planHash = hashRevision({ textHash: sourceMap.textHash,
-                  configurationHash: inputData.providerConfiguration.configurationHash, plan });
-                await artifacts.writeCheckpointedJson(inputData.jobId, inputData.leaseOwner,
-                  "structure_chunk_plan", "1", planHash, "structure_chunk_plan", plan);
+              load: async (step, inputHash) => {
+                const saved = await jobs.completedStep<ArtifactReference>(inputData.jobId,
+                  `structure_${step}`, "3", inputHash);
+                return saved ? artifacts.readVerified(saved) : null;
               },
-              loadChunk: async chunk => {
-                const chunkHash = hashRevision({ chunkInputHash: chunk.inputHash,
-                  configurationHash: inputData.providerConfiguration.configurationHash });
-                const stage = `structure_provider_${chunk.chunkId}`;
-                const cachedChunk = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-                  stage, "1", chunkHash);
-                if (!cachedChunk) return null;
-                const value = await artifacts.readVerified(cachedChunk) as StructureChunkCheckpoint;
-                if (value.chunk.inputHash !== chunk.inputHash || value.candidate.textHash !== sourceMap.textHash) {
-                  throw new Error(`Cached structure chunk does not match ${chunk.chunkId}`);
-                }
-                return value;
-              },
-              saveChunk: async checkpoint => {
-                const chunkHash = hashRevision({ chunkInputHash: checkpoint.chunk.inputHash,
-                  configurationHash: inputData.providerConfiguration.configurationHash });
+              save: async (step, inputHash, value) => {
                 await artifacts.writeCheckpointedJson(inputData.jobId, inputData.leaseOwner,
-                  `structure_provider_${checkpoint.chunk.chunkId}`, "1", chunkHash,
-                  "structure_provider_chunk", checkpoint);
+                  `structure_${step}`, "3", inputHash, "structure_step", value);
               },
             } });
           providerResponseArtifact = await artifacts.writeCheckpointedJson(inputData.jobId,
-            inputData.leaseOwner, "structure_provider_response", "1", stageHash,
+            inputData.leaseOwner, "structure_provider_response", "2", stageHash,
             "structure_provider_response", response);
         }
         return { ...inputData, providerResponseArtifact };
       } catch (error) {
         await jobs.recordStageFailure(inputData.jobId, inputData.leaseOwner,
-          "structure_provider_response", "1", stageHash, error).catch(() => undefined);
+          "structure_provider_response", "2", stageHash, error).catch(() => undefined);
         throw error;
       }
     } });
@@ -231,16 +238,16 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
     outputSchema: Projected, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "structure_candidate", "1");
+        "structure_candidate", "2");
       const envelope = await artifacts.readVerified(inputData.providerResponseArtifact) as ProviderEnvelope;
       if (envelope.candidate.textHash !== inputData.textHash ||
           envelope.candidate.provider !== inputData.providerConfiguration.provider) {
         throw new Error("Structure provider response does not match the saved job input");
       }
       const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-        "structure_candidate", "1", stageHash);
+        "structure_candidate", "2", stageHash);
       const candidateArtifact = cached ?? await artifacts.writeCheckpointedJson(inputData.jobId,
-        inputData.leaseOwner, "structure_candidate", "1", stageHash,
+        inputData.leaseOwner, "structure_candidate", "2", stageHash,
         "structure_candidate", envelope.candidate);
       await artifacts.readVerified(candidateArtifact);
       return { ...inputData, candidateArtifact };
@@ -250,14 +257,14 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
     outputSchema: Prepared, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "reference_detection", "2");
+        "reference_detection", "3");
       const sourceMap = await artifacts.readVerified(inputData.mapArtifact) as SourceMap;
       const candidate = await artifacts.readVerified(inputData.candidateArtifact) as CandidateStructure;
       const detection = detectReferences(sourceMap, inputData.sourceVersionId);
       const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-        "reference_detection", "2", stageHash);
+        "reference_detection", "3", stageHash);
       const referencesArtifact = cached ?? await artifacts.writeCheckpointedJson(inputData.jobId,
-        inputData.leaseOwner, "reference_detection", "2", stageHash,
+        inputData.leaseOwner, "reference_detection", "3", stageHash,
         "detected_references", detection);
       await artifacts.readVerified(referencesArtifact);
       const preparationStatus = inputData.mappingStatus === "needs_review" ||
@@ -272,7 +279,7 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
     outputSchema: Reconstructed, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "reconstruct_source", "3");
+        "reconstruct_source", "5");
       const [sourceMap, candidate, detection] = await Promise.all([
         artifacts.readVerified(inputData.mapArtifact) as Promise<SourceMap>,
         artifacts.readVerified(inputData.candidateArtifact) as Promise<CandidateStructure>,
@@ -280,9 +287,9 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
       ]);
       const draft = reconstructSource(sourceMap, candidate, detection);
       const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-        "reconstruct_source", "3", stageHash);
+        "reconstruct_source", "5", stageHash);
       const reconstructionArtifact = cached ?? await artifacts.writeCheckpointedJson(inputData.jobId,
-        inputData.leaseOwner, "reconstruct_source", "3", stageHash,
+        inputData.leaseOwner, "reconstruct_source", "5", stageHash,
         "reconstruction_draft", draft);
       await artifacts.readVerified(reconstructionArtifact);
       return { ...inputData, reconstructionArtifact, provisionCount: draft.provisions.length,
@@ -290,20 +297,64 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
         preparationStatus: draft.status === "needs_review" ? "needs_review" : inputData.preparationStatus };
     } });
 
-  const modelDocument = createStep({ id: "build-document-model-v1", inputSchema: Reconstructed,
+  const enrich = createStep({ id: "enrich-explicit-relations-v1", inputSchema: Reconstructed,
+    outputSchema: Enriched, execute: async ({ inputData }) => {
+      if (inputData.semanticMode !== "explicit") return { ...inputData, semanticArtifact: null };
+      const { jobs, artifacts, semanticFactory = (name: string) => new DigitalOceanSemanticClient(name) } = resolve();
+      const [sourceMap, draft] = await Promise.all([
+        artifacts.readVerified(inputData.mapArtifact) as Promise<SourceMap>,
+        artifacts.readVerified(inputData.reconstructionArtifact) as Promise<ReturnType<typeof reconstructSource>>,
+      ]);
+      const model = inputData.semanticModel ?? inputData.providerConfiguration.model;
+      const stageHash = hashRevision({ inputHash: inputData.inputHash,
+        reconstructionHash: inputData.reconstructionArtifact.contentHash, model,
+        ontology: SEMANTIC_ONTOLOGY_VERSION, prompt: SEMANTIC_PROMPT_VERSION });
+      const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
+        "semantic_relationships", "1", stageHash);
+      let semanticArtifact: ArtifactReference;
+      let enrichedDraft: ReturnType<typeof reconstructSource>;
+      if (cached) {
+        semanticArtifact = cached;
+        const saved = await artifacts.readVerified(cached) as { draft: ReturnType<typeof reconstructSource> };
+        enrichedDraft = saved.draft;
+      } else {
+        const { draft: result, report } = await enrichSemanticRelationships(sourceMap, draft,
+          semanticFactory(model), Number.MAX_SAFE_INTEGER, {
+            load: async key => {
+              const saved = await jobs.completedStep<ArtifactReference>(inputData.jobId, `semantic_${key}`, "2", key);
+              return saved ? artifacts.readVerified(saved) : null;
+            },
+            save: async (key, decision) => { await artifacts.writeCheckpointedJson(inputData.jobId,
+              inputData.leaseOwner, `semantic_${key}`, "2", key, "semantic_decision", decision); },
+          });
+        // Relations the model could not analyse carry review issues; they never block the rest of the version.
+        enrichedDraft = result;
+        semanticArtifact = await artifacts.writeCheckpointedJson(inputData.jobId, inputData.leaseOwner,
+          "semantic_relationships", "1", stageHash, "semantic_relationships", { draft: result, report });
+      }
+      const reconstructionHash = hashRevision({ inputHash: inputData.inputHash,
+        semanticArtifactHash: semanticArtifact.contentHash, version: "1" });
+      const reconstructionArtifact = await artifacts.writeCheckpointedJson(inputData.jobId,
+        inputData.leaseOwner, "enriched_reconstruction", "1", reconstructionHash,
+        "reconstruction_draft", enrichedDraft);
+      return { ...inputData, reconstructionArtifact, semanticArtifact,
+        relationshipCount: enrichedDraft.relationships.length };
+    } });
+
+  const modelDocument = createStep({ id: "build-document-model-v2", inputSchema: Enriched,
     outputSchema: Modeled, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "document_model", "1");
+        "document_model", "3");
       const [sourceMap, draft] = await Promise.all([
         artifacts.readVerified(inputData.mapArtifact) as Promise<SourceMap>,
         artifacts.readVerified(inputData.reconstructionArtifact) as Promise<ReturnType<typeof reconstructSource>>,
       ]);
       const document = buildDocumentModel(sourceMap, draft);
       const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-        "document_model", "1", stageHash);
+        "document_model", "3", stageHash);
       const documentModelArtifact = cached ?? await artifacts.writeCheckpointedJson(inputData.jobId,
-        inputData.leaseOwner, "document_model", "1", stageHash, "document_model", document);
+        inputData.leaseOwner, "document_model", "3", stageHash, "document_model", document);
       await artifacts.readVerified(documentModelArtifact);
       return { ...inputData, documentModelArtifact, tableCount: document.tables.length,
         incompleteContextCount: document.contextManifests.filter(manifest => !manifest.complete).length,
@@ -314,7 +365,7 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
     outputSchema: Validated, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "validate_reconstruction", "3");
+        "validate_reconstruction", "5");
       const [sourceMap, draft, document] = await Promise.all([
         artifacts.readVerified(inputData.mapArtifact) as Promise<SourceMap>,
         artifacts.readVerified(inputData.reconstructionArtifact) as Promise<ReturnType<typeof reconstructSource>>,
@@ -322,25 +373,64 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
       ]);
       const report = validateReconstruction(inputData.sourceVersionId, sourceMap, draft, document);
       const cached = await jobs.completedStep<ArtifactReference>(inputData.jobId,
-        "validate_reconstruction", "3", stageHash);
+        "validate_reconstruction", "5", stageHash);
       const validationArtifact = cached ?? await artifacts.writeCheckpointedJson(inputData.jobId,
-        inputData.leaseOwner, "validate_reconstruction", "3", stageHash,
+        inputData.leaseOwner, "validate_reconstruction", "5", stageHash,
         "validation_report", report);
       await artifacts.readVerified(validationArtifact);
       return { ...inputData, validationArtifact, validationIssueCount: report.issues.length,
         preparationStatus: report.status };
     } });
 
-  const recordRun = createStep({ id: "record-structure-provider-run-v1", inputSchema: Validated,
+  const persistReview = createStep({ id: "persist-review-candidates-v1", inputSchema: Validated,
+    outputSchema: Persisted, execute: async ({ inputData }) => {
+      const { pool, jobs, artifacts } = resolve();
+      const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
+        "persist_review_candidates", "1");
+      const cached = await jobs.completedStep<z.infer<typeof Persisted>>(inputData.jobId,
+        "persist_review_candidates", "1", stageHash);
+      if (cached) return { ...inputData, reviewSetId: cached.reviewSetId,
+        reviewProvisionCount: cached.reviewProvisionCount };
+      const [sourceMap, draft, validation, source] = await Promise.all([
+        artifacts.readVerified(inputData.mapArtifact) as Promise<SourceMap>,
+        artifacts.readVerified(inputData.reconstructionArtifact) as Promise<ReturnType<typeof reconstructSource>>,
+        artifacts.readVerified(inputData.validationArtifact) as Promise<SourceValidationReport>,
+        pool.query<{ instrument_id: string }>(`SELECT s.instrument_id FROM kb_sources s
+          JOIN kb_source_versions v ON v.source_id = s.id WHERE v.id = $1`, [inputData.sourceVersionId]),
+      ]);
+      const instrumentId = source.rows[0]?.instrument_id;
+      if (!instrumentId) throw new Error("Source for the preparation job no longer exists");
+      const candidates = buildReviewCandidates({ sourceVersionId: inputData.sourceVersionId,
+        instrumentId, map: sourceMap, draft, validation });
+      const output = { ...inputData,
+        reviewSetId: reviewSetIdFor(inputData.jobId, inputData.reconstructionArtifact.id),
+        reviewProvisionCount: candidates.provisions.length };
+      try {
+        const saved = await jobs.checkpoint(inputData.jobId, inputData.leaseOwner,
+          "persist_review_candidates", "1", stageHash, output, async client => {
+            await persistReviewCandidates(client, { jobId: inputData.jobId,
+              sourceVersionId: inputData.sourceVersionId,
+              reconstructionArtifactId: inputData.reconstructionArtifact.id,
+              validationArtifactId: inputData.validationArtifact.id, candidates });
+          });
+        return { ...inputData, reviewSetId: saved.reviewSetId, reviewProvisionCount: saved.reviewProvisionCount };
+      } catch (error) {
+        await jobs.recordStageFailure(inputData.jobId, inputData.leaseOwner,
+          "persist_review_candidates", "1", stageHash, error).catch(() => undefined);
+        throw error;
+      }
+    } });
+
+  const recordRun = createStep({ id: "record-structure-provider-run-v1", inputSchema: Persisted,
     outputSchema: FinalOutput, execute: async ({ inputData }) => {
       const { jobs, artifacts } = resolve();
       const stageHash = KbJobStore.stageHash(inputData.sourceVersionId, inputData.inputHash,
-        "record_structure_provider_run", "1");
+        "record_structure_provider_run", "2");
       const envelope = await artifacts.readVerified(inputData.providerResponseArtifact) as ProviderEnvelope;
       const runId = hashRevision({ jobId: inputData.jobId, textHash: inputData.textHash,
         providerConfigurationHash: inputData.providerConfiguration.configurationHash });
       const { jobId, leaseOwner, inputHash: _inputHash, ...output } = inputData;
-      return jobs.checkpoint(jobId, leaseOwner, "record_structure_provider_run", "1", stageHash,
+      return jobs.checkpoint(jobId, leaseOwner, "record_structure_provider_run", "2", stageHash,
         output, async client => {
           await client.query(`INSERT INTO kb_structure_provider_runs
             (id, job_id, source_version_id, source_text_hash, provider, model, prompt_version,
@@ -362,7 +452,7 @@ export function createPrepareSourceWorkflow(resolve: () => PrepareSourceServices
 
   return createWorkflow({ id: "kb-prepare-source-v2", inputSchema: JobInput,
     outputSchema: FinalOutput }).then(extract).then(map).then(record).then(callProvider)
-    .then(project).then(detect).then(reconstruct).then(modelDocument).then(validate).then(recordRun).commit();
+    .then(project).then(detect).then(reconstruct).then(enrich).then(modelDocument).then(validate).then(persistReview).then(recordRun).commit();
 }
 
 const productionPool = process.env.DATABASE_URL

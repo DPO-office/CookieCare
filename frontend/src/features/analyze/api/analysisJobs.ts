@@ -1,4 +1,5 @@
 import { apiUrl } from "../../../config";
+import type { AnalysisCoverage, AnalysisTraceStep, EvidenceCitation, RedlineDelivery, ReviewContext } from "../types";
 
 /** Mirrors backend UserQuestion from modules/analysis/pac/types. */
 export type AnalysisOpenQuestion = {
@@ -23,15 +24,25 @@ export type AnalysisFinding = {
   evidence?: Array<{ quotedText?: string }>;
 };
 
-export type AnalysisJobResult = {
+export type AnalysisJobResult = Partial<ReviewContext> & {
   status?: string;
   sessionId?: string;
+  title?: string;
   findings?: AnalysisFinding[];
   renderedOutput?: string;
   declineMessage?: string;
   openQuestions?: AnalysisOpenQuestion[];
   conversation?: unknown;
   critique?: unknown;
+  traceSteps?: AnalysisTraceStep[];
+  durationMs?: number;
+  traceSummary?: string;
+  redlines?: RedlineDelivery[];
+  /** A file the user named was not found in Google Drive: offer the Drive picker with this search. */
+  drivePick?: { query: string };
+  auditTrail?: { entries: unknown[] } & Record<string, unknown>;
+  coverage?: AnalysisCoverage;
+  citations?: EvidenceCitation[];
 };
 
 export type AnalysisJobOutcome =
@@ -64,6 +75,7 @@ export type WaitForAnalysisJobOptions = {
   jobId: string;
   onProgress?: (message: string) => void;
   onToken?: (delta: string) => void;
+  onTraceStep?: (step: AnalysisTraceStep) => void;
 };
 
 export const ANALYSIS_MAX_DOCS = 10;
@@ -114,50 +126,67 @@ export function extractAnalysisReport(result: AnalysisJobResult | undefined): st
 export function waitForAnalysisJob(
   options: WaitForAnalysisJobOptions
 ): Promise<AnalysisJobOutcome> {
-  const { authToken, jobId, onProgress, onToken } = options;
+  const { authToken, jobId, onProgress, onToken, onTraceStep } = options;
 
   return new Promise((resolve) => {
-    const eventSource = new EventSource(apiUrl(`/api/jobs/sse?token=${authToken}`));
+    let eventSource: EventSource | null = null;
     let settled = false;
+    let pollInFlight = false;
+    let consecutivePollErrors = 0;
+    let reconnectAttempt = 0;
+    let reconnectTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let lastProgressMessage = "";
 
     const finish = (outcome: AnalysisJobOutcome) => {
       if (settled) return;
       settled = true;
-      eventSource.close();
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
       resolve(outcome);
     };
 
-    eventSource.onmessage = (event) => {
-      let payload: any;
-      try {
-        payload = JSON.parse(event.data);
-      } catch {
+    const emitProgress = (msg: string) => {
+      if (msg === lastProgressMessage) return;
+      lastProgressMessage = msg;
+      onProgress?.(msg);
+    };
+
+    const handleJobSnapshot = (job: any) => {
+      if (settled || !job || typeof job !== "object") return;
+      if (job.message) emitProgress(String(job.message));
+
+      const status = typeof job.status === "string" ? job.status.toLowerCase() : "";
+      if (status === "processing" || status === "queued") {
+        if (!job.message) emitProgress("Thinking…");
         return;
       }
 
-      if (payload.event === "draft_token" && payload.jobId === jobId) {
-        const delta = payload.delta || "";
-        if (delta) onToken?.(delta);
-        return;
-      }
-
-      if (payload.event !== "job_update" || payload.job?.id !== jobId) return;
-
-      const job = payload.job;
-      if (job.message) onProgress?.(job.message);
-
-      if (job.status === "processing") {
-        if (!job.message) onProgress?.("Thinking…");
-        return;
-      }
-
-      if (job.status === "failed") {
+      if (status === "failed") {
         finish({ kind: "failed", error: job.error || "Analysis job failed." });
         return;
       }
 
-      if (job.status === "completed") {
-        const result = (job.result || {}) as AnalysisJobResult;
+      if (status === "completed") {
+        let rawResult = job.result;
+        if (typeof rawResult === "string") {
+          try {
+            rawResult = JSON.parse(rawResult);
+          } catch {
+            rawResult = {};
+          }
+        }
+        const result = (rawResult && typeof rawResult === "object" ? rawResult : {}) as AnalysisJobResult;
         const sessionId = result.sessionId || "";
 
         if (result.status === "needs_input") {
@@ -186,20 +215,124 @@ export function waitForAnalysisJob(
         finish({
           kind: "success",
           sessionId: sessionId || undefined,
-          report: report || (result.status === "blocked" ? "Analysis completed, but report validation was blocked. Please check document coverage and retry." : "Analysis completed with no report generated."),
+          report:
+            report ||
+            (result.status === "blocked"
+              ? "Analysis completed, but report validation was blocked. Please check document coverage and retry."
+              : "Analysis completed with no report generated."),
           findings: result.findings ?? [],
           result,
         });
       }
     };
 
-    eventSource.onerror = () => {
-      if (eventSource.readyState !== EventSource.CLOSED) return;
-      finish({
-        kind: "failed",
-        error: "Connection to the analysis engine was interrupted. Please retry.",
-      });
+    const pollJobOnce = async () => {
+      if (settled || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}`), {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (settled) return;
+
+        if (res.status === 401 || res.status === 403) {
+          finish({
+            kind: "failed",
+            error: "Your session expired. Please sign in again and retry.",
+          });
+          return;
+        }
+        if (res.status === 404) {
+          finish({
+            kind: "failed",
+            error: "Analysis job was not found. Please retry.",
+          });
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`Job poll returned HTTP ${res.status}`);
+        }
+
+        const job = await res.json();
+        if (settled) return;
+        consecutivePollErrors = 0;
+        handleJobSnapshot(job);
+      } catch {
+        if (settled) return;
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 8) {
+          finish({
+            kind: "failed",
+            error: "Connection to the analysis engine was interrupted. Please retry.",
+          });
+        }
+      } finally {
+        pollInFlight = false;
+      }
     };
+
+    const connectSse = () => {
+      if (settled) return;
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      const es = new EventSource(
+        apiUrl(`/api/jobs/sse?token=${encodeURIComponent(authToken)}`)
+      );
+      eventSource = es;
+
+      es.onopen = () => {
+        if (settled || eventSource !== es) return;
+        reconnectAttempt = 0;
+        void pollJobOnce();
+      };
+
+      es.onmessage = (event) => {
+        if (settled || eventSource !== es) return;
+        let payload: any;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+
+        if (payload.event === "draft_token" && payload.jobId === jobId) {
+          const delta = payload.delta || "";
+          if (delta) onToken?.(delta);
+          return;
+        }
+
+        if (payload.event === "analysis_step" && payload.jobId === jobId && payload.step) {
+          onTraceStep?.(payload.step as AnalysisTraceStep);
+          return;
+        }
+
+        if (payload.event === "job_update" && payload.job?.id === jobId) {
+          handleJobSnapshot(payload.job);
+        }
+      };
+
+      es.onerror = () => {
+        if (settled || eventSource !== es) return;
+        void pollJobOnce();
+        if (es.readyState === EventSource.CLOSED && reconnectTimer === null) {
+          es.close();
+          eventSource = null;
+          const delayMs = Math.min(5000, 1500 * (reconnectAttempt + 1));
+          reconnectAttempt += 1;
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connectSse();
+          }, delayMs);
+        }
+      };
+    };
+
+    connectSse();
+    pollTimer = window.setInterval(() => {
+      void pollJobOnce();
+    }, 4000);
   });
 }
 
@@ -222,4 +355,13 @@ export async function enqueueAnalysisJob(
     throw new Error("Expected async job_id from analysis API");
   }
   return data.job_id as string;
+}
+
+/** Stops a running analysis job. What was done so far is kept, and the answer says it was stopped. */
+export async function cancelAnalysisJob(authToken: string, jobId: string): Promise<boolean> {
+  const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${authToken}` },
+  });
+  return res.ok;
 }

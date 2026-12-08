@@ -1,5 +1,13 @@
 /** DigitalOcean serverless inference uses an OpenAI-compatible chat endpoint. */
 export const DO_CHAT_URL = "https://inference.do-ai.run/v1/chat/completions";
+/** OpenAI-compatible embeddings on the same key, e.g. qwen3-embedding-0.6b. */
+export const DO_EMBEDDINGS_URL = "https://inference.do-ai.run/v1/embeddings";
+
+export interface DoEmbedResult {
+  /** One vector per input, in input order. */
+  vectors: number[][];
+  usage: { inputTokens: number | null } | null;
+}
 
 export interface DoChatRequest {
   model: string;
@@ -13,12 +21,42 @@ export interface DoChatRequest {
   signal?: AbortSignal;
   timeoutMs?: number;
   retryOnTimeout?: boolean;
+  /** When true (e.g. a fallback model is waiting), skip multi-minute retry sleeps on 429/503/529 and throw immediately. */
+  failFastOnRateLimit?: boolean;
+}
+
+export class DigitalOceanHttpError extends Error {
+  readonly status: number;
+  readonly model: string;
+  readonly body: string;
+  readonly isDailyLimit: boolean;
+  readonly retryAfterSec: number | null;
+  readonly resetAtMs: number | null;
+
+  constructor(opts: {
+    status: number;
+    model: string;
+    body: string;
+    isDailyLimit: boolean;
+    retryAfterSec: number | null;
+    resetAtMs: number | null;
+  }) {
+    const suffix = opts.isDailyLimit ? " (tokens_per_day exhausted)" : opts.body ? `: ${opts.body.slice(0, 200)}` : "";
+    super(`DigitalOcean inference failed with HTTP ${opts.status} on ${opts.model}${suffix}`);
+    this.name = "DigitalOceanHttpError";
+    this.status = opts.status;
+    this.model = opts.model;
+    this.body = opts.body;
+    this.isDailyLimit = opts.isDailyLimit;
+    this.retryAfterSec = opts.retryAfterSec;
+    this.resetAtMs = opts.resetAtMs;
+  }
 }
 
 export interface DoChatResult {
   text: string;
   finishReason: string | null;
-  usage: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
+  usage: { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; cachedInputTokens?: number | null } | null;
   rawResponse: unknown;
 }
 
@@ -44,7 +82,7 @@ export class DigitalOceanInferenceClient {
           schema: input.responseSchema } } }),
     };
     const defaultTimeout = process.env.DO_INFERENCE_TIMEOUT_MS ? Number(process.env.DO_INFERENCE_TIMEOUT_MS) : 600_000;
-    const maxRetries = 3;
+    const maxRetries = process.env.DO_INFERENCE_MAX_RETRIES ? Number(process.env.DO_INFERENCE_MAX_RETRIES) : 6;
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -63,18 +101,46 @@ export class DigitalOceanInferenceClient {
         });
 
         if (!response.ok) {
-          if ([429, 502, 503, 504].includes(response.status) && attempt < maxRetries) {
-            const delayMs = attempt * 2000;
-            process.stdout.write(`      ⚠ DigitalOcean returned HTTP ${response.status}; retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
+          const bodyText = await response.text().catch(() => "");
+          const retryAfterRaw = Number(response.headers.get("retry-after"));
+          const retryAfterSec = Number.isFinite(retryAfterRaw) && retryAfterRaw > 0 ? retryAfterRaw : null;
+          const resetDailyRaw = Number(response.headers.get("x-ratelimit-reset-tokens-per-day"));
+          const resetReqRaw = Number(response.headers.get("x-ratelimit-reset-requests"));
+          const resetEpochSec = Number.isFinite(resetDailyRaw) && resetDailyRaw > 0
+            ? resetDailyRaw
+            : Number.isFinite(resetReqRaw) && resetReqRaw > 0 ? resetReqRaw : null;
+          const resetAtMs = resetEpochSec ? (resetEpochSec > 1e12 ? resetEpochSec : resetEpochSec * 1000) : null;
+          const isDailyLimit = response.status === 429 && (
+            response.headers.get("x-ratelimit-remaining-tokens-per-day") === "0" ||
+            /tokens_per_day/i.test(bodyText)
+          );
+          const httpError = new DigitalOceanHttpError({
+            status: response.status,
+            model: input.model,
+            body: bodyText,
+            isDailyLimit,
+            retryAfterSec,
+            resetAtMs,
+          });
+          // Never sleep through 6 retries when daily quota is exhausted or when a caller has a fallback model ready.
+          if (isDailyLimit || (input.failFastOnRateLimit && [429, 502, 503, 504, 529].includes(response.status))) {
+            throw httpError;
+          }
+          if ([429, 500, 502, 503, 504, 529].includes(response.status) && attempt < maxRetries) {
+            const delayMs = retryAfterSec !== null
+              ? Math.min(retryAfterSec * 1000, 60000)
+              : Math.min(attempt * 4000, 30000);
+            process.stdout.write(`      ⚠ DigitalOcean returned HTTP ${response.status} on ${input.model} (overload/transient); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
             await new Promise(resolve => setTimeout(resolve, delayMs));
             continue;
           }
-          throw new Error(`DigitalOcean inference failed with HTTP ${response.status}`);
+          throw httpError;
         }
 
         const raw = await response.json() as {
           choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
-          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
+          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown; cache_read_input_tokens?: unknown;
+            cached_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } };
         };
         const choice = raw.choices?.[0];
         const message = choice?.message as { content?: unknown; reasoning_content?: unknown } | undefined;
@@ -86,7 +152,10 @@ export class DigitalOceanInferenceClient {
 
         const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
         const usage = raw.usage ? { inputTokens: number(raw.usage.prompt_tokens),
-          outputTokens: number(raw.usage.completion_tokens), totalTokens: number(raw.usage.total_tokens) } : null;
+          outputTokens: number(raw.usage.completion_tokens), totalTokens: number(raw.usage.total_tokens),
+          // Input tokens served from the provider's prompt cache (field name differs between API styles).
+          cachedInputTokens: number(raw.usage.cache_read_input_tokens) ?? number(raw.usage.prompt_tokens_details?.cached_tokens) ??
+            number(raw.usage.cached_tokens) } : null;
 
         if (isTruncated) {
           return {
@@ -118,10 +187,62 @@ export class DigitalOceanInferenceClient {
           ));
 
         if (isNetworkOrTransient && attempt < maxRetries) {
-          const delayMs = attempt * 3000;
+          const delayMs = Math.min(attempt * 4000, 30000);
           const detail = (err as { cause?: { message?: string } })?.cause?.message ?? (err instanceof Error ? err.message : String(err));
           process.stdout.write(`      ⚠ DigitalOcean request transient error (${detail}); retrying in ${(delayMs / 1000).toFixed(1)}s (attempt ${attempt}/${maxRetries})...\n`);
           await new Promise(resolve => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
+  /** Embeds a batch; retries rate limits and transient failures, and throws rather than returning gaps. */
+  async embed(input: { model: string; texts: string[]; dimensions?: number; signal?: AbortSignal;
+    timeoutMs?: number }): Promise<DoEmbedResult> {
+    if (!this.apiKey?.trim()) throw new Error("DO_MODEL_ACCESS_KEY is required for DigitalOcean inference");
+    if (!input.model.trim()) throw new Error("DigitalOcean embedding model ID is required");
+    if (!input.texts.length) return { vectors: [], usage: null };
+    const maxRetries = process.env.DO_INFERENCE_MAX_RETRIES ? Number(process.env.DO_INFERENCE_MAX_RETRIES) : 6;
+    const body = JSON.stringify({ model: input.model, input: input.texts,
+      ...(input.dimensions ? { dimensions: input.dimensions } : {}) });
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const deadline = AbortSignal.timeout(input.timeoutMs ?? 120_000);
+        const response = await this.fetcher(DO_EMBEDDINGS_URL, { method: "POST",
+          headers: { Authorization: `Bearer ${this.apiKey}`, "Content-Type": "application/json" }, body,
+          signal: input.signal ? AbortSignal.any([input.signal, deadline]) : deadline });
+        if (!response.ok) {
+          if ([429, 500, 502, 503, 504, 529].includes(response.status) && attempt < maxRetries) {
+            const retryAfter = Number(response.headers.get("retry-after"));
+            await new Promise(resolve => setTimeout(resolve, retryAfter > 0
+              ? Math.min(retryAfter * 1000, 60_000) : Math.min(attempt * 2000, 30_000)));
+            continue;
+          }
+          throw new Error(`DigitalOcean embeddings failed with HTTP ${response.status}`);
+        }
+        const raw = await response.json() as { data?: Array<{ index?: number; embedding?: unknown }>;
+          usage?: { prompt_tokens?: unknown } };
+        const vectors: number[][] = new Array(input.texts.length);
+        for (const [position, item] of (raw.data ?? []).entries()) {
+          const index = typeof item.index === "number" ? item.index : position;
+          if (Array.isArray(item.embedding) && index >= 0 && index < vectors.length) vectors[index] = item.embedding as number[];
+        }
+        if (vectors.some(vector => !vector) || vectors.length !== input.texts.length || (raw.data ?? []).length !== input.texts.length) {
+          throw new Error("DigitalOcean embeddings returned an incomplete batch");
+        }
+        const tokens = raw.usage?.prompt_tokens;
+        return { vectors, usage: { inputTokens: typeof tokens === "number" ? tokens : null } };
+      } catch (err: unknown) {
+        lastError = err;
+        if (input.signal?.aborted) throw err;
+        const transient = err instanceof TypeError || (err instanceof Error && (err.name === "TimeoutError" ||
+          /fetch failed|ECONNRESET|ETIMEDOUT|undici/.test(err.message)));
+        if (transient && attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(attempt * 2000, 30_000)));
           continue;
         }
         throw err;

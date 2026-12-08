@@ -1,21 +1,18 @@
+import type { DocumentProfile } from "./outline.js";
 import { z } from "zod";
 import { hashRevision } from "../schemas/common.js";
 import type { SourceMap, SourceSpan } from "./source-map.js";
-import type { StructureChunk, StructureChunkPlan } from "./structure-chunk-plan.js";
 
-export const STRUCTURE_PROMPT_VERSION = "legal-structure-v4";
-export const LLM_PROCESSING_STRATEGY = "docling_small_chunks_reconcile-v4";
-// Safety limits on the source-preserving serialization, not model token counts.
-export const LLM_TARGET_INPUT_CHARACTERS = 12_000;
-export const LLM_MAX_INPUT_CHARACTERS = 24_000;
+export const STRUCTURE_PROMPT_VERSION = "legal-outline-v6";
+export const LLM_PROCESSING_STRATEGY = "outline_sections-v1";
 
-export const StructureProviderNameSchema = z.enum(["kanon", "llm"]);
+export const StructureProviderNameSchema = z.enum(["llm"]);
 export type StructureProviderName = z.infer<typeof StructureProviderNameSchema>;
 
 export const StructureProviderConfigSchema = z.strictObject({
   provider: StructureProviderNameSchema,
   model: z.string().trim().min(1),
-  promptVersion: z.string().trim().min(1).nullable(),
+  promptVersion: z.string().trim().min(1),
   processingStrategy: z.string().trim().min(1),
   configurationVersion: z.string().trim().min(1),
   configurationHash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -38,21 +35,23 @@ export interface SourceLocation {
   isHeader?: boolean;
   extractionWarnings: string[];
 }
+export interface OwnedSourcePart extends TextRange { sourceId: string }
+export interface SourceAttachment { kind: string; ranges: OwnedSourcePart[] }
 export interface CandidateSegment {
   id: string;
-  kind: string;
-  type: string | null;
-  category: string | null;
-  parent: string | null;
-  children: string[];
+  needsReview?: boolean;
+  /** Full printed address; the parent is the segment whose address is this one minus its last part. */
+  address: string[];
+  type: string;
+  /** Text this segment owns directly, excluding its children's text. */
+  bodyRanges: OwnedSourcePart[];
+  /** The block that opens the unit, when the PDF placed it after text the unit owns (a heading below its table). */
+  opening?: TextRange;
+  attachments: SourceAttachment[];
   span: TextRange;
-  code: TextRange | null;
-  title: TextRange | null;
   sourceSpans: SourceLocation[];
-  startsBeforeChunk?: boolean;
-  continuesAfterChunk?: boolean;
-  parentHint?: string | null;
-  reconciliation?: { basis: "matching_label_and_contiguous_source"; fragmentIds: string[] };
+  /** For a definition: the term it defines, as printed. */
+  definedTerm?: string;
 }
 export interface CandidateReference {
   start: number;
@@ -61,17 +60,40 @@ export interface CandidateReference {
   targetSegmentIds: string[];
   sourceSpans: SourceLocation[];
   targetHint?: string | null;
+  /** Targets the model named that match no segment, e.g. the third item of "Sections 1, 2 and 9". */
+  unresolvedTargets?: string[];
   resolutionStatus?: "pending" | "resolved" | "ambiguous" | "external";
+}
+/** A sentence saying where definitions apply ("For purposes of this title:"), as the structure model read it. */
+export interface CandidateDefinitionScope {
+  start: number;
+  end: number;
+  quote: string;
+  /** The segment whose definitions the sentence introduces: a definitions section, an item, or one definition. */
+  introducesSegmentId: string | null;
+  /** The units the model says the definitions apply in. */
+  governsSegmentIds: string[];
+  /** The model said the definitions apply throughout the instrument. */
+  governsDocument: boolean;
+  /** Units the model named that match no segment. */
+  unresolvedGoverns: string[];
 }
 export interface CandidateStructure {
   schemaVersion: 1;
   textHash: string;
   provider: StructureProviderName;
   model: string;
-  promptVersion: string | null;
+  promptVersion: string;
   processingStrategy: string;
   segments: CandidateSegment[];
   references: CandidateReference[];
+  /** Detector mentions the model ruled out as not referring to a provision, with its reason. */
+  dismissedMentions?: Array<{ start: number; end: number; text: string; reason: string }>;
+  /** What the outline read about the instrument itself; hypotheses that reconstruction tests. */
+  profile?: DocumentProfile;
+  definitionScopes?: CandidateDefinitionScope[];
+  /** Blocks the outline called page furniture (mastheads, running heads, publisher notes). */
+  furniture?: TextRange[];
   unresolvedItems: string[];
   warnings: string[];
 }
@@ -80,52 +102,21 @@ export interface StructureProviderUsage {
   outputTokens: number | null;
   totalTokens: number | null;
 }
-export interface StructureExtractionAttempt {
-  attemptId: string;
-  chunk: StructureChunk;
-  status: "completed" | "truncated" | "failed" | "split" | "checkpoint_reused";
-  usage: StructureProviderUsage | null;
-  finishReason: string | null;
-  durationMs: number;
-  error: string | null;
-  childChunkIds: string[];
-}
 export interface StructureProviderResult {
   candidate: CandidateStructure;
   rawResponse: unknown;
   usage: StructureProviderUsage | null;
   durationMs: number;
-  usageAccounting?: {
-    status: "complete" | "partial" | "unavailable";
-    attemptedCalls: number;
-    callsWithUsage: number;
-    includesDiscardedAttempts: boolean;
-  };
 }
-export interface StructureChunkCheckpoint {
-  checkpointSchemaVersion: 1;
-  sourceTextHash: string;
-  configurationHash: string;
-  promptVersion: string | null;
-  processingStrategy: string;
-  chunk: StructureChunk;
-  candidate: CandidateStructure;
-  rawResponse: unknown;
-  usage: StructureProviderUsage | null;
-  finishReason: string | null;
-  durationMs: number;
-}
+/** Durable per-step results, so a resumed job never repeats a completed model call. */
 export interface StructureProviderCheckpoints {
-  savePlan(plan: StructureChunkPlan): Promise<void>;
-  loadChunk(chunk: StructureChunk): Promise<StructureChunkCheckpoint | null>;
-  saveChunk(checkpoint: StructureChunkCheckpoint): Promise<void>;
-  saveAttempt?(attempt: StructureExtractionAttempt): Promise<void>;
+  load(step: string, inputHash: string): Promise<unknown | null>;
+  save(step: string, inputHash: string, value: unknown): Promise<void>;
 }
 export interface StructureProviderInput {
   canonicalText: string;
   textHash: string;
   sourceMap: SourceMap;
-  doclingDocument?: unknown;
   configuration: StructureProviderConfig;
   checkpoints?: StructureProviderCheckpoints;
   signal?: AbortSignal;
@@ -153,15 +144,10 @@ export function structureConfigurationHash(value: Omit<StructureProviderConfig, 
   return hashRevision(value);
 }
 
-export function resolveStructureProviderConfig(env: NodeJS.ProcessEnv = process.env): StructureProviderConfig {
-  const provider = StructureProviderNameSchema.parse((env.KB_STRUCTURE_PROVIDER ?? "kanon").trim());
-  const base = provider === "kanon"
-    ? { provider, model: "kanon-2-enricher", promptVersion: null,
-      processingStrategy: "provider_chunk-v1", configurationVersion: "kanon-v1" }
-    : { provider, model: (env.KB_STRUCTURE_LLM_MODEL ?? env.DO_LLM_REASONING_MODEL ?? "glm-5.3").trim(),
-      promptVersion: STRUCTURE_PROMPT_VERSION,
-      processingStrategy: LLM_PROCESSING_STRATEGY, configurationVersion: "llm-digitalocean-v3" };
-  if (!base.model) throw new Error("KB_STRUCTURE_LLM_MODEL or DO_LLM_REASONING_MODEL is required when KB_STRUCTURE_PROVIDER=llm");
+export function resolveStructureProviderConfig(env: NodeJS.ProcessEnv = process.env,
+  model = env.KB_STRUCTURE_LLM_MODEL?.trim() || env.DO_LLM_REASONING_MODEL?.trim() || "glm-5.3"): StructureProviderConfig {
+  const base = { provider: "llm" as const, model, promptVersion: STRUCTURE_PROMPT_VERSION,
+    processingStrategy: LLM_PROCESSING_STRATEGY, configurationVersion: "llm-digitalocean-v4" };
   return StructureProviderConfigSchema.parse({ ...base, configurationHash: structureConfigurationHash(base) });
 }
 

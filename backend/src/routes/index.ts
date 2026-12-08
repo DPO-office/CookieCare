@@ -11,7 +11,7 @@ import jobRoutes from "./jobs.js";
 import analyzeRoutes from "./analyze.js";
 // import draftingRoutes from "./drafting.js";
 import draftingRoutes from "../modules/drafting/api/route.js";
-import analysisRoutes from "../modules/analysis/api/route.js";
+import analysisRoutes from "../modules/analysis-legacy/api/route.js";
 import compareRoutes from "../modules/compare/api/route.js";
 import lawyerRoutes from "./lawyer.js";
 import negotiateRoutes from "./negotiate.js";
@@ -23,8 +23,10 @@ import vendorReviewRoutes from "./vendorReview.js";
 import aiEthicsRoutes from "./aiEthics.js";
 import aiToolsRoutes from "./aiTools.js";
 import knowledgeBaseRoutes from "./knowledgeBase.js";
+import skillRoutes from "./skills.js";
+import { connectorRoutes } from "../platform/connectors/http/routes.js";
 import { authenticateToken } from "../middleware/auth.js";
-import { getDocumentParserReadiness } from "../modules/analysis/capabilities/ingest/document-structure/index.js";
+import { getDocumentParserReadiness } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 const router = Router();
 
@@ -84,5 +86,7 @@ router.use("/vendor-review", vendorReviewRoutes);
 router.use("/ai-ethics", aiEthicsRoutes);
 router.use("/ai-tools", aiToolsRoutes);
 router.use("/knowledge-base", knowledgeBaseRoutes);
+router.use("/skills", skillRoutes);
+router.use("/connectors", connectorRoutes());
 
 export default router;

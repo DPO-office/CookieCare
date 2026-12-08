@@ -8,7 +8,7 @@ import {
   isKnownRiskCategory,
   loadAllSkillConfigs,
   resetSkillRegistryForTests,
-} from "../src/modules/analysis/skills/runtime/catalog/registry.js";
+} from "../src/modules/analysis-legacy/skills/runtime/catalog/registry.js";
 
 describe("skill registry", () => {
   it("loads authored skills at boot and resolves legacy aliases", () => {

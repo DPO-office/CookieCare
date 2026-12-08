@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Check, Search, X } from "lucide-react";
 import { LibraryModalOverlay } from "../../analyze/components/LibraryModalColumns";
 import { ANALYZE_STYLES } from "../../analyze/styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { VaultScopeSelector } from "../../vault/components/VaultScopeSelector";
 import type { LibraryItemSource } from "../../vault/types";
 import { DraftLibraryItem } from "../hooks/useDraftLibrary";
@@ -31,6 +32,7 @@ export function DraftLibraryPicker({
   onChange,
   onClose,
 }: DraftLibraryPickerProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const [searchQuery, setSearchQuery] = useState("");
   const [scope, setScope] = useState<LibraryItemSource>("private");
 
@@ -65,7 +67,6 @@ export function DraftLibraryPicker({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label={title} onClose={onClose} placement="right">
         <div
           className="flex h-full w-full max-w-[420px] flex-col overflow-hidden rounded-[24px] bg-white font-sans"

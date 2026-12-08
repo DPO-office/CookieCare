@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { DRAFT_PAGE_STYLES } from "../styles/draftPageStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { Clock } from "lucide-react";
 import { DraftComposer, DraftComposerDoc } from "./DraftComposer";
 import { DraftContextStrip } from "./DraftContextStrip";
@@ -80,9 +81,9 @@ export default function DraftChatLanding({
     setLibraryOpen(false);
   };
 
+  useStyleSheet("draft-page-styles", DRAFT_PAGE_STYLES);
   return (
     <>
-      <style>{DRAFT_PAGE_STYLES}</style>
       <div className="dpa-results-bg draft-page flex flex-1 flex-col min-h-0 overflow-hidden font-sans">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#E5E7EB]">

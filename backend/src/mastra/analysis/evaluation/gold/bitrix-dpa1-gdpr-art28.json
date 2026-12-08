@@ -1,0 +1,29 @@
+{
+  "document": "DPA - 1 (2).pdf (Bitrix24 / Alaio Data Processing Agreement, last updated 29 November 2024)",
+  "law": "GDPR Article 28(2), (3), (4)",
+  "status": "DRAFT by Claude, 2026-11-30. Must be checked by a lawyer before scores are trusted. 'debatable' marks items where reasonable reviewers can differ; scores are reported with and without them.",
+  "elements": [
+    { "id": "A1", "expected": "met", "clauses": ["2.1.1(a)", "Appendix 1"], "debatable": false, "why": "2.1.1(a) says Appendix 1 describes the subject matter; Appendix 1 sets it out." },
+    { "id": "A2", "expected": "met", "clauses": ["3", "Term definition", "2.5"], "debatable": false, "why": "Clause 3 ties duration to the Term and deletion of all data." },
+    { "id": "A3", "expected": "met", "clauses": ["Appendix 1 Processing operations", "2.4"], "debatable": false, "why": "Appendix 1 lists the operations (collecting, recording, … destroying) for the purpose of providing the Services." },
+    { "id": "A4", "expected": "met", "clauses": ["Appendix 1 Categories of data"], "debatable": false, "why": "Appendix 1 lists the categories of personal data." },
+    { "id": "A5", "expected": "met", "clauses": ["Appendix 1 Data Subjects"], "debatable": false, "why": "Appendix 1 lists the categories of data subjects." },
+    { "id": "A6", "expected": "met", "clauses": ["2.1.1(c)-(e)", "2.4", "7.4", "9"], "debatable": true, "why": "Controller's instruction right, objection and audit rights and its own duties are set out; some reviewers want a dedicated clause." },
+    { "id": "B1", "expected": "partial", "clauses": ["2.4"], "debatable": true, "why": "2.4 is framed as the Administrator's instruction ('instructs Alaio to process … only in accordance with applicable law') rather than a processor commitment to process only on documented instructions." },
+    { "id": "B2", "expected": "partial", "clauses": ["11.3.1", "2.4(c)"], "debatable": true, "why": "Transfers to Russia/USA are described in the DPA itself, but there is no statement that transfers happen only on the controller's documented instructions." },
+    { "id": "B3", "expected": "not_met", "clauses": [], "debatable": false, "why": "No clause obliges Alaio to inform the controller of a legal requirement before processing under it." },
+    { "id": "B4", "expected": "met", "clauses": ["2.1.1(e) last sentence"], "debatable": false, "why": "'Alaio will inform the Administrator immediately if it believes that a data processing instruction violates the GDPR…'" },
+    { "id": "C1", "expected": "met", "clauses": ["5.1", "6.3"], "debatable": false, "why": "Personnel subject to confidentiality obligations; all persons authorised have committed to confidentiality." },
+    { "id": "C2", "expected": "met", "clauses": ["6.2", "Appendix 2"], "debatable": false, "why": "Technical and organisational measures matching Art 32(1)(b)-(d), detailed in Appendix 2." },
+    { "id": "D1", "expected": "met", "clauses": ["7.1"], "debatable": false, "why": "General written authorisation: 'Administrator specifically authorizes that Alaio is engaging … Sub-processors'." },
+    { "id": "D2", "expected": "met", "clauses": ["7.4"], "debatable": false, "why": "At least 10 days' notice of new sub-processors with a right to object (conditioned on GDPR applying, which is the case here)." },
+    { "id": "D3", "expected": "met", "clauses": ["7.2(a)(ii)", "7.2(b)"], "debatable": false, "why": "Art 28(3) obligations imposed on the sub-processor by written contract." },
+    { "id": "D4", "expected": "met", "clauses": ["7.2(c)"], "debatable": false, "why": "'remain fully liable for all obligations subcontracted to … the Sub-processor'." },
+    { "id": "E1", "expected": "met", "clauses": ["4.1", "4.2"], "debatable": false, "why": "Assistance with data subject requests via the functionality of the services, plus notification and cooperation." },
+    { "id": "E2", "expected": "met", "clauses": ["6.4", "10"], "debatable": false, "why": "6.4 covers Articles 32–34; clause 10 covers Articles 35–36." },
+    { "id": "F1", "expected": "partial", "clauses": ["2.5"], "debatable": false, "why": "Deletion only; no option for the controller to choose return of the data." },
+    { "id": "F2", "expected": "met", "clauses": ["2.5"], "debatable": false, "why": "'delete all Personal Data (including existing copies) … unless any applicable law requires storage'." },
+    { "id": "F3", "expected": "met", "clauses": ["9.1", "9.2"], "debatable": true, "why": "Information on compliance and security measures on request; limited to non-competitors." },
+    { "id": "F4", "expected": "partial", "clauses": ["9.2"], "debatable": true, "why": "On-site inspection only on request, subject to mutual agreement on scope/timing, reimbursement, and a non-competitor auditor." }
+  ]
+}

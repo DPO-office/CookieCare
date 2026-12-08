@@ -1,4 +1,4 @@
-import type { AnalysisSkillConfig, SkillRegimeRule } from "../../../../../../backend/src/modules/analysis/skills/runtime/catalog/types.js";
+import type { AnalysisSkillConfig, SkillRegimeRule } from "../../../../modules/analysis-legacy/skills/runtime/catalog/types.js";
 import { hashRevision, KB_SCHEMA_VERSION } from "../schemas/index.js";
 
 export interface AuthoredComparisonInput {

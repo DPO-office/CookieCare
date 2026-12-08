@@ -8,9 +8,10 @@ import { buildPdfBuffer, buildDocxBuffer } from "../services/exportService.js";
 import { encrypt, decrypt } from "../utils/crypto.js";
 import { chunkAndIndexDocument } from "../RAG/ragService.js";
 import { getOrCreateDefaultFolder } from "./folders.js";
+import { checkUploadBuffer } from "../services/documents/upload-policy.js";
+import { EmptyDocumentError, storeEphemeralDocument } from "../services/documents/ephemeral-documents.js";
 import crypto from "crypto";
-import { fileTypeFromBuffer } from "file-type";
-import { buildDocumentGraph, persistDocumentGraph } from "../modules/analysis/capabilities/ingest/document-structure/index.js";
+import { buildDocumentGraph, persistDocumentGraph } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 export const getDocuments = async (req: Request, res: Response) => {
   const userEmail = req.user!.email.toLowerCase();
@@ -285,41 +286,10 @@ export const  uploadDocument = async (req: Request, res: Response) => {
   const file = req.file;
   if (!file) return res.status(400).json({ error: "No file uploaded. Verify multipart/form-data boundary." });
 
-  const allowedMimeTypes = [
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-    'text/markdown',
-    'application/msword',
-    'application/octet-stream',
-    'text/csv',
-    'application/json'
-  ];
-
-  if (!allowedMimeTypes.includes(file.mimetype)) {
-    return res.status(400).json({ error: "Unsupported file type. Only PDF, DOCX, TXT, CSV, JSON, and Markdown are permitted for legal indexing." });
-  }
-
-  if (file.size > 25 * 1024 * 1024) { // 25MB limit
-    return res.status(400).json({ error: "File size exceeds 25MB security threshold." });
-  }
-
-  const type = await fileTypeFromBuffer(file.buffer);
-  const detectedMime = type?.mime || file.mimetype;
-
-  // 3. Strict structural enforcement: The actual file signature MUST be a valid legal layout
-  const strictAllowedMimeTypes = [
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-    'text/markdown',
-    'application/msword',
-    'text/csv',
-    'application/json'
-  ];
-
-  if (!strictAllowedMimeTypes.includes(detectedMime)) {
-    return res.status(400).json({ error: "File signature mismatch. Extension does not match content magic bytes." });
+  // Declared type, size and content signature: the same checks every document entry point uses.
+  const check = await checkUploadBuffer(file.buffer, file.mimetype, file.size);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
   }
 
   const { title, folder_id, contractType, jurisdiction } = req.body;
@@ -380,6 +350,28 @@ export const  uploadDocument = async (req: Request, res: Response) => {
       : isVaultAsset
       ? "vault_asset_source"
       : "upload";
+
+    // Fast path for ephemeral Analyze uploads: extract text right in memory and
+    // store content + original_file in ONE transaction — no jobs row, no duplicate
+    // base64 payload write, and no polling round-trips.
+    if (isEphemeral && !isVaultAsset) {
+      let stored: { fileId: string };
+      try {
+        stored = await storeEphemeralDocument({ userId, userRole, userEmail: req.user!.email, title: fileTitle,
+          buffer: file.buffer, mimeType: file.mimetype });
+      } catch (e) {
+        if (e instanceof EmptyDocumentError) return res.status(400).json({ error: e.message });
+        console.error("Database insert failed during ephemeral upload:", e);
+        throw new Error("DB_UPLOAD_FAILED");
+      }
+
+      res.status(201).json({
+        success: true,
+        file_id: stored.fileId,
+        category: systemFileType,
+      });
+      return;
+    }
 
     await withTransaction(userId, userRole, async (client) => {
       await client.query(

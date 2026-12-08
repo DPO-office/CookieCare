@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
-import { parseDocument } from "../src/modules/analysis/capabilities/ingest/document-structure/parser.js";
+import { parseDocument } from "../src/modules/analysis-legacy/capabilities/ingest/document-structure/parser.js";
 import { DoclingPdfExtractor } from "../src/mastra/knowledge-base/ingestion/extraction/docling-pdf.js";
 
 const document = { body: { self_ref: "#/body", children: [{ $ref: "#/texts/0" }] },

@@ -1,27 +1,40 @@
+import { registerCancellable, unregisterCancellable } from "../cancellation.js";
 import crypto from "crypto";
 import { pool } from "../../../config/database.js";
 import { decryptData } from "../../../utils/crypto.js";
 import { withTransaction } from "../../../utils/dbUtils.js";
 import { jobRegistry, updateJobProgress } from "../../jobQueue.js";
-import type { AnalysisState } from "../../../modules/analysis/models/analysis-state.js";
-import { analysisEntry } from "../../../modules/analysis/entry/analysis-workflow.js";
-import { applyUserAnswers } from "../../../modules/analysis/memory/conversation-store.js";
-import { toPersistedState } from "../../../modules/analysis/utils/persisted-state.js";
+import { runAnalysisTurn } from "../../../mastra/analysis/app/analysis-turn.js";
+import { analysisServices, mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
+import { extractText } from "../../../utils/extractText.js";
+import { createDriveFiles } from "../../documents/drive-files.js";
+import { createConnectedApps } from "../../connectors/analysis-apps.js";
+import type { AnalysisState } from "../../../modules/analysis-legacy/models/analysis-state.js";
+import { analysisEntry } from "../../../modules/analysis-legacy/entry/analysis-workflow.js";
+import { applyUserAnswers } from "../../../modules/analysis-legacy/memory/conversation-store.js";
+import { toPersistedState } from "../../../modules/analysis-legacy/utils/persisted-state.js";
 import {
   CLAUSE_TAXONOMY_VERSION,
-} from "../../../modules/analysis/taxonomies/clause-taxonomy.js";
-import { RISK_TAXONOMY_VERSION } from "../../../modules/analysis/taxonomies/index.js";
-import { initAgentRunState } from "../../../modules/analysis/pac/types.js";
+} from "../../../modules/analysis-legacy/taxonomies/clause-taxonomy.js";
+import { RISK_TAXONOMY_VERSION } from "../../../modules/analysis-legacy/taxonomies/index.js";
+import { initAgentRunState } from "../../../modules/analysis-legacy/pac/types.js";
 import {
   resolveAnalysisProfile,
   resolveThinkingMode,
-} from "../../../modules/analysis/pac/analysis-profile.js";
-import { sanitizeFindingsForApi, sanitizeRenderedAnalysisOutput } from "../../../modules/analysis/utils/response-safety.js";
+} from "../../../modules/analysis-legacy/pac/analysis-profile.js";
+import { sanitizeFindingsForApi, sanitizeRenderedAnalysisOutput } from "../../../modules/analysis-legacy/utils/response-safety.js";
 import {
   ensureDocumentGraph,
   graphToWorkspaceDocument,
   type CanonicalDocumentGraph,
-} from "../../../modules/analysis/capabilities/ingest/document-structure/index.js";
+} from "../../../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
+
+let drive: ReturnType<typeof createDriveFiles> | null = null;
+/** The agent's Google Drive access (one instance per process). */
+const driveFiles = () => (drive ??= createDriveFiles());
+let apps: ReturnType<typeof createConnectedApps> | null = null;
+/** The agent's connected apps (MCP; one instance per process). */
+const connectedApps = () => (apps ??= createConnectedApps());
 
 /**
  * Async job handler for Analysis PAC (coexists with legacy document_analysis).
@@ -33,6 +46,26 @@ export async function executeAnalysisPac(
 ): Promise<any> {
   if (payload.intent === "RESUME_ASK") {
     return handleResumeAsk(jobId, userId, payload);
+  }
+  // Feature flag: the Mastra lead agent answers the same screen (it asks its questions in the chat, never RESUME_ASK).
+  if (mastraAnalysisEnabled()) {
+    const services = await analysisServices({ extract: extractText, driveFiles: driveFiles(), connectedApps: connectedApps() });
+    const abortSignal = registerCancellable(jobId, userId);
+    try {
+    return await runAnalysisTurn(services, userId, {
+      instruction: String(payload.instruction || ""),
+      ...(Array.isArray(payload.documentIds) ? { documentIds: payload.documentIds.map(String) } : {}),
+      ...(payload.sessionId ? { sessionId: String(payload.sessionId) } : {}),
+      ...(payload.documentRoles && typeof payload.documentRoles === "object" ? { documentRoles: payload.documentRoles } : {}),
+      ...(payload.settings && typeof payload.settings === "object" ? { settings: payload.settings } : {}),
+      ...(typeof payload.skillId === "string" && payload.skillId ? { skillId: payload.skillId } : {}),
+    }, {
+      progress: (percent, message) => updateJobProgress(jobId, userId, percent, message),
+      onToken: delta => jobRegistry.broadcastToken(userId, jobId, delta),
+      onStep: step => jobRegistry.broadcastTraceStep(userId, jobId, step),
+      abortSignal,
+    });
+    } finally { unregisterCancellable(jobId); }
   }
   return handleCreate(jobId, userId, payload);
 }

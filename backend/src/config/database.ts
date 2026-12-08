@@ -47,16 +47,26 @@ if (isNeon && isPooler && !connectionString.includes("pgbouncer=true")) {
   connectionString += (connectionString.includes("?") ? "&" : "?") + "pgbouncer=true";
 }
 
+const envPoolMax = Number(process.env.DB_POOL_MAX);
+const poolMax = Number.isFinite(envPoolMax) && envPoolMax > 0
+  ? envPoolMax
+  : isNeon || config.nodeEnv !== "production"
+    ? 8
+    : 20;
+
 export const pool = config.skipDb
   ? createStubPool()
   : new Pool({
       connectionString,
       ssl: wantsSsl ? { rejectUnauthorized: config.nodeEnv === "production" } : undefined,
-      max: isNeon ? 8 : 20,
-      idleTimeoutMillis: isNeon ? 10000 : 30000,
-      connectionTimeoutMillis: 60000,
+      max: poolMax,
+      idleTimeoutMillis:
+        Number(process.env.DB_IDLE_TIMEOUT_MS) ||
+        (isNeon ? 10000 : config.nodeEnv !== "production" ? 15000 : 30000),
+      connectionTimeoutMillis: 30000,
       keepAlive: true,
-      keepAliveInitialDelayMillis: 10000,
+      keepAliveInitialDelayMillis: 5000,
+      query_timeout: Number(process.env.DB_QUERY_TIMEOUT_MS) || 60000,
     });
 
 if (!config.skipDb) {
@@ -72,6 +82,101 @@ if (!config.skipDb) {
       console.error("Unexpected database client error:", err.message);
     });
   });
+}
+
+const TRANSIENT_DB_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "57P01",
+  "57P02",
+  "57P03",
+  "08000",
+  "08001",
+  "08003",
+  "08004",
+  "08006",
+  "08007",
+]);
+
+const TRANSIENT_DB_MESSAGE_RE =
+  /connection terminated unexpectedly|connection terminated due to connection timeout|client has encountered a connection error|server closed the connection unexpectedly|the database system is starting up|terminating connection due to|socket hang up|read ECONNRESET|write EPIPE|write ECONNRESET|timeout exceeded when trying to connect/i;
+
+function matchesTransientDbError(candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== "object") return false;
+  const record = candidate as { code?: unknown; message?: unknown };
+  if (typeof record.code === "string" && TRANSIENT_DB_CODES.has(record.code)) {
+    return true;
+  }
+  if (typeof record.message === "string" && TRANSIENT_DB_MESSAGE_RE.test(record.message)) {
+    return true;
+  }
+  return false;
+}
+
+/** Returns true when a DB error indicates a dropped socket or transient disconnect safe to retry. */
+export function isTransientDbError(err: unknown): boolean {
+  if (matchesTransientDbError(err)) return true;
+  if (err && typeof err === "object" && "cause" in err) {
+    return matchesTransientDbError((err as { cause?: unknown }).cause);
+  }
+  return false;
+}
+
+export interface DbRetryOptions {
+  attempts?: number;
+  baseDelayMs?: number;
+  label?: string;
+}
+
+/** Retries an operation on transient DB socket/connection failures with bounded exponential backoff. */
+export async function withDbRetry<T>(
+  fn: () => Promise<T>,
+  options: DbRetryOptions = {}
+): Promise<T> {
+  const attempts = Math.max(1, options.attempts ?? 3);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 250);
+  const label = options.label ? ` (${options.label})` : "";
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt < attempts && isTransientDbError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[db] transient error${label}, retrying (${attempt}/${attempts - 1}): ${msg}`
+        );
+        const delayMs = Math.min(2000, baseDelayMs * 2 ** (attempt - 1));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Wraps a queryable target so each query retries transient disconnects while calling
+ * target.query dynamically at invocation time (preserving initQueryLogger patching).
+ */
+export function createRetryingQueryable<
+  T extends { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> }
+>(
+  target: T,
+  label = "query"
+): { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> } {
+  return {
+    query(sql: string, params?: unknown[]): Promise<{ rows: any[] }> {
+      return withDbRetry(
+        () => (params === undefined ? target.query(sql) : target.query(sql, params)),
+        { label }
+      );
+    },
+  };
 }
 
 export function isDatabaseQuotaError(err: unknown): boolean {

@@ -3,31 +3,31 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { segmentDocument, resolveSpan } from "../src/modules/analysis/segmentation/segment-document.js";
+import { segmentDocument, resolveSpan } from "../src/modules/analysis-legacy/segmentation/segment-document.js";
 import {
   isClauseTaxonomyId,
   CLAUSE_TAXONOMY_VERSION,
-} from "../src/modules/analysis/taxonomies/clause-taxonomy.js";
+} from "../src/modules/analysis-legacy/taxonomies/clause-taxonomy.js";
 import {
   isRiskTaxonomyId,
   RISK_TAXONOMY_VERSION,
-} from "../src/modules/analysis/taxonomies/index.js";
+} from "../src/modules/analysis-legacy/taxonomies/index.js";
 import {
   nextPhaseAfterPlan,
   nextPhaseAfterAct,
   nextPhaseAfterCritique,
-} from "../src/modules/analysis/pac/transitions.js";
-import { initAgentRunState } from "../src/modules/analysis/pac/types.js";
-import { isOutOfScope } from "../src/modules/analysis/pac/policy.js";
-import type { AnalysisState } from "../src/modules/analysis/models/analysis-state.js";
-import type { CritiqueReport } from "../src/modules/analysis/models/critique-report.js";
-import { heuristicClassify, LEGAL_ADVICE_RE } from "../src/modules/analysis/capabilities/plan/intent-heuristics.js";
-import { buildActGraph } from "../src/modules/analysis/skills/runtime/graph/build-act-graph.js";
-import { getSkillById } from "../src/modules/analysis/skills/runtime/catalog/registry.js";
+} from "../src/modules/analysis-legacy/pac/transitions.js";
+import { initAgentRunState } from "../src/modules/analysis-legacy/pac/types.js";
+import { isOutOfScope } from "../src/modules/analysis-legacy/pac/policy.js";
+import type { AnalysisState } from "../src/modules/analysis-legacy/models/analysis-state.js";
+import type { CritiqueReport } from "../src/modules/analysis-legacy/models/critique-report.js";
+import { heuristicClassify, LEGAL_ADVICE_RE } from "../src/modules/analysis-legacy/capabilities/plan/intent-heuristics.js";
+import { buildActGraph } from "../src/modules/analysis-legacy/skills/runtime/graph/build-act-graph.js";
+import { getSkillById } from "../src/modules/analysis-legacy/skills/runtime/catalog/registry.js";
 import {
   LEGAL_ADVICE_DECLINE_MESSAGE,
   type IntentClassification,
-} from "../src/modules/analysis/models/intent.js";
+} from "../src/modules/analysis-legacy/models/intent.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(

@@ -67,30 +67,33 @@ const INDEX_HEADER = /^(#|no\.?|s\.?\s*no\.?|sr\.?\s*no\.?)$/i;
  * come before shorter ones (e.g. "substantially compliant" before "compliant").
  */
 const STATUS_PATTERNS: Array<{ pattern: RegExp; variant: string }> = [
-  // ── Green ──────────────────────────────────────────────────────────────
-  { pattern: /\bsubstantially\s+(adequate|compliant)\b/i,   variant: "green" },
-  { pattern: /\bpresent\s+[&and]+\s+adequate\b/i,           variant: "green" },
-  { pattern: /\badequate[,\s]+subject\b/i,                  variant: "green" },
-  { pattern: /\b(fully\s+)?compliant\b/i,                   variant: "green" },
-  { pattern: /\bpresent\s+&\s+adequate\b/i,                 variant: "green" },
-  { pattern: /\b(strong|adequate|sufficient|satisf|met)\b/i, variant: "green" },
+  // ── Grey — not applicable ───────────────────────────────────────────────
+  { pattern: /\b(not\s+applicable|n\/a)\b/i,                             variant: "grey" },
 
   // ── Yellow — conditional / partial ─────────────────────────────────────
-  { pattern: /\bconditionally\s+(compliant|adequate)\b/i,   variant: "yellow" },
-  { pattern: /\bpartial(?:ly)?\s+(adequate|covered)\b/i,    variant: "yellow" },
-  { pattern: /\bminor\s+(gap|drafting)\b/i,                 variant: "yellow" },
-  { pattern: /\b(conditional|partial|incomplete)\b/i,       variant: "yellow" },
+  { pattern: /\bconditionally\s+(compliant|adequate)\b/i,                 variant: "yellow" },
+  { pattern: /\bpartial(?:ly)?\s+(adequate|covered|present|met|addressed)\b/i, variant: "yellow" },
+  { pattern: /\bminor\s+(gap|drafting)\b/i,                               variant: "yellow" },
+  { pattern: /\b(conditional|partial|incomplete)\b/i,                     variant: "yellow" },
 
-  // ── Orange — needs attention ────────────────────────────────────────────
-  { pattern: /\bgap\s*[/\/]\s*not\s+fully\s+specified\b/i,  variant: "orange" },
-  { pattern: /\bneeds?\s+(clarification|verification|review)\b/i, variant: "orange" },
-  { pattern: /\bnot\s+(fully\s+)?(verifiable|specified)\b/i, variant: "orange" },
-  { pattern: /\b(gap|unclear|needs\s+improvement)\b/i,      variant: "orange" },
+  // ── Orange — needs attention / review ──────────────────────────────────
+  { pattern: /\bgap\s*[/\/]\s*not\s+fully\s+specified\b/i,                variant: "orange" },
+  { pattern: /\b(?:requires?|needs?)\s+(?:further\s+)?(clarification|verification|review)\b/i, variant: "orange" },
+  { pattern: /\b(review\s+required|pending\s+review|verification\s+(?:needed|required|incomplete))\b/i, variant: "orange" },
+  { pattern: /\bnot\s+(fully\s+)?(verifiable|specified)\b/i,              variant: "orange" },
+  { pattern: /\b(unclear|needs\s+improvement)\b/i,                        variant: "orange" },
 
-  // ── Red — non-compliant / missing ───────────────────────────────────────
-  { pattern: /\bcannot\s+determine\b/i,                     variant: "red" },
-  { pattern: /\bnot\s+(adequately\s+)?specified\b/i,        variant: "red" },
-  { pattern: /\b(non[\s-]?compliant|missing|absent|failed?)\b/i, variant: "red" },
+  // ── Red — non-compliant / gap / missing ────────────────────────────────
+  { pattern: /\bcannot\s+determine\b/i,                                   variant: "red" },
+  { pattern: /\bnot\s+(adequately\s+)?(specified|present|met|addressed)\b/i, variant: "red" },
+  { pattern: /\b(non[\s-]?compliant|missing|absent|failed?|gap)\b/i,     variant: "red" },
+
+  // ── Green — present / compliant ────────────────────────────────────────
+  { pattern: /\bsubstantially\s+(adequate|compliant)\b/i,                 variant: "green" },
+  { pattern: /\bpresent\s+[&and]+\s+adequate\b/i,                         variant: "green" },
+  { pattern: /\badequate[,\s]+subject\b/i,                                variant: "green" },
+  { pattern: /\b(fully\s+)?compliant\b/i,                                 variant: "green" },
+  { pattern: /\b(present|addressed|strong|adequate|sufficient|satisf|met)\b/i, variant: "green" },
 ];
 
 /**
@@ -228,12 +231,14 @@ function injectClauseToggles(
 
 const COMPLIANCE_STATUS: Array<{ pattern: RegExp; mark: string }> = [
   { pattern: /^verification incomplete$/i, mark: "🔍" },
+  { pattern: /^requires? review$/i, mark: "🔍" },
+  { pattern: /^review required$/i, mark: "🔍" },
   { pattern: /^cannot determine$/i, mark: "❓" },
   { pattern: /^not applicable$/i, mark: "○" },
   { pattern: /^judgment required$/i, mark: "⚖️" },
   { pattern: /^conflicting$/i, mark: "⚡" },
   { pattern: /^partial$/i, mark: "⚠️" },
-  { pattern: /^gap$/i, mark: "⚠️" },
+  { pattern: /^gap$/i, mark: "❌" },
   { pattern: /^present$/i, mark: "✅" },
 ];
 
@@ -479,6 +484,114 @@ function summarizeAnswer(html: string): string {
   );
 }
 
+function decodeBasicEntities(str: string): string {
+  return str
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+}
+
+function escapeHtmlText(str: string): string {
+  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function splitUrlTrailing(raw: string): { url: string; trailing: string } {
+  let url = raw;
+  let trailing = "";
+  while (url.length > 0) {
+    const last = url[url.length - 1]!;
+    if (/[.,;:!?]/.test(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (url.match(/\(/g) ?? []).length;
+      const closes = (url.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+/**
+ * Make external URLs cleanly clickable and safe across Markdown links, bare domains,
+ * and URL-only inline `<code>` spans (leaving `<pre>` blocks untouched).
+ */
+function enhanceExternalLinks(html: string): string {
+  const blocks = html.split(/(<pre\b[\s\S]*?<\/pre>)/gi);
+  for (let i = 0; i < blocks.length; i += 2) {
+    let chunk = blocks[i];
+    if (!chunk) continue;
+
+    chunk = chunk.replace(
+      /<code>\s*((?:https?:\/\/|www\.)[^\s<>"'`…]+?)\s*<\/code>/gi,
+      (full, rawInner: string) => {
+        const decoded = decodeBasicEntities(rawInner).trim();
+        if (!decoded || /[\s"'<>`]/.test(decoded)) return full;
+        const { url, trailing } = splitUrlTrailing(decoded);
+        if (!url) return full;
+        const href = /^www\./i.test(url) ? `https://${url}` : url;
+        return `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer" class="md-ext-link" title="${escapeAttr(href)}">${escapeHtmlText(url)}</a>${escapeHtmlText(trailing)}`;
+      }
+    );
+
+    chunk = chunk.replace(
+      /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
+      (full, rawAttrs: string, inner: string) => {
+        const hrefMatch = rawAttrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+        if (!hrefMatch) return full;
+        const rawHref = decodeBasicEntities((hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "").trim());
+        const schemeCheck = rawHref.replace(/[\s\u0000-\u001F]+/g, "").toLowerCase();
+        if (/^(?:javascript|vbscript|data):/.test(schemeCheck)) {
+          return `<span>${inner}</span>`;
+        }
+        if (!/^https?:\/\//i.test(rawHref)) {
+          return full;
+        }
+        const visibleText = stripTags(inner);
+        const href =
+          rawHref.startsWith("http://") && !visibleText.toLowerCase().startsWith("http://")
+            ? `https://${rawHref.slice(7)}`
+            : rawHref;
+
+        let attrs = rawAttrs
+          .replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `href="${escapeAttr(href)}"`)
+          .replace(/\s*\btarget\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+          .replace(/\s*\brel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+
+        if (/\bclass\s*=\s*"([^"]*)"/i.test(attrs)) {
+          attrs = attrs.replace(/\bclass\s*=\s*"([^"]*)"/i, (_, cls: string) =>
+            cls.split(/\s+/).includes("md-ext-link") ? `class="${cls}"` : `class="${cls} md-ext-link"`
+          );
+        } else if (/\bclass\s*=\s*'([^']*)'/i.test(attrs)) {
+          attrs = attrs.replace(/\bclass\s*=\s*'([^']*)'/i, (_, cls: string) =>
+            cls.split(/\s+/).includes("md-ext-link") ? `class="${cls}"` : `class="${cls} md-ext-link"`
+          );
+        } else {
+          attrs += ` class="md-ext-link"`;
+        }
+
+        if (!/\btitle\s*=/i.test(attrs)) {
+          attrs += ` title="${escapeAttr(href)}"`;
+        }
+
+        return `<a${attrs} target="_blank" rel="noopener noreferrer">${inner}</a>`;
+      }
+    );
+
+    blocks[i] = chunk;
+  }
+  return blocks.join("");
+}
+
 function escapeAttr(str: string): string {
   return str
     .replace(/&/g, "&amp;")
@@ -495,12 +608,13 @@ function escapeAttr(str: string): string {
  */
 function autoBoldKeyTerms(html: string): string {
   return replaceTextInHtml(html, (text, tag) => {
-    // Skip bolding inside headings, table headers, superscript badges, and existing strong tags
+    // Skip bolding inside headings, table headers, superscript badges, links, and existing strong tags
     if (
       tag.startsWith("h") ||
       tag === "th" ||
       tag === "sup" ||
-      tag === "strong"
+      tag === "strong" ||
+      tag === "a"
     ) {
       return text;
     }
@@ -628,7 +742,7 @@ export function markdownToHtml(markdown: string): string {
   const cleaned = stripDocumentTitles(stripOuterCodeFences(markdown));
   // Compliance prose has already passed the locked-finding report validator.
   // Keep its reader-facing executive summary instead of replacing it with table counts.
-  const html = autoBoldKeyTerms(injectCitationBadges(omitSources(wrapCompoundAnalysis(wrapTables(md.render(cleaned))))));
+  const html = autoBoldKeyTerms(injectCitationBadges(omitSources(wrapCompoundAnalysis(wrapTables(enhanceExternalLinks(md.render(cleaned)))))));
 
   if (markdownHtmlCache.size >= MARKDOWN_CACHE_MAX) {
     const oldest = markdownHtmlCache.keys().next().value;

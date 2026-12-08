@@ -1,34 +1,14 @@
 import { pool } from "../src/config/database.js";
 import { config } from "../src/config/index.js";
 import argon2 from "argon2";
+import type { PoolClient } from "pg";
+import { applyDatabaseMigrations, type DatabaseMigration } from "./databaseMigrations.js";
+import { applyConnectorsLeaseSchema, applyConnectorsSchema } from "../src/platform/connectors/store/schema.js";
+import { applyMcpSchema } from "../src/platform/connectors/mcp/server-store.js";
 
-async function connectWithRetry(retries = 5, delay = 2000): Promise<any> {
-  for (let i = 0; i < retries; i++) {
-    try {
-      const client = await pool.connect();
-      console.log("Connected to database.");
-      return client;
-    } catch (err: any) {
-      const isLast = i === retries - 1;
-      const message = err.message || "";
-      const isRetryable =
-        message.includes("ECONNRESET") ||
-        message.includes("Connection terminated") ||
-        message.includes("connection timeout") ||
-        message.includes("ETIMEDOUT") ||
-        message.includes("socket hang up");
-
-      if (isLast || !isRetryable) {
-        throw err;
-      }
-
-      console.warn(`Database connection attempt ${i + 1} failed: ${message}. Retrying in ${delay}ms...`);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      delay *= 2;
-    }
-  }
-
-  throw new Error("Failed to connect to database after retries");
+function isConnectionFailure(err: any): boolean {
+  return /^(08|57P0[123]$|ECONNRESET$|ECONNREFUSED$|ETIMEDOUT$|EPIPE$)/.test(String(err?.code ?? "")) ||
+    /connection (?:terminated|timeout|error)|not queryable|socket hang up|ECONNRESET|ETIMEDOUT/i.test(err?.message ?? "");
 }
 
 async function queryWithTimeout(
@@ -63,6 +43,7 @@ async function ensureVectorExtension(client: any): Promise<void> {
     }
     console.log("pgvector extension is available.");
   } catch (err: any) {
+    if (isConnectionFailure(err)) throw err;
     throw new Error(`pgvector extension is required: ${err.message || err}`);
   }
 }
@@ -74,40 +55,41 @@ async function ensureVectorExtension(client: any): Promise<void> {
 // database and one that has been running in production for months.
 //
 // NEW databases:  setupDb() calls this after completing the full schema setup.
-// EXISTING databases: setupDb() calls this instead of early-returning, so any
-//                     column added after the initial schema creation is picked
-//                     up automatically on the next `npm run dev` / deploy.
-//
-// Rules for adding migrations here:
-//   - Always use IF NOT EXISTS / ON CONFLICT DO NOTHING / idempotent guards.
-//   - Never DROP or TRUNCATE a column or table.
-//   - Always supply a safe DEFAULT for new NOT NULL columns.
-async function runIdempotentMigrations(client: any): Promise<void> {
+// For existing databases, version 001 reconciles these legacy upgrades once.
+// Put future schema changes in a new version in the migrations list.
+async function runIdempotentMigrations(client: Pick<PoolClient, "query">): Promise<boolean> {
   console.log("Running idempotent column migrations...");
 
-  const safeQuery = async (sql: string) => {
+  let complete = true;
+  const bestEffort = async (run: () => Promise<void>, allowedErrors: string[] = []) => {
+    await client.query("SAVEPOINT legacy_migration");
     try {
-      await queryWithTimeout(client, sql, undefined, 5000);
+      await run();
     } catch (err: any) {
+      if (isConnectionFailure(err)) throw err;
+      await client.query("ROLLBACK TO SAVEPOINT legacy_migration");
+      if (!allowedErrors.includes(err.code)) complete = false;
       console.warn(`[migrations] Non-fatal migration statement skipped (${err.message}).`);
     }
+    await client.query("RELEASE SAVEPOINT legacy_migration");
   };
+  const safeQuery = (sql: string, allowedErrors?: string[]) => bestEffort(async () => {
+    await queryWithTimeout(client, sql, undefined, 5000);
+  }, allowedErrors);
 
   // Lock timeout so migration statements do not hang if another session holds a lock
-  await safeQuery("SET lock_timeout = '3s';");
+  await client.query("SET LOCAL lock_timeout = '3s';");
 
   // Embedding column type upgrade
-  try {
+  await bestEffort(async () => {
     const embeddingTypeResult = await queryWithTimeout(client, `
       SELECT data_type FROM information_schema.columns
       WHERE table_name = 'legal_document_chunks' AND column_name = 'embedding'
     `, undefined, 5000);
     if (embeddingTypeResult.rows.length === 0 || embeddingTypeResult.rows[0].data_type !== 'USER-DEFINED') {
-      await safeQuery("ALTER TABLE legal_document_chunks ALTER COLUMN embedding TYPE vector(768) USING embedding::vector(768);");
+      await queryWithTimeout(client, "ALTER TABLE legal_document_chunks ALTER COLUMN embedding TYPE vector(768) USING embedding::vector(768);", undefined, 5000);
     }
-  } catch (err: any) {
-    console.warn(`[migrations] Skipping embedding type upgrade: ${err.message}`);
-  }
+  });
 
   // jobs table columns added post-initial-setup
   await safeQuery(`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result JSONB DEFAULT NULL;`);
@@ -133,9 +115,13 @@ async function runIdempotentMigrations(client: any): Promise<void> {
   `);
 
   // Negotiate: original file storage
-  await safeQuery(`
-    ALTER TABLE files ADD COLUMN IF NOT EXISTS original_file TEXT DEFAULT NULL;
+  const originalFileColumn = await client.query(`
+    SELECT 1 FROM pg_attribute WHERE attrelid = 'files'::regclass
+      AND attname = 'original_file' AND NOT attisdropped
   `);
+  if (!originalFileColumn.rowCount) {
+    await client.query("ALTER TABLE files ADD COLUMN IF NOT EXISTS original_file TEXT DEFAULT NULL");
+  }
 
   await client.query(`
     CREATE TABLE IF NOT EXISTS document_structure_artifacts (
@@ -160,19 +146,41 @@ async function runIdempotentMigrations(client: any): Promise<void> {
       UNIQUE(version_id, schema_version, parser_version)
     );
   `);
-  await client.query(`ALTER TABLE document_structure_artifacts ADD COLUMN IF NOT EXISTS identity_status VARCHAR(32) NOT NULL DEFAULT 'unverified';`);
-  await client.query(`ALTER TABLE document_structure_artifacts ADD COLUMN IF NOT EXISTS identity_summary JSONB NOT NULL DEFAULT '{}'::jsonb;`);
-  await client.query(`ALTER TABLE document_structure_artifacts ENABLE ROW LEVEL SECURITY;`);
-  await client.query(`DROP POLICY IF EXISTS document_structure_artifacts_tenant_isolation ON document_structure_artifacts;`);
+  // Even ADD COLUMN IF NOT EXISTS requests an exclusive table lock.
+  const artifactColumns = await client.query(`
+    SELECT attname FROM pg_attribute
+    WHERE attrelid = 'document_structure_artifacts'::regclass AND NOT attisdropped
+      AND attname IN ('identity_status', 'identity_summary')
+  `);
+  const columns = new Set(artifactColumns.rows.map((row: { attname: string }) => row.attname));
+  if (!columns.has("identity_status")) {
+    await client.query(`ALTER TABLE document_structure_artifacts ADD COLUMN IF NOT EXISTS identity_status VARCHAR(32) NOT NULL DEFAULT 'unverified';`);
+  }
+  if (!columns.has("identity_summary")) {
+    await client.query(`ALTER TABLE document_structure_artifacts ADD COLUMN IF NOT EXISTS identity_summary JSONB NOT NULL DEFAULT '{}'::jsonb;`);
+  }
   await client.query(`
-    CREATE POLICY document_structure_artifacts_tenant_isolation ON document_structure_artifacts
-    USING (
-      user_id = current_setting('app.current_user_id', true) OR
-      current_setting('app.current_user_role', true) = 'ADMIN'
-    );
+    DO $migration$
+    BEGIN
+      IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'document_structure_artifacts'::regclass) THEN
+        ALTER TABLE document_structure_artifacts ENABLE ROW LEVEL SECURITY;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_policy WHERE polrelid = 'document_structure_artifacts'::regclass
+          AND polname = 'document_structure_artifacts_tenant_isolation'
+          AND polcmd = '*' AND polpermissive AND polroles = ARRAY[0::oid]
+          AND polwithcheck IS NULL
+          AND pg_get_expr(polqual, polrelid) = $expected$(((user_id)::text = current_setting('app.current_user_id'::text, true)) OR (current_setting('app.current_user_role'::text, true) = 'ADMIN'::text))$expected$
+      ) THEN
+        DROP POLICY IF EXISTS document_structure_artifacts_tenant_isolation ON document_structure_artifacts;
+        CREATE POLICY document_structure_artifacts_tenant_isolation ON document_structure_artifacts
+        USING (user_id = current_setting('app.current_user_id', true) OR
+               current_setting('app.current_user_role', true) = 'ADMIN');
+      END IF;
+    END $migration$;
   `);
 
-  try {
+  await bestEffort(async () => {
     await client.query(`
       CREATE TABLE IF NOT EXISTS document_evidence_embeddings (
         user_id VARCHAR(255) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -202,10 +210,7 @@ async function runIdempotentMigrations(client: any): Promise<void> {
         current_setting('app.current_user_role', true) = 'ADMIN'
       );
     `);
-  } catch (err: any) {
-    // Keep compliance available in sparse-only mode when pgvector is absent.
-    console.warn(`[migrations] Skipping document evidence embedding cache: ${err.message}`);
-  }
+  });
 
   // playbook_rules: provenance columns added after initial schema creation.
   //
@@ -243,30 +248,20 @@ async function runIdempotentMigrations(client: any): Promise<void> {
       FOREIGN KEY (library_item_id)
       REFERENCES library_items(id)
       ON DELETE CASCADE;
-  `);
+  `, ["42710", "23503"]); // Already present, or optional on databases with legacy orphans.
 
-  console.log("Idempotent column migrations applied.");
+  await client.query(`
+    CREATE INDEX IF NOT EXISTS jobs_analysis_history_user_created_idx
+    ON jobs (user_id, created_at DESC)
+    WHERE type = 'analysis_pac' AND status IN ('completed', 'failed')
+  `);
+  return complete;
 }
 
-async function setupDb() {
-  if (config.skipDb) {
-    console.log("SKIP_DB=true — skipping database setup.");
-    return;
-  }
-
-  const client = await connectWithRetry();
-  let inTransaction = false;
-  let timedOut = false;
-
-  try {
+async function applyLegacySetup(client: Pick<PoolClient, "query">): Promise<void | false> {
+    let complete: boolean;
     await ensureVectorExtension(client);
-    // SET LOCAL must live inside a transaction — Neon pooler / PgBouncer
-    // discards session SET between queries.
     console.log("Checking whether the schema already exists...");
-    await queryWithTimeout(client, "BEGIN", undefined, 8000);
-    inTransaction = true;
-    await client.query("SET LOCAL lock_timeout = '8s'");
-    await client.query("SET LOCAL statement_timeout = '15s'");
 
     const existing = await queryWithTimeout(
       client,
@@ -277,18 +272,9 @@ async function setupDb() {
     const schemaReady = Boolean(existing.rows[0]?.users_table);
 
     if (schemaReady) {
-      // Do not ALTER TABLE on every `npm run dev`. ADD COLUMN takes an
-      // AccessExclusiveLock and will fail (or hang) if another session is
-      // idle-in-transaction — which is exactly how the previous setup freeze
-      // left the database.
-      await client.query("COMMIT");
-      inTransaction = false;
       console.log("Database schema already present — running idempotent column migrations.");
-      await runIdempotentMigrations(client);
+      complete = await runIdempotentMigrations(client);
     } else {
-
-    await client.query("COMMIT");
-    inTransaction = false;
 
     const seedAdminEmail = process.env.LORA_SEED_ADMIN_EMAIL?.trim();
     const seedAdminPassword = process.env.LORA_SEED_ADMIN_PASSWORD;
@@ -297,10 +283,6 @@ async function setupDb() {
     }
 
     console.log("Starting first-time database setup...");
-    await queryWithTimeout(client, "BEGIN", undefined, 8000);
-    inTransaction = true;
-    await client.query("SET LOCAL lock_timeout = '8s'");
-    await client.query("SET LOCAL statement_timeout = '60s'");
 
     // Tables Creation
     await client.query(`
@@ -614,7 +596,7 @@ async function setupDb() {
     // Idempotent column migrations — shared with the existing-database path.
     // These are all ADD COLUMN IF NOT EXISTS / idempotent guards so running
     // them on a brand-new schema is safe and produces the same final state.
-    await runIdempotentMigrations(client);
+    complete = await runIdempotentMigrations(client);
 
     // Seed Admin
     const hashedSeedPassword = await argon2.hash(seedAdminPassword);
@@ -662,9 +644,6 @@ async function setupDb() {
       `);
     }
 
-    await client.query("COMMIT");
-    inTransaction = false;
-    console.log("Database schema created.");
     }
 
     // ── Seed Prompt & Question Library items (idempotent) ─────────────────
@@ -674,7 +653,7 @@ async function setupDb() {
     const admin = await client.query("SELECT 1 FROM users WHERE id = $1", [adminId]);
     if (!admin.rowCount) {
       console.log("Seed admin is absent; skipping optional prompt and question library seeds.");
-      return;
+      return complete ? undefined : false;
     }
 
     const prompts = [
@@ -722,24 +701,28 @@ async function setupDb() {
     }
 
     console.log("Prompt and Question library seeds applied.");
-    console.log("Database setup successful.");
+    return complete ? undefined : false;
+}
 
+// Keep the legacy baseline stable. Add a new version for each future database change.
+const migrations: readonly DatabaseMigration[] = [
+  { version: "001_legacy_setup", apply: applyLegacySetup },
+  { version: "002_connectors", apply: applyConnectorsSchema },
+  { version: "003_mcp_connectors", apply: applyMcpSchema },
+  { version: "004_connector_refresh_lease", apply: applyConnectorsLeaseSchema },
+];
+
+async function setupDb(): Promise<void> {
+  if (config.skipDb) {
+    console.log("SKIP_DB=true — skipping database setup.");
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await applyDatabaseMigrations(client, migrations);
   } catch (err: any) {
-    timedOut = /timed out/i.test(err?.message || "");
-    if (inTransaction) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        // Connection may already be dead after a timeout.
-      }
-      inTransaction = false;
-    }
     console.error("Database setup failed:", err?.message || err);
-    if (timedOut) {
-      console.error(
-        "A previous Node process is likely holding a database lock. Stop the frozen `npm run dev` with Ctrl+C, then retry."
-      );
-    }
     throw err;
   } finally {
     try {
@@ -747,15 +730,22 @@ async function setupDb() {
     } catch {
       // ignore
     }
-    try {
-      await Promise.race([
-        pool.end(),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
-      ]);
-    } catch {
-      // ignore
-    }
   }
 }
 
-await setupDb();
+try {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await setupDb();
+      break;
+    } catch (err: any) {
+      const lockTimeout = err?.code === "55P03";
+      if (attempt >= 5 || (!lockTimeout && !isConnectionFailure(err))) throw err;
+      const delay = 2000 * 2 ** (attempt - 1);
+      console.warn(`${lockTimeout ? "Migration lock is busy." : "Database connection unavailable."} Retrying setup with a fresh connection in ${delay}ms.`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+} finally {
+  await pool.end();
+}

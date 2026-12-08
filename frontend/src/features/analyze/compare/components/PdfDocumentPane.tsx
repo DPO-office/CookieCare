@@ -69,10 +69,11 @@ async function getPdfJs() {
 
 export interface PdfDocumentPaneProps {
   file: File | null | undefined;
-  label: "Original" | "Modified";
+  label: "Original" | "Modified" | "Source";
   filename: string;
   side: "A" | "B";
   activeClause: CompareClauseRecord | null;
+  citation?: { page: number; text: string };
   /** Change classification for the selected finding (drives active highlight color). */
   activeClassification?: string | null;
   /**
@@ -96,6 +97,26 @@ export interface PdfDocumentPaneProps {
   pdfMap: PdfPageMap | null;
   mapStatus: "idle" | "loading" | "ready" | "error";
   mapError: string | null;
+  /** Hide the built-in filename/label header bar (for embedded panels like SourcePane) and float zoom controls. */
+  hideHeader?: boolean;
+}
+
+function citationItems(citation: { page: number; text: string }, map: PdfPageMap | null): PdfTextItem[] {
+  const items = map?.pages[citation.page - 1]?.textItems ?? [];
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s\u00ad]/g, "");
+  const needle = normalize(citation.text);
+  if (!needle) return [];
+  const spans = items.map(item => normalize(item.str));
+  const pageText = spans.join("");
+  const start = pageText.indexOf(needle);
+  if (start === -1 || pageText.indexOf(needle, start + 1) !== -1) return [];
+  let offset = 0;
+  return items.filter((_, i) => {
+    const next = offset + spans[i]!.length;
+    const overlap = next > offset && offset < start + needle.length && next > start;
+    offset = next;
+    return overlap;
+  });
 }
 
 /**
@@ -599,6 +620,7 @@ export function PdfDocumentPane({
   label,
   filename,
   activeClause,
+  citation,
   activeClassification = null,
   changedWords = null,
   atomicSnippets = null,
@@ -606,6 +628,7 @@ export function PdfDocumentPane({
   clauseClassifications,
   allClauses,
   pdfMap,
+  hideHeader = false,
 }: PdfDocumentPaneProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -628,24 +651,23 @@ export function PdfDocumentPane({
   const { status: docStatus, pages: pdfPages, error: docError } = usePdfDoc(file);
 
   // ── Dynamic scale — derived from the scroll container's measured width ───
-  // We observe the scroll container with ResizeObserver. On each resize we
-  // re-compute the scale so that the page fills the available width exactly.
-  // PDF viewport at scale=1 for A4 is 595 px wide; we use the first loaded
-  // page's natural width as the reference so it works for any page size.
+  // Re-attach once docStatus becomes "ready" because scrollRef is not mounted
+  // during the loading state. Use el.clientWidth (excludes vertical scrollbar,
+  // includes px-4 padding) so subtracting PDF_HORIZONTAL_PADDING fits cleanly
+  // with zero horizontal overflow.
   const [paneWidth, setPaneWidth] = useState<number>(0);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? el.clientWidth;
-      setPaneWidth(w);
-    });
+    const measure = () => {
+      if (el.clientWidth > 0) setPaneWidth(el.clientWidth);
+    };
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    // Seed immediately — ResizeObserver fires asynchronously on first attach
-    setPaneWidth(el.clientWidth);
+    measure();
     return () => ro.disconnect();
-  }, []);
+  }, [docStatus]);
 
   // Natural (scale=1) page width of the first page — used as the scale reference.
   const naturalPageWidth = useMemo(() => {
@@ -662,7 +684,7 @@ export function PdfDocumentPane({
    */
   const pdfScale = useMemo(() => {
     if (!naturalPageWidth || paneWidth <= 0) return PDF_SCALE_FALLBACK * zoom;
-    const available = paneWidth - PDF_HORIZONTAL_PADDING;
+    const available = Math.max(120, paneWidth - PDF_HORIZONTAL_PADDING - 2);
     const autoFit = Math.min(available / naturalPageWidth, PDF_SCALE_MAX);
     return autoFit * zoom;
   }, [naturalPageWidth, paneWidth, zoom]);
@@ -701,8 +723,12 @@ export function PdfDocumentPane({
   }, []);
 
   // Phase 1: react to every activeClause change (not just activePage number changes)
+  const activeItems = useMemo(
+    () => citation ? citationItems(citation, pdfMap) : resolveClauseTextItems(activeClause, pdfMap),
+    [activeClause, citation, pdfMap]
+  );
   useEffect(() => {
-    if (!activeClause) {
+    if (!activeClause && !citation) {
       pendingScrollRef.current = null;
       return;
     }
@@ -710,9 +736,11 @@ export function PdfDocumentPane({
     // Prefer the page of the already-resolved highlight items so navigation
     // tracks the clause the viewer actually painted (DOCX converted PDFs
     // often have no backend pageNumber, and mammoth offsets ≠ pdf.js pageStarts).
-    const items = resolveClauseTextItems(activeClause, pdfMap);
+    const items = activeItems;
     let target: number;
-    if (items.length > 0) {
+    if (citation) {
+      target = Math.max(1, Math.min(citation.page, pdfPages.length || citation.page));
+    } else if (items.length > 0) {
       const counts = new Map<number, number>();
       for (const it of items) {
         counts.set(it.pageNumber, (counts.get(it.pageNumber) ?? 0) + 1);
@@ -751,7 +779,7 @@ export function PdfDocumentPane({
     requestAnimationFrame(() => requestAnimationFrame(jumpToPending));
   // activeClause is an object ref — it changes on every finding selection even
   // when the resolved page number stays the same (fixes Bug 2).
-  }, [activeClause, pdfMap, pdfPages.length, pdfScale, jumpToPending]);
+  }, [activeClause, activeItems, citation, pdfMap, pdfPages.length, pdfScale, jumpToPending]);
 
   // Phase 2: after visiblePages update causes the page canvas to paint, retry.
   useEffect(() => {
@@ -795,11 +823,6 @@ export function PdfDocumentPane({
   }, [docStatus, pdfPages.length]);
 
   // ── Highlight boxes ───────────────────────────────────────────────────────
-  const activeItems = useMemo(
-    () => resolveClauseTextItems(activeClause, pdfMap),
-    [activeClause, pdfMap]
-  );
-
   const activeBoxesByPage = useMemo(() => {
     const byPage = new Map<number, HighlightBox[]>();
     const grouped = new Map<number, PdfTextItem[]>();
@@ -875,7 +898,7 @@ export function PdfDocumentPane({
   // ── Fallback: no file ─────────────────────────────────────────────────────
   if (!file) {
     return (
-      <PaneShell label={label} filename={filename} labelCls={labelCls}>
+      <PaneShell label={label} filename={filename} labelCls={labelCls} hideHeader={hideHeader}>
         <div className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
           <FileX className="h-8 w-8 text-[#D1D5DB]" />
           <p className="text-[13px] font-medium text-[#6B7280]">PDF not available</p>
@@ -891,7 +914,7 @@ export function PdfDocumentPane({
   // ── Loading ───────────────────────────────────────────────────────────────
   if (docStatus === "loading" || docStatus === "idle") {
     return (
-      <PaneShell label={label} filename={filename} labelCls={labelCls}>
+      <PaneShell label={label} filename={filename} labelCls={labelCls} hideHeader={hideHeader}>
         <div className="flex flex-1 items-center justify-center gap-2 py-16">
           <Loader2 className="h-5 w-5 animate-spin text-[#9CA3AF]" />
           <span className="text-[13px] text-[#9CA3AF]">Loading PDF…</span>
@@ -903,7 +926,7 @@ export function PdfDocumentPane({
   // ── Error ─────────────────────────────────────────────────────────────────
   if (docStatus === "error" || pdfPages.length === 0) {
     return (
-      <PaneShell label={label} filename={filename} labelCls={labelCls}>
+      <PaneShell label={label} filename={filename} labelCls={labelCls} hideHeader={hideHeader}>
         <div className="flex flex-1 flex-col items-center justify-center gap-2 py-16 text-center">
           <AlertCircle className="h-6 w-6 text-[#DC2626]" />
           <p className="text-[13px] font-medium text-[#991B1B]">Could not render PDF</p>
@@ -921,6 +944,7 @@ export function PdfDocumentPane({
       label={label}
       filename={filename}
       labelCls={labelCls}
+      hideHeader={hideHeader}
       zoom={{ value: zoom, onIn: zoomIn, onOut: zoomOut, onReset: zoomReset }}
     >
       <div
@@ -955,6 +979,7 @@ interface PaneShellProps {
   label: string;
   filename: string;
   labelCls: string;
+  hideHeader?: boolean;
   children: React.ReactNode;
   /** When present, the pane header renders per-pane zoom controls. */
   zoom?: {
@@ -965,58 +990,71 @@ interface PaneShellProps {
   };
 }
 
-function PaneShell({ label, filename, labelCls, children, zoom }: PaneShellProps) {
+function PaneShell({ label, filename, labelCls, hideHeader = false, children, zoom }: PaneShellProps) {
   const short = (n: string, max = 28) => n.length > max ? `${n.slice(0, max - 1)}…` : n;
   const zoomPct = zoom ? Math.round(zoom.value * 100) : 100;
   const atMin = zoom ? zoom.value <= ZOOM_MIN + 1e-6 : true;
   const atMax = zoom ? zoom.value >= ZOOM_MAX - 1e-6 : true;
+  const zoomControls = zoom ? (
+    <div
+      className={
+        hideHeader
+          ? "flex items-center gap-0.5 rounded-lg border border-[#EAECF0] bg-white/95 p-0.5 shadow-md backdrop-blur-sm"
+          : "ml-auto flex shrink-0 items-center gap-0.5 rounded-md border border-[#E4E4E7] bg-white"
+      }
+      role="group"
+      aria-label={`${label} PDF zoom`}
+    >
+      <button
+        type="button"
+        onClick={zoom.onOut}
+        disabled={atMin}
+        aria-label="Zoom out"
+        className="rounded-md p-1 text-[#374151] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:text-[#D1D5DB] disabled:hover:bg-transparent"
+      >
+        <ZoomOut className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        onClick={zoom.onReset}
+        aria-label="Reset zoom to fit"
+        className="min-w-[40px] rounded-md px-1 py-0.5 text-[11px] font-semibold tabular-nums text-[#374151] transition-colors hover:bg-[#F3F4F6]"
+      >
+        {zoomPct}%
+      </button>
+      <button
+        type="button"
+        onClick={zoom.onIn}
+        disabled={atMax}
+        aria-label="Zoom in"
+        className="rounded-md p-1 text-[#374151] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:text-[#D1D5DB] disabled:hover:bg-transparent"
+      >
+        <ZoomIn className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  ) : null;
+
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden border-r border-[#E4E4E7] last:border-r-0">
-      <div className="flex shrink-0 items-center gap-2 border-b border-[#E4E4E7] bg-white px-4 py-2.5">
-        <FileText className="h-3.5 w-3.5 shrink-0 text-[#9CA3AF]" />
-        <span className="min-w-0 truncate text-[13px] font-semibold text-[#111827]">
-          {short(filename)}
-        </span>
-        {zoom && (
-          <div
-            className="ml-auto flex shrink-0 items-center gap-0.5 rounded-md border border-[#E4E4E7] bg-white"
-            role="group"
-            aria-label={`${label} PDF zoom`}
-          >
-            <button
-              type="button"
-              onClick={zoom.onOut}
-              disabled={atMin}
-              aria-label="Zoom out"
-              className="rounded-l-md p-1 text-[#374151] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:text-[#D1D5DB] disabled:hover:bg-white"
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={zoom.onReset}
-              aria-label="Reset zoom to fit"
-              className="min-w-[38px] px-1 py-0.5 text-[10.5px] font-semibold tabular-nums text-[#374151] transition-colors hover:bg-[#F3F4F6]"
-            >
-              {zoomPct}%
-            </button>
-            <button
-              type="button"
-              onClick={zoom.onIn}
-              disabled={atMax}
-              aria-label="Zoom in"
-              className="rounded-r-md p-1 text-[#374151] transition-colors hover:bg-[#F3F4F6] disabled:cursor-not-allowed disabled:text-[#D1D5DB] disabled:hover:bg-white"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
+    <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden border-r border-[#E4E4E7] last:border-r-0">
+      {!hideHeader && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-[#E4E4E7] bg-white px-4 py-2.5">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-[#9CA3AF]" />
+          <span className="min-w-0 truncate text-[13px] font-semibold text-[#111827]">
+            {short(filename)}
+          </span>
+          {zoomControls}
+          <span className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${labelCls} ${zoom ? "" : "ml-auto"}`}>
+            {label}
+          </span>
+        </div>
+      )}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {children}
+        {hideHeader && zoomControls && (
+          <div className="pointer-events-auto absolute bottom-4 right-5 z-20">
+            {zoomControls}
           </div>
         )}
-        <span className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${labelCls} ${zoom ? "" : "ml-auto"}`}>
-          {label}
-        </span>
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {children}
       </div>
     </div>
   );

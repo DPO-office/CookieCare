@@ -52,7 +52,8 @@ export const SidebarPrimitive = React.forwardRef<
     borderRadius: !isMobile && collapsed ? 16 : 24,
     boxShadow: THEME.hairline,
     fontFamily: "var(--font-sans)",
-    transition: "width 300ms cubic-bezier(0.32, 0.72, 0, 1), border-radius 300ms cubic-bezier(0.32, 0.72, 0, 1)",
+    contain: "layout style",
+    transition: "width 180ms cubic-bezier(0.32, 0.72, 0, 1), border-radius 180ms cubic-bezier(0.32, 0.72, 0, 1)",
   };
 
   if (collapsible === "none") {
@@ -120,7 +121,7 @@ export const SidebarPrimitive = React.forwardRef<
       style={{
         fontFamily: "var(--font-sans)",
         width: collapsed ? "var(--sidebar-width-icon)" : "var(--sidebar-width)",
-        transition: "width 300ms cubic-bezier(0.32, 0.72, 0, 1), padding 300ms cubic-bezier(0.32, 0.72, 0, 1)",
+        transition: "width 180ms cubic-bezier(0.32, 0.72, 0, 1), padding 180ms cubic-bezier(0.32, 0.72, 0, 1)",
       }}
     >
       <div

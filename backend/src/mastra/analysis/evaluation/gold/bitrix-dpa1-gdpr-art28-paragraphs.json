@@ -1,0 +1,25 @@
+{
+  "document": "DPA - 1.pdf (Bitrix24 / Alaio Data Processing Agreement)",
+  "law": "GDPR Article 28, one verdict per published provision (the level live runs record)",
+  "status": "DRAFT by Claude, 2026-12-02, from the element-level gold file and the law text. A lawyer must confirm it before scores are trusted. 'accept' lists other verdicts a careful reviewer could reasonably give; 'debatable' items are scored separately.",
+  "provisions": [
+    { "citation": "Article 28, 1.", "expected": "met", "accept": ["needs_review"], "debatable": true, "why": "A duty on the controller to choose processors with sufficient guarantees; the DPA gives such guarantees (6.2, Appendix 2), but the choice itself happens outside the document." },
+    { "citation": "Article 28, 2.", "expected": "met", "accept": [], "debatable": false, "why": "General written authorisation (7.1) with notice of new sub-processors and a right to object (7.4)." },
+    { "citation": "Article 28, 3.", "expected": "partial", "accept": ["met"], "debatable": true, "why": "The contract sets out subject matter, duration, nature, purpose, data and subjects (Appendix 1, 3), but some required terms in (a)-(h) are only partly there." },
+    { "citation": "Article 28, 3.(a)", "expected": "partial", "accept": [], "debatable": false, "why": "Instructions in 2.4, but no commitment to process only on them, and transfers under 11.3.1 are not tied to instructions." },
+    { "citation": "Article 28, 3.(b)", "expected": "met", "accept": [], "debatable": false, "why": "5.1 and 6.3: personnel committed to confidentiality." },
+    { "citation": "Article 28, 3.(c)", "expected": "met", "accept": [], "debatable": false, "why": "6.2 and Appendix 2: Article 32 measures." },
+    { "citation": "Article 28, 3.(d)", "expected": "met", "accept": [], "debatable": false, "why": "7.1-7.4: conditions for engaging sub-processors." },
+    { "citation": "Article 28, 3.(e)", "expected": "met", "accept": [], "debatable": false, "why": "4.1-4.2: assistance with data subject requests." },
+    { "citation": "Article 28, 3.(f)", "expected": "met", "accept": [], "debatable": false, "why": "6.4 (Articles 32-34) and 10 (Articles 35-36)." },
+    { "citation": "Article 28, 3.(g)", "expected": "partial", "accept": [], "debatable": false, "why": "2.5 provides deletion only; no choice of return." },
+    { "citation": "Article 28, 3.(h)", "expected": "partial", "accept": [], "debatable": false, "why": "9.2 limits audits (non-competitor auditor, costs, mutual agreement); the duty to flag unlawful instructions is in 2.1.1." },
+    { "citation": "Article 28, 4.", "expected": "met", "accept": [], "debatable": false, "why": "7.2: the same obligations imposed on sub-processors by written contract; 7.2(c) full liability." },
+    { "citation": "Article 28, 5.", "expected": "not_applicable", "accept": [], "debatable": false, "why": "An option ('may be used'); not using it is not a shortfall." },
+    { "citation": "Article 28, 6.", "expected": "not_applicable", "accept": [], "debatable": false, "why": "An option ('may be based'); the DPA is an individual contract." },
+    { "citation": "Article 28, 7.", "expected": "not_applicable", "accept": [], "debatable": false, "why": "A power of the Commission." },
+    { "citation": "Article 28, 8.", "expected": "not_applicable", "accept": [], "debatable": false, "why": "A power of a supervisory authority." },
+    { "citation": "Article 28, 9.", "expected": "met", "accept": [], "debatable": false, "why": "The contract is in electronic written form." },
+    { "citation": "Article 28, 10.", "expected": "not_applicable", "accept": [], "debatable": true, "why": "Applies by force of law whatever the contract says; the DPA does not contradict it. Some reviewers would still want it acknowledged." }
+  ]
+}

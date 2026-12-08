@@ -6,6 +6,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { X, Search, MousePointerClick, Check } from "lucide-react";
 import { QuestionCategory, DEFAULT_QUESTION_CATEGORIES } from "../constants";
 import { ANALYZE_STYLES } from "../styles/analyzeStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { LibraryModalColumns, libraryModalShellProps, LibraryModalOverlay } from "./LibraryModalColumns";
 
 interface QuestionLibraryModalProps {
@@ -193,6 +194,7 @@ export default function QuestionLibraryModal({
   onApply,
   onClose,
 }: QuestionLibraryModalProps) {
+  useStyleSheet("analyze-styles", ANALYZE_STYLES);
   const categories = useMemo(() => buildCategories(questionsLibrary), [questionsLibrary]);
 
   const [activeCategoryId, setActiveCategoryId] = useState<string>(categories[0]?.id ?? "");
@@ -277,7 +279,6 @@ export default function QuestionLibraryModal({
 
   return (
     <>
-      <style>{ANALYZE_STYLES}</style>
       <LibraryModalOverlay label="Question Library" onClose={onClose}>
         <div {...libraryModalShellProps()} onClick={(e) => e.stopPropagation()}>
           <div className="flex shrink-0 items-center gap-5 border-b border-[rgba(16,24,40,0.06)] px-7 py-5">

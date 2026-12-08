@@ -269,10 +269,10 @@ export function useUpload(
           failedCount++;
         } else if (result.jobId) {
           try {
-            // Ephemeral uploads skip RAG indexing so they complete faster —
-            // use a tighter poll interval to surface results sooner.
-            const processingResult = await waitForJob(authToken, result.jobId, {
-              pollIntervalMs: ephemeral ? 400 : 1200,
+            // Ephemeral uploads skip RAG indexing and legacy graph creation —
+            // poll tightly so the circular spinner settles to ready right away.
+            await waitForJob(authToken, result.jobId, {
+              pollIntervalMs: ephemeral ? 250 : 900,
               onProgress: (progress, message) => {
                 updateFileStatus(item.id, {
                   progress,
@@ -280,29 +280,10 @@ export function useUpload(
                 });
               },
             });
-            if (processingResult?.structureStatus && processingResult.structureStatus !== "ready") {
-              const issues = Array.isArray(processingResult?.structureQuality?.criticalIssues)
-                ? processingResult.structureQuality.criticalIssues.join(", ")
-                : "structural validation failed";
-              const analysisMode = processingResult?.structureQuality?.analysisMode ?? "blocked";
-              if (analysisMode === "blocked") blockedReviewCount++;
-              else reviewCount++;
-              updateFileStatus(item.id, {
-                status: "done",
-                error: analysisMode === "blocked"
-                  ? `Uploaded, but automated analysis is blocked by structural integrity issues: ${issues}.`
-                  : undefined,
-              });
-              if (analysisMode !== "blocked" && result.fileId) {
-                fileIds.push(result.fileId);
-                fileTitles[result.fileId] = item.file.name;
-              }
-            } else {
-              updateFileStatus(item.id, { status: "done" });
-              if (result.fileId) {
-                fileIds.push(result.fileId);
-                fileTitles[result.fileId] = item.file.name;
-              }
+            updateFileStatus(item.id, { status: "done", progress: 100 });
+            if (result.fileId) {
+              fileIds.push(result.fileId);
+              fileTitles[result.fileId] = item.file.name;
             }
           } catch (err: any) {
             failedCount++;
@@ -444,7 +425,6 @@ export function useUpload(
         error: `${blockedReviewCount} uploaded file${blockedReviewCount === 1 ? " failed" : "s failed"} structural integrity checks; safe files were attached.`,
       };
     }
-    return { fileIds, fileTitles };
     return { fileIds, fileTitles };
   };
 

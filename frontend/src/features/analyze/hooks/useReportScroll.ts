@@ -28,19 +28,20 @@ function updateTableScrollEdge(wrap: HTMLElement) {
 }
 
 /**
- * Fixes touchpad scroll jank on long report pages:
- * - Forwards vertical wheel from nested table horizontal scrollers to the main panel
- * - Marks the container while scrolling to skip expensive hover repaints
+ * Manages horizontal table scroll-edge indicators on long report pages without
+ * blocking native GPU compositor scrolling (no non-passive wheel listeners and
+ * rAF-batched observer updates so streaming chunks don't cause layout thrash).
  */
 export function useReportScroll(containerRef: RefObject<HTMLElement | null>) {
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
 
-    let scrollEndTimer: ReturnType<typeof setTimeout> | undefined;
     const tableListeners = new Map<HTMLElement, () => void>();
+    let rafId: number | null = null;
 
     const wireTableScrollEdges = () => {
+      rafId = null;
       root.querySelectorAll<HTMLElement>(TABLE_WRAP_SELECTOR).forEach((wrap) => {
         if (!tableListeners.has(wrap)) {
           const update = () => updateTableScrollEdge(wrap);
@@ -51,48 +52,19 @@ export function useReportScroll(containerRef: RefObject<HTMLElement | null>) {
       });
     };
 
-    const onScroll = () => {
-      root.classList.add("is-scrolling");
-      if (scrollEndTimer) clearTimeout(scrollEndTimer);
-      scrollEndTimer = setTimeout(() => {
-        root.classList.remove("is-scrolling");
-      }, 120);
+    const scheduleWire = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(wireTableScrollEdges);
     };
 
-    const onWheel = (e: WheelEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-
-      const wrap = target.closest<HTMLElement>(TABLE_WRAP_SELECTOR);
-      if (!wrap || !root.contains(wrap)) return;
-
-      // Horizontal-dominant gesture (trackpad sideways / shift+wheel): let the
-      // table's own horizontal scroller handle it, don't touch the page.
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
-
-      // Vertical-dominant gesture: ALWAYS drive the page. A horizontal-only
-      // scroll container (the table wrap) otherwise traps the vertical wheel
-      // mid-scroll and the whole page appears frozen while the cursor is over
-      // the table. Forwarding unconditionally keeps page scroll working
-      // everywhere; the table only ever moves on a real sideways gesture.
-      if (e.deltaY !== 0) {
-        root.scrollTop += e.deltaY;
-        e.preventDefault();
-      }
-    };
-
-    root.addEventListener("scroll", onScroll, { passive: true });
-    root.addEventListener("wheel", onWheel, { passive: false });
-
-    const mutationObserver = new MutationObserver(wireTableScrollEdges);
+    const mutationObserver = new MutationObserver(scheduleWire);
     mutationObserver.observe(root, { childList: true, subtree: true });
-    const resizeObserver = new ResizeObserver(wireTableScrollEdges);
+    const resizeObserver = new ResizeObserver(scheduleWire);
     resizeObserver.observe(root);
     wireTableScrollEdges();
 
     return () => {
-      root.removeEventListener("scroll", onScroll);
-      root.removeEventListener("wheel", onWheel);
+      if (rafId !== null) cancelAnimationFrame(rafId);
       mutationObserver.disconnect();
       resizeObserver.disconnect();
       tableListeners.forEach((listener, wrap) => {
@@ -100,8 +72,6 @@ export function useReportScroll(containerRef: RefObject<HTMLElement | null>) {
         delete wrap.dataset.scroll;
       });
       tableListeners.clear();
-      if (scrollEndTimer) clearTimeout(scrollEndTimer);
-      root.classList.remove("is-scrolling");
     };
   }, [containerRef]);
 }

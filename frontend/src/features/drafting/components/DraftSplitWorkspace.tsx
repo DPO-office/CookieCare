@@ -6,6 +6,7 @@ import EditorToolbar from "./EditorToolbar";
 import EditorCanvas from "./EditorCanvas";
 import DraftChatPanel from "./DraftChatPanel";
 import { DRAFT_WORKSPACE_STYLES } from "../styles/draftWorkspaceStyles";
+import { useStyleSheet } from "../../../shared/styles/ensureStyleSheet";
 import { useResizableRail } from "../hooks/useResizableSplit";
 import type { DraftChatMessage } from "../hooks/useDraftChat";
 
@@ -59,6 +60,7 @@ export interface DraftSplitWorkspaceProps {
 }
 
 export default function DraftSplitWorkspace(props: DraftSplitWorkspaceProps) {
+  useStyleSheet("draft-workspace-styles", DRAFT_WORKSPACE_STYLES);
   const [zoom, setZoom] = useState(100);
   const [mobileTab, setMobileTab] = useState<"editor" | "chat">("editor");
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null);
@@ -83,7 +85,6 @@ export default function DraftSplitWorkspace(props: DraftSplitWorkspaceProps) {
 
   return (
     <>
-      <style>{DRAFT_WORKSPACE_STYLES}</style>
       <div className="dpa-results-bg draft-workspace flex h-full min-h-0 flex-1 flex-col overflow-hidden p-3">
         <div className="draft-card mb-3 shrink-0">
         <header className="draft-workspace-header flex items-center justify-between gap-3">
