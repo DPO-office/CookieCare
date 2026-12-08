@@ -29,6 +29,10 @@ export interface LeadContext extends SessionContext {
   redlinesTouched?: Set<string>;
   /** What holds for the whole conversation (side, role, country, strictness); set_session_facts updates it. */
   settings?: SessionSettings;
+  /** The user's connected Google Drive for this message, when connected (tools/drive-tools.ts). */
+  drive?: import("./drive-tools.js").DriveTurn;
+  /** The user's connected apps (MCP) for this message (tools/app-tools.ts). */
+  apps?: import("./app-tools.js").AppsTurn;
 }
 
 /**

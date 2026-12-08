@@ -7,6 +7,7 @@ import {
   getHistoryController,
   deleteHistoryController,
   downloadRedlineController,
+  saveRedlineToDriveController,
   updateSessionSettingsController,
   getSourceTextController,
   getSectionLookupController,
@@ -23,6 +24,7 @@ route.patch("/session/:sessionId/settings", authenticateToken, updateSessionSett
 route.get("/session/:sessionId/source/:docId", authenticateToken, getSourceTextController);
 route.get("/session/:sessionId/section", authenticateToken, getSectionLookupController);
 route.get("/session/:sessionId/redlines/:docId", authenticateToken, downloadRedlineController);
+route.post("/session/:sessionId/redlines/:docId/save-to-drive", authenticateToken, saveRedlineToDriveController);
 route.get("/health", (_req, res) => {
   res.json({ message: "analysis PAC api ok" });
 });

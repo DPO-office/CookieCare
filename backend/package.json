@@ -17,6 +17,7 @@
     "kb:visualize-graph": "tsx scripts/generate-kb-graph-visualization.ts",
     "kb:run-pdf": "tsx scripts/run-kb-pdf.ts",
     "test:analysis": "node --import ./scripts/kb-test-env.mjs --import tsx --test src/mastra/analysis/tests/*.test.ts",
+    "test:connectors": "node --import ./scripts/kb-test-env.mjs --import tsx --test src/platform/connectors/tests/*.test.ts",
     "test:kb": "node --import ./scripts/kb-test-env.mjs --import tsx --test src/mastra/knowledge-base/ingestion/tests/*.test.ts",
     "lint:kb": "tsc --noEmit --project tsconfig.mastra.json",
     "setup-db": "tsx scripts/setupDb.ts",
@@ -35,6 +36,7 @@
     "@google/generative-ai": "^0.24.1",
     "@mastra/core": "1.75.0",
     "@mastra/pg": "1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@sentry/node": "^10.56.0",
     "@sentry/profiling-node": "^10.56.0",
     "@tailwindcss/vite": "^4.1.14",
@@ -75,11 +77,11 @@
     "@types/pdfkit": "^0.17.6",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.0",
+    "docling.rs": "^2.51.3",
     "esbuild": "^0.25.0",
     "mastra": "1.33.0",
     "supertest": "^7.2.2",
     "tsx": "^4.22.4",
-    "typescript": "~5.8.2",
-    "docling.rs": "^2.51.3"
+    "typescript": "~5.8.2"
   }
 }

@@ -16,13 +16,20 @@ export function mastraAnalysisEnabled(): boolean {
 
 let ready: Promise<AnalysisTurnServices> | null = null;
 let customExtract: AnalysisTurnServices["extract"] | null = null;
+let driveFiles: AnalysisTurnServices["driveFiles"] | null = null;
+let connectedApps: AnalysisTurnServices["connectedApps"] | null = null;
 
 /** Built once per process: the store's tables are created on first use. */
-export function analysisServices(options: { extract?: AnalysisTurnServices["extract"] } = {}): Promise<AnalysisTurnServices> {
+export function analysisServices(options: { extract?: AnalysisTurnServices["extract"]; driveFiles?: AnalysisTurnServices["driveFiles"];
+  connectedApps?: AnalysisTurnServices["connectedApps"] } = {}):
+  Promise<AnalysisTurnServices> {
   if (options.extract) {
     customExtract = options.extract;
     registerPdfExtractor(options.extract);
   }
+  // Passed in by the job handler (outside this module, so the bundle wires it statically like the extractor).
+  if (options.driveFiles) driveFiles = options.driveFiles;
+  if (options.connectedApps) connectedApps = options.connectedApps;
   ready ??= (async () => {
     const db = createRetryingQueryable(pool, "analysis");
     const store = new PostgresAnalysisStore(db);
@@ -41,7 +48,8 @@ export function analysisServices(options: { extract?: AnalysisTurnServices["extr
       compactor: doFastCall(ANALYSIS_MODELS.fast, ANALYSIS_MODELS.fastReasoning, undefined, { role: "fast" }),
       loadFile, extract: extractor,
       // A skill the user picked runs at its newest approved version with its pinned chain (skills/user/service.ts).
-      loadSkill: async (userId, skillId) => (await skillService()).forRun({ userId, isAdmin: false }, skillId), saveWorkingCopy };
+      loadSkill: async (userId, skillId) => (await skillService()).forRun({ userId, isAdmin: false }, skillId), saveWorkingCopy,
+      ...(driveFiles ? { driveFiles } : {}), ...(connectedApps ? { connectedApps } : {}) };
   })();
   ready.catch(() => { ready = null; });
   return ready;

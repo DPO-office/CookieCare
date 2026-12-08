@@ -1,5 +1,5 @@
 import React from "react";
-import { User, Shield, Lock, Sparkles, Bell, Layers, Zap } from "lucide-react";
+import { User, Shield, Lock, Sparkles, Bell, Layers, Zap, Plug } from "lucide-react";
 import { SettingsSection } from "./types";
 
 export const NAV_ITEMS: { id: SettingsSection; label: string; icon: React.ElementType; desc: string }[] = [
@@ -9,6 +9,7 @@ export const NAV_ITEMS: { id: SettingsSection; label: string; icon: React.Elemen
   { id: "ai",            label: "AI configuration", icon: Sparkles, desc: "Models, prompts & behaviour" },
   { id: "notifications", label: "Notifications",    icon: Bell,     desc: "Alerts, digests & webhooks" },
   { id: "workspace",     label: "Workspace",        icon: Layers,   desc: "Team, billing & integrations" },
+  { id: "connections",   label: "Connections",      icon: Plug,     desc: "Your connected accounts, such as Google Drive" },
   { id: "advanced",      label: "Advanced",         icon: Zap,      desc: "Developer tools & system health" },
 ];
 

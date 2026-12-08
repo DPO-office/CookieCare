@@ -66,6 +66,8 @@ export interface Message {
   auditTrail?: { entries: unknown[] } & Record<string, unknown>;
   coverage?: AnalysisCoverage;
   citations?: EvidenceCitation[];
+  /** The agent could not find a named file in Google Drive: show a "Pick from Google Drive" card with this search. */
+  drivePick?: { query: string };
 }
 
 export interface AnalysisCoverage {

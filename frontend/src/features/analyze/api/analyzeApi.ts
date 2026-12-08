@@ -149,6 +149,29 @@ export async function downloadRedline(authToken: string, sessionId: string, docI
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
+/** Uploads the marked-up DOCX to the user's connected Google Drive (default: converted to an editable Google Doc). */
+export async function saveRedlineToDrive(
+  authToken: string,
+  sessionId: string,
+  docId: string,
+  convertToGoogleDoc = true,
+): Promise<{ ref: string; name: string; mimeType: string; webUrl: string | null }> {
+  const res = await fetch(
+    apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/redlines/${encodeURIComponent(docId)}/save-to-drive`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ convertToGoogleDoc }),
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Could not save to Google Drive (${res.status})`);
+  return data.file;
+}
+
 /** One document of the user's, in the shape the document screens use (for opening a working copy in the editor). */
 export async function fetchDocumentById(authToken: string, id: string): Promise<unknown | null> {
   const res = await fetch(apiUrl(`/api/documents/${encodeURIComponent(id)}`), { headers: { Authorization: `Bearer ${authToken}` } });

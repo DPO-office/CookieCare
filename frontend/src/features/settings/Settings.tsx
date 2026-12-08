@@ -8,13 +8,20 @@ import SecurityPanel from "./components/SecurityPanel";
 import AIPanel from "./components/AIPanel";
 import NotificationsPanel from "./components/NotificationsPanel";
 import WorkspacePanel from "./components/WorkspacePanel";
+import ConnectionsPanel from "./components/ConnectionsPanel";
 import AdvancedPanel from "./components/AdvancedPanel";
 import { useAppContext } from "../../contexts/AppContext";
+import { useSearchParams } from "react-router-dom";
 
 export default function SettingsView(_props: Partial<SettingsProps> = {}) {
   const { currentUser } = useAppContext();
   const user = currentUser;
-  const [active, setActive] = useState<SettingsSection>("general");
+  const [searchParams] = useSearchParams();
+  // Deep link: /settings?section=connections opens that panel.
+  const requested = searchParams.get("section");
+  const [active, setActive] = useState<SettingsSection>(
+    NAV_ITEMS.some(n => n.id === requested) ? (requested as SettingsSection) : "general"
+  );
   const current = NAV_ITEMS.find(n => n.id === active)!;
 
   function renderPanel() {
@@ -25,6 +32,7 @@ export default function SettingsView(_props: Partial<SettingsProps> = {}) {
       case "ai":            return <AIPanel />;
       case "notifications": return <NotificationsPanel />;
       case "workspace":     return <WorkspacePanel />;
+      case "connections":   return <ConnectionsPanel />;
       case "advanced":      return <AdvancedPanel />;
     }
   }

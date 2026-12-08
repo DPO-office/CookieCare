@@ -6,6 +6,7 @@ import type { AnalysisState } from "../models/analysis-state.js";
 import { analysisSectionLookup, analysisSessionSnapshot, analysisSourcePassage } from "../../../mastra/analysis/app/analysis-turn.js";
 import { analysisServices } from "../../../mastra/analysis/app/services.js";
 import { applyRedlines, renderDocx, renderHtml, renderMarkdown } from "../../../mastra/analysis/utils/redline.js";
+import { connectors, isConnectorError } from "../../../platform/connectors/index.js";
 
 export const analyzePacController = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -317,5 +318,72 @@ export const downloadRedlineController = async (req: Request, res: Response): Pr
     }
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+};
+
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+/**
+ * POST /api/analysis/session/:sessionId/redlines/:docId/save-to-drive
+ * Uploads the tracked-changes DOCX to the user's connected Google Drive (default: converted to an editable Google Doc).
+ */
+export const saveRedlineToDriveController = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    const docId = String(req.params.docId || "");
+    const convertToGoogleDoc = req.body?.convertToGoogleDoc !== false;
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
+    const doc = await store.getDocument(sessionId, docId);
+    const changes = (await store.listRedlines(sessionId, docId)).filter(r => r.status === "proposed");
+    if (!doc || !changes.length) {
+      res.status(404).json({ error: "No suggested changes for this document" });
+      return;
+    }
+
+    const gateway = await connectors();
+    if (!gateway.enabled) {
+      res.status(503).json({ error: "Google Drive connections are not enabled on this server.", code: "connectors_disabled" });
+      return;
+    }
+    const actor = gateway.forActor({ userId: req.user!.id, module: "analysis", correlationId: sessionId });
+    const connections = await actor.list();
+    const driveConn = connections
+      .filter(c => c.connectorId === "google-drive" && c.status === "active")
+      .sort((a, b) => (b.lastUsedAt ?? b.createdAt).getTime() - (a.lastUsedAt ?? a.createdAt).getTime())[0];
+    if (!driveConn) {
+      res.status(409).json({ error: "Connect Google Drive in Settings first.", code: "not_connected" });
+      return;
+    }
+
+    const segments = applyRedlines(doc.text, changes);
+    const base = `${doc.name.replace(/\.[a-z0-9]{2,5}$/i, "")} - suggested changes`;
+    const bytes = await renderDocx(base, segments);
+    const sink = await actor.documentSink(driveConn.id);
+    const uploaded = await sink.upload({
+      name: convertToGoogleDoc ? base : `${base}.docx`,
+      mimeType: DOCX_MIME,
+      bytes,
+      convertToNative: convertToGoogleDoc,
+    });
+
+    res.status(201).json({
+      success: true,
+      file: {
+        ref: uploaded.ref,
+        name: uploaded.name,
+        mimeType: uploaded.mimeType,
+        webUrl: uploaded.webUrl,
+      },
+    });
+  } catch (err: any) {
+    if (isConnectorError(err)) {
+      res.status(err.httpStatus).json({ error: err.userMessage, code: err.code });
+      return;
+    }
+    res.status(500).json({ error: err?.message || "Could not save to Google Drive." });
   }
 };

@@ -6,11 +6,11 @@ import { addJobToQueue } from "../services/jobQueue.js";
 import { withTransaction } from "../utils/dbUtils.js";
 import { buildPdfBuffer, buildDocxBuffer } from "../services/exportService.js";
 import { encrypt, decrypt } from "../utils/crypto.js";
-import { extractText } from "../utils/extractText.js";
 import { chunkAndIndexDocument } from "../RAG/ragService.js";
 import { getOrCreateDefaultFolder } from "./folders.js";
+import { checkUploadBuffer } from "../services/documents/upload-policy.js";
+import { EmptyDocumentError, storeEphemeralDocument } from "../services/documents/ephemeral-documents.js";
 import crypto from "crypto";
-import { fileTypeFromBuffer } from "file-type";
 import { buildDocumentGraph, persistDocumentGraph } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
 export const getDocuments = async (req: Request, res: Response) => {
@@ -286,41 +286,10 @@ export const  uploadDocument = async (req: Request, res: Response) => {
   const file = req.file;
   if (!file) return res.status(400).json({ error: "No file uploaded. Verify multipart/form-data boundary." });
 
-  const allowedMimeTypes = [
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-    'text/markdown',
-    'application/msword',
-    'application/octet-stream',
-    'text/csv',
-    'application/json'
-  ];
-
-  if (!allowedMimeTypes.includes(file.mimetype)) {
-    return res.status(400).json({ error: "Unsupported file type. Only PDF, DOCX, TXT, CSV, JSON, and Markdown are permitted for legal indexing." });
-  }
-
-  if (file.size > 25 * 1024 * 1024) { // 25MB limit
-    return res.status(400).json({ error: "File size exceeds 25MB security threshold." });
-  }
-
-  const type = await fileTypeFromBuffer(file.buffer);
-  const detectedMime = type?.mime || file.mimetype;
-
-  // 3. Strict structural enforcement: The actual file signature MUST be a valid legal layout
-  const strictAllowedMimeTypes = [
-    'application/pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'text/plain',
-    'text/markdown',
-    'application/msword',
-    'text/csv',
-    'application/json'
-  ];
-
-  if (!strictAllowedMimeTypes.includes(detectedMime)) {
-    return res.status(400).json({ error: "File signature mismatch. Extension does not match content magic bytes." });
+  // Declared type, size and content signature: the same checks every document entry point uses.
+  const check = await checkUploadBuffer(file.buffer, file.mimetype, file.size);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
   }
 
   const { title, folder_id, contractType, jurisdiction } = req.body;
@@ -386,26 +355,19 @@ export const  uploadDocument = async (req: Request, res: Response) => {
     // store content + original_file in ONE transaction — no jobs row, no duplicate
     // base64 payload write, and no polling round-trips.
     if (isEphemeral && !isVaultAsset) {
-      const extracted = await extractText(file.buffer, file.mimetype);
-      const content = (extracted.text || "").replace(/\0/g, "");
-      if (!content.trim()) {
-        return res.status(400).json({ error: "Could not extract readable text from the uploaded file." });
-      }
-      const encryptedContent = encrypt(content);
-      await withTransaction(userId, userRole, async (client) => {
-        await client.query(
-          `INSERT INTO files (id, title, type, content, is_encrypted, creator_id, creator_email, mime_type, folder_id, original_file)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [fileId, fileTitle, fileType, encryptedContent, true, req.user!.id, req.user!.email, file.mimetype, null, file.buffer.toString("base64")]
-        );
-      }).catch(e => {
+      let stored: { fileId: string };
+      try {
+        stored = await storeEphemeralDocument({ userId, userRole, userEmail: req.user!.email, title: fileTitle,
+          buffer: file.buffer, mimeType: file.mimetype });
+      } catch (e) {
+        if (e instanceof EmptyDocumentError) return res.status(400).json({ error: e.message });
         console.error("Database insert failed during ephemeral upload:", e);
         throw new Error("DB_UPLOAD_FAILED");
-      });
+      }
 
       res.status(201).json({
         success: true,
-        file_id: fileId,
+        file_id: stored.fileId,
         category: systemFileType,
       });
       return;

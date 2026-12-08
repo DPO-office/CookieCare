@@ -5,6 +5,7 @@ export type SettingsSection =
   | "ai"
   | "notifications"
   | "workspace"
+  | "connections"
   | "advanced";
 
 export interface SettingsProps {

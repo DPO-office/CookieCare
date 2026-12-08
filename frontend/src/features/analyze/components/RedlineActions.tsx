@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowUpRight, Download, FileCode2, FileJson, FilePenLine, FileText, Loader2 } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, Download, FileCode2, FileJson, FilePenLine, FileText, Loader2 } from "lucide-react";
 import { useAppContext } from "../../../contexts/AppContext";
 import type { LegalDocument } from "../../../shared/types";
-import { downloadRedline, fetchDocumentById } from "../api/analyzeApi";
+import { downloadRedline, fetchDocumentById, saveRedlineToDrive } from "../api/analyzeApi";
 import type { RedlineDelivery } from "../types";
+import { pickConnection, useConnections } from "../../connectors/useConnections";
+import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
 
 /**
  * Deliverable card rendered under an answer with suggested changes and/or an audit trail:
@@ -23,8 +25,12 @@ export function RedlineActions({
 }) {
   const { authToken, setActiveDocument } = useAppContext();
   const navigate = useNavigate();
+  const { overview } = useConnections();
+  const driveConnection = pickConnection(overview, "google-drive");
+  const driveConnected = driveConnection?.status === "active";
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [savedDriveLinks, setSavedDriveLinks] = useState<Record<string, { name: string; webUrl: string | null }>>({});
 
   const hasAudit = Boolean(auditTrail && auditTrail.entries.length > 0);
   if (redlines.length === 0 && !hasAudit) return null;
@@ -154,6 +160,45 @@ export function RedlineActions({
                     <span>HTML</span>
                   </button>
                 </div>
+              )}
+
+              {sessionId && driveConnected && (
+                savedDriveLinks[r.docId]?.webUrl ? (
+                  <a
+                    href={savedDriveLinks[r.docId]!.webUrl!}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3 py-1.5 text-[12px] font-semibold text-[#15803D] no-underline transition-colors hover:bg-[#DCFCE7]"
+                    title="Open saved Google Doc"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                    <span>Open in Google Docs</span>
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!!busy || !authToken}
+                    onClick={() =>
+                      run(`drive-${r.docId}`, async () => {
+                        const saved = await saveRedlineToDrive(authToken!, sessionId, r.docId, true);
+                        setSavedDriveLinks((prev) => ({
+                          ...prev,
+                          [r.docId]: { name: saved.name, webUrl: saved.webUrl },
+                        }));
+                      })
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-white px-3 py-1.5 text-[12px] font-medium text-[#344054] shadow-[0_1px_2px_rgba(16,24,40,0.03)] transition-colors hover:border-[#C7D2FE] hover:bg-[#EEF2FF] hover:text-[#4F5BD9] disabled:cursor-not-allowed disabled:opacity-50"
+                    title="Save redlined document directly to Google Drive as an editable Google Doc"
+                  >
+                    {busy === `drive-${r.docId}` ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4F5BD9]" />
+                    ) : (
+                      <GoogleDriveIcon size={14} />
+                    )}
+                    <span>Save to Google Docs</span>
+                  </button>
+                )
               )}
             </div>
           </div>

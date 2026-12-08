@@ -12,6 +12,10 @@ import type { AnalysisStore } from "../storage.js";
 import { linkKey } from "../tools/document-tools.js";
 import type { LeadContext } from "../tools/lead-tools.js";
 import { settingsNote } from "../tools/lead-tools.js";
+import { createDriveTools, driveNote } from "../tools/drive-tools.js";
+import type { DriveFiles, ReadUpload } from "../tools/drive-tools.js";
+import { appsNote, createAppTools } from "../tools/app-tools.js";
+import type { ConnectedApps } from "../tools/app-tools.js";
 import type { ModelCall } from "../utils/assess.js";
 import { fetchReference } from "../utils/fetch-reference.js";
 import type { FetchResult } from "../utils/fetch-reference.js";
@@ -103,6 +107,12 @@ export interface LeadDeps {
   initialTraceSteps?: TraceStep[];
   /** Turn start timestamp in ms (used to compute total elapsed duration across upload + analysis + writing). */
   startedAt?: number;
+  /** The user's connected Google Drive (find_drive_files / add_drive_file); omitted when connectors are off. */
+  driveFiles?: DriveFiles;
+  /** Reads an upload's text, for files added from Drive during the turn (required with driveFiles). */
+  readUpload?: ReadUpload;
+  /** The user's connected apps (approved MCP servers, read-only tools); omitted when connectors are off. */
+  connectedApps?: ConnectedApps;
 }
 
 export interface LeadResult {
@@ -136,6 +146,8 @@ export interface LeadResult {
   /** The skill the user picked, when there was one: the exact versions that ran and the steps reported. */
   skill?: { skillId: string; version: number; name: string; ran: { name: string; version: number; depth: number }[];
     phases: SkillPhase[]; stopReason: string | null };
+  /** A named file was not found in Drive: the app offers the Drive picker with this search. */
+  drivePick?: { query: string };
 }
 
 /** A finished tool call as a step reports it: name, input and output, whichever shape the model layer uses. */
@@ -439,11 +451,33 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
           "Do the work it describes by calling run_skill once, with the user's request and any specifics; do not do the skill's work yourself. " +
           "Then hand its results to the writer, including what the skill says the deliverable must contain and every step it did not do."]
     : [];
+  // Google Drive: tools only when this user has a working connection; otherwise at most a note on how to connect.
+  const driveStatus = deps.driveFiles
+    ? await deps.driveFiles.status(input.actorId).catch(error => {
+      console.warn("[analysis] drive status failed:", (error as Error)?.message ?? error);
+      return null;
+    })
+    : null;
+  if (deps.driveFiles && deps.readUpload && driveStatus?.connected) {
+    ctx.drive = { files: deps.driveFiles, read: deps.readUpload, account: driveStatus.account, seen: new Map(), added: [], pick: null };
+  }
+  const driveTools = ctx.drive ? createDriveTools(ctx as LeadContext & { drive: NonNullable<LeadContext["drive"]> }) : {};
+  const driveNotes = [driveNote(driveStatus)].filter((n): n is string => !!n);
+  // Connected apps: one tool per app; an app that cannot be reached now is simply left out.
+  const appList = deps.connectedApps
+    ? await deps.connectedApps.list(input.actorId).catch(error => {
+      console.warn("[analysis] connected apps unavailable:", (error as Error)?.message ?? error);
+      return [];
+    })
+    : [];
+  if (deps.connectedApps && appList.length) ctx.apps = { apps: deps.connectedApps, list: appList, calls: 0, results: [] };
+  const appTools = ctx.apps ? createAppTools(ctx as LeadContext & { apps: NonNullable<LeadContext["apps"]> }) : {};
+  const appNotesList = [appsNote(appList)].filter((n): n is string => !!n);
   const agent = createLeadAgent(ctx, deps.leadModel, { specialistModel: deps.specialistModel, assessor: deps.assessor,
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
-    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes], { writer: !!deps.writerModel,
-    sessionMemory: memory?.summary ?? null, ...(skillTool ? { extraTools: { run_skill: skillTool } } : {}) });
+    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes, ...driveNotes, ...appNotesList], { writer: !!deps.writerModel,
+    sessionMemory: memory?.summary ?? null, extraTools: { ...(skillTool ? { run_skill: skillTool } : {}), ...driveTools, ...appTools } });
 
   const toolsCalled: string[] = [];
   const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set(), searches: [], reads: [] };
@@ -475,7 +509,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     documents: ctx.documents,
     lawTexts: [...ctx.cards.values()].flat().flatMap(c => [c.text, c.parentText ?? "", ...c.linked.map(l => l.text),
       ...c.definitions.map(d => d.text), ...(c.positions ? [c.positions.preferred, c.positions.fallback ?? "", c.positions.unacceptable ?? ""] : [])]),
-    userTexts: [input.message, ...history.filter(m => m.role === "user").slice(-10).map(m => m.text)],
+    userTexts: [input.message, ...(ctx.apps?.results ?? []), ...history.filter(m => m.role === "user").slice(-10).map(m => m.text)],
     ledger: await deps.store.listLedger(input.sessionId), runsThisTurn: ctx.runsTouched,
     notDone: await notDoneFor(ctx), searches: turnFacts.searches, fullyRead: fullyReadDocuments(ctx.documents, turnFacts.reads),
     lawCitations: [...[...ctx.cards.values()].flat().flatMap(c => [c.citation.label, ...c.linked.map(l => l.citation)]),
@@ -725,5 +759,6 @@ ${turnStatus(ctx)}` : ""}` };
     text, toolsCalled, runIds: uniqueRunIds, profiled: profiled.calls, check: { revisions, problems }, writer, stops,
     traceSteps: finalSteps, durationMs, traceSummary, coverage, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
     intake: analysisIntake(ctx.documents), ...(auditTrail ? { auditTrail } : {}), ...(citations?.length ? { citations } : {}),
+    ...(ctx.drive?.pick ? { drivePick: ctx.drive.pick } : {}),
   };
 }

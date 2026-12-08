@@ -41,7 +41,7 @@ const RULES: Rule[] = [
     reason: "Asks for code or a command to be run. Skills never run code; this step will be replaced by one of our tools or reported as not done." },
   { id: "outside-tool", severity: "unsupported",
     pattern: /\b(gdrive|google drive|google docs?|sharepoint|onedrive|dropbox|box\.com|imanage|netdocuments|slack|microsoft teams|mcp|connector|zapier)\b/i,
-    reason: "Refers to an outside tool or drive we do not connect to; this step will be replaced (e.g. a download) or reported as not done." },
+    reason: "Refers to an outside app or drive. Supported integrations (such as Google Drive / Google Docs or approved MCP apps) are available when connected; otherwise this step will be replaced by a download or reported as not done." },
 ];
 
 const id = (...parts: string[]) => createHash("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 16);

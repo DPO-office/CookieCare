@@ -11,6 +11,8 @@ import { buildDocument } from "../utils/build-document.js";
 import { analysisIntake } from "../utils/intake.js";
 import { resolveSectionCitation } from "../utils/section-citations.js";
 import type { LoadedSkill } from "../specialists/skill/run-skill.js";
+import type { DriveFiles, ReadUpload } from "../tools/drive-tools.js";
+import type { ConnectedApps } from "../tools/app-tools.js";
 
 /**
  * The bridge between the existing Analyze screen and the lead agent. The screen keeps its request and result shapes
@@ -64,6 +66,10 @@ export interface AnalysisTurnServices {
   saveWorkingCopy?: (userId: string, copy: WorkingCopyInput) => Promise<{ fileId: string; title: string }>;
   /** The approved version (and pinned chain) of a skill the user may use; throws when it cannot be used. */
   loadSkill?: (userId: string, skillId: string) => Promise<LoadedSkill>;
+  /** The user's connected Google Drive, so a file named in the message can be found and added; omitted when off. */
+  driveFiles?: DriveFiles;
+  /** The user's connected apps (approved MCP servers); omitted when connectors are off. */
+  connectedApps?: ConnectedApps;
 }
 
 /** The job result the Analyze screen reads (frontend/src/features/analyze/api/analysisJobs.ts). */
@@ -92,6 +98,8 @@ export interface AnalysisTurnResult {
   citations?: TraceMeta["citations"];
   intake: ReturnType<typeof analysisIntake>;
   settings: SessionSettings;
+  /** A file the user named was not found in Drive: the screen offers the Drive picker with this search. */
+  drivePick?: { query: string };
 }
 
 export interface AnalysisTurnHooks {
@@ -115,6 +123,7 @@ const TOOL_PROGRESS: Record<string, string> = {
   continue_compliance_check: "Continuing the compliance check…",
   run_review: "Reviewing the document against a standard (this can take a few minutes)…",
   propose_redline: "Drafting a suggested change…",
+  find_drive_files: "Searching your Google Drive…", add_drive_file: "Importing from Google Drive…",
 };
 
 const TITLE_SCHEMA: Record<string, unknown> = {
@@ -164,6 +173,14 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
   hooks: AnalysisTurnHooks = {}): Promise<AnalysisTurnResult> {
   const { store } = services;
   const startedAt = Date.now();
+  /** An upload's text, read the same way for attached files and for files the agent adds from Drive. */
+  const readUpload: ReadUpload = async (owner, fileId) => {
+    const file = await services.loadFile(owner, fileId);
+    if (!file) return null;
+    const extracted = file.buffer && file.mimeType ? await services.extract(file.buffer, file.mimeType) : { text: file.text ?? "" };
+    return { name: file.title || fileId, mimeType: file.mimeType, text: extracted.text,
+      ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}) };
+  };
   const progress = hooks.progress ?? (() => {});
   const abortSignal = hooks.abortSignal;
   let preSteps: TraceStep[] = [];
@@ -190,12 +207,11 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     ));
     const loaded: { name: string; pages: number; links: number; warnings: string[] }[] = [];
     for (const fileId of newFileIds) {
-      const file = await services.loadFile(userId, fileId);
-      if (!file) throw new Error(`Document not found: ${fileId}`);
-      const extracted = file.buffer && file.mimeType ? await services.extract(file.buffer, file.mimeType) : { text: file.text ?? "" };
-      const doc = buildDocument({ id: fileId, sessionId, name: file.title || fileId, order: ++order, text: extracted.text,
-        ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}) });
-      doc.sourceMimeType = file.mimeType;
+      const upload = await readUpload(userId, fileId);
+      if (!upload) throw new Error(`Document not found: ${fileId}`);
+      const doc = buildDocument({ id: fileId, sessionId, name: upload.name, order: ++order, text: upload.text,
+        ...(upload.pageBreaks ? { pageBreaks: upload.pageBreaks } : {}), ...(upload.links ? { links: upload.links } : {}) });
+      doc.sourceMimeType = upload.mimeType;
       await store.saveDocument(doc);
       known.add(fileId);
       names.set(fileId, doc.name);
@@ -253,11 +269,13 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
       initialTraceSteps: preSteps,
       ...(hooks.onStep ? { onTrace: hooks.onStep } : {}),
       onTool: tool => {
-        const message = TOOL_PROGRESS[tool];
+        const message = TOOL_PROGRESS[tool] ?? (tool.startsWith("app_") ? "Asking a connected app…" : undefined);
         if (message && message !== lastMessage) { lastMessage = message; void progress(50, message); }
       },
       ...(services.writerModel ? { writerModel: services.writerModel, onWriting: () => { void progress(85, "Writing the report…"); } } : {}),
       ...(services.saveWorkingCopy ? { saveWorkingCopy: services.saveWorkingCopy } : {}),
+      ...(services.driveFiles ? { driveFiles: services.driveFiles, readUpload } : {}),
+      ...(services.connectedApps ? { connectedApps: services.connectedApps } : {}),
       ...(hooks.onToken ? { onToken: hooks.onToken } : {}),
       ...(abortSignal ? { abortSignal } : {}) },
     { actorId: userId, sessionId, message: request.instruction, notes, ...(skill ? { skill } : {}) }),
@@ -272,7 +290,8 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     ...(result.redlines ? { redlines: result.redlines } : {}), ...(result.skill ? { skill: result.skill } : {}),
     ...(result.auditTrail ? { auditTrail: result.auditTrail } : {}),
     traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary, coverage: result.coverage,
-    citations: result.citations, intake: result.intake, settings: await store.getSessionSettings(sessionId) };
+    citations: result.citations, intake: result.intake, settings: await store.getSessionSettings(sessionId),
+    ...(result.drivePick ? { drivePick: result.drivePick } : {}) };
 }
 
 function toFinding(e: LedgerEntry): AnalysisTurnResult["findings"][number] {

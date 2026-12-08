@@ -8,6 +8,8 @@ export interface SelectedDocument {
   title: string;
   type: SelectedDocumentType;
   folderId?: string;
+  /** Imported from a connected account (shown with that service's icon). */
+  source?: "google-drive";
 }
 
 export function getSelectedDocuments(
@@ -42,7 +44,7 @@ export function getSelectedDocuments(
 
   // Ephemeral files are always "selected" — they were attached directly by the user
   for (const ef of ephemeralFiles) {
-    result.push({ id: ef.id, title: ef.title, type: "ephemeral" });
+    result.push({ id: ef.id, title: ef.title, type: "ephemeral", ...(ef.source ? { source: ef.source } : {}) });
   }
 
   return result;

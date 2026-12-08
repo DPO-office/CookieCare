@@ -23,6 +23,9 @@ import { PREMIUM_CHAT_LANDING_STYLES } from "../../shared/styles/premiumChatLand
 import { useStyleSheet } from "../../shared/styles/ensureStyleSheet";
 import { ensureAnalyzeStyles } from "./ensureAnalyzeStyles";
 import { useAnalyzeSkills } from "../skills/useApprovedSkillOptions";
+import { useNavigate } from "react-router-dom";
+import { useGoogleDriveImport } from "../connectors/useGoogleDriveImport";
+import type { DriveImportResult } from "../connectors/useGoogleDriveImport";
 
 export default function InteractAnalyze() {
   useStyleSheet("premium-chat-landing", PREMIUM_CHAT_LANDING_STYLES);
@@ -239,6 +242,41 @@ export default function InteractAnalyze() {
     }
   };
 
+  // Google Drive: connect if needed → Google Picker → import as analysis documents (same ids as a direct upload).
+  const navigate = useNavigate();
+  const handleDriveImported = (result: DriveImportResult) => {
+    if (result.fileIds.length > 0) {
+      addEphemeralFiles(result.fileIds.map((id) => ({ id, title: result.fileTitles[id] || id, source: "google-drive" as const })));
+    }
+    setValidationMessage(result.error ?? "");
+  };
+  const drive = useGoogleDriveImport(handleDriveImported);
+  // Apps an administrator added (MCP): shown in the composer's Connectors menu with their connection state.
+  const connectorApps = (drive.connections.overview?.connectors ?? [])
+    .filter((c) => c.kind === "mcp" && c.available)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      description: c.description,
+      connected: (drive.connections.overview?.connections ?? []).some((x) => x.connectorId === c.id && x.status === "active"),
+      onConnect: () => {
+        setValidationMessage("");
+        void drive.connections.connect(c.id).then((outcome) => {
+          if (outcome.status === "error") setValidationMessage(outcome.message);
+          else if (outcome.status === "blocked") setValidationMessage("Your browser blocked the sign-in window. Allow pop-ups for this site and try again.");
+        });
+      },
+    }));
+  const driveProps = {
+    connectorApps,
+    // Always the real flow: start() itself reports "not set up" or loads connections if clicked early.
+    onAddFromDrive: () => { setValidationMessage(""); drive.start(); },
+    driveStatus: drive.label,
+    driveConnected: drive.connected,
+    driveAccount: drive.accountLabel,
+    onManageConnections: () => navigate("/settings?section=connections"),
+  };
+
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.length) {
       setValidationMessage("");
@@ -312,6 +350,8 @@ export default function InteractAnalyze() {
           }
           onAttachFiles={() => fileInputRef.current?.click()}
           onOpenVault={() => setVaultPickerOpen(true)}
+          {...driveProps}
+          onPickFromDrive={(query: string) => { setValidationMessage(""); drive.start({ query }); }}
           isUploading={upload.isUploading}
           pendingUploads={upload.pendingFiles}
           isDragging={upload.isDraggingFile}
@@ -441,6 +481,7 @@ export default function InteractAnalyze() {
               onAnalyze={handleRunAnalysis}
               onAttachFiles={() => fileInputRef.current?.click()}
               onOpenVault={() => setVaultPickerOpen(true)}
+              {...driveProps}
               onOpenPrompts={() => setPromptModalOpen(true)}
               onOpenQuestions={() => setQuestionModalOpen(true)}
               documents={selectedDocuments}

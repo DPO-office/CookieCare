@@ -47,11 +47,11 @@ const TOOL_MAP = `Tool map (what to use when the skill asks for):
 - drafting changes to the document (a redline, markup, tracked changes, a revised clause) → propose_redline, one change at
   a time, copying the words to delete exactly from the clause; list_redlines / withdraw_redline to review them. Never
   rewrite the whole document: the marked-up document is built from these changes automatically
-- producing the marked-up document, exporting it, rendering it as HTML or Word, saving it for the user → done
-  automatically from the proposed changes (a working copy with the changes to accept, and a download); do not try to
+- producing the marked-up document, exporting it, rendering it as HTML or Word, or saving it to Google Drive / Google Docs → done
+  automatically from the proposed changes (a working copy with the changes to accept, Word/HTML downloads, and Save to Google Docs when Drive is connected); do not try to
   do it yourself and do not mark it not done
-- uploading to an outside drive, sending anything out, running scripts or commands → not available: record them with
-  phase(status "not_done"), saying the user can download the result instead`;
+- sending emails/messages out or running scripts or shell commands → not available: record them with
+  phase(status "not_done"), saying the user can download or save the result instead`;
 
 export interface RunnerExtras {
   /** The skill's own rules as a playbook document of the session, when they were read at approval. */

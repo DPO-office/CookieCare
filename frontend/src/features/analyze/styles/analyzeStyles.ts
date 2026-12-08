@@ -118,6 +118,9 @@ export const ANALYZE_STYLES = `
 .analyze-popover-menu--wide {
   width: 292px;
 }
+.analyze-popover-menu--sources {
+  width: 340px;
+}
 .analyze-popover-menu.is-downward {
   top: calc(100% + 8px);
   transform-origin: top left;

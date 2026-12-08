@@ -7,6 +7,8 @@ import { jobRegistry, updateJobProgress } from "../../jobQueue.js";
 import { runAnalysisTurn } from "../../../mastra/analysis/app/analysis-turn.js";
 import { analysisServices, mastraAnalysisEnabled } from "../../../mastra/analysis/app/services.js";
 import { extractText } from "../../../utils/extractText.js";
+import { createDriveFiles } from "../../documents/drive-files.js";
+import { createConnectedApps } from "../../connectors/analysis-apps.js";
 import type { AnalysisState } from "../../../modules/analysis-legacy/models/analysis-state.js";
 import { analysisEntry } from "../../../modules/analysis-legacy/entry/analysis-workflow.js";
 import { applyUserAnswers } from "../../../modules/analysis-legacy/memory/conversation-store.js";
@@ -27,6 +29,13 @@ import {
   type CanonicalDocumentGraph,
 } from "../../../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
+let drive: ReturnType<typeof createDriveFiles> | null = null;
+/** The agent's Google Drive access (one instance per process). */
+const driveFiles = () => (drive ??= createDriveFiles());
+let apps: ReturnType<typeof createConnectedApps> | null = null;
+/** The agent's connected apps (MCP; one instance per process). */
+const connectedApps = () => (apps ??= createConnectedApps());
+
 /**
  * Async job handler for Analysis PAC (coexists with legacy document_analysis).
  */
@@ -40,7 +49,7 @@ export async function executeAnalysisPac(
   }
   // Feature flag: the Mastra lead agent answers the same screen (it asks its questions in the chat, never RESUME_ASK).
   if (mastraAnalysisEnabled()) {
-    const services = await analysisServices({ extract: extractText });
+    const services = await analysisServices({ extract: extractText, driveFiles: driveFiles(), connectedApps: connectedApps() });
     const abortSignal = registerCancellable(jobId, userId);
     try {
     return await runAnalysisTurn(services, userId, {

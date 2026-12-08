@@ -10,6 +10,18 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { ConnectorIcon, GoogleDriveIcon } from "../../connectors/ConnectorIcons";
+import type { ConnectorId } from "../../connectors/api";
+
+/** An app an administrator added (MCP), with whether this user connected it. */
+export interface ComposerConnectorApp {
+  id: ConnectorId;
+  name: string;
+  description: string;
+  connected: boolean;
+  /** Call from the click itself (a sign-in popup must open synchronously). */
+  onConnect: () => void;
+}
 
 /* ── Custom crisp toolbar icons ─────────────────────────────────────────── */
 
@@ -76,17 +88,18 @@ function SkillsLogoIcon() {
   );
 }
 
-/* ── Connector brand SVG icons ──────────────────────────────────────────── */
-
-function GoogleDriveIcon() {
+/** The circular loading ring used around the LORA mark, sized to a toolbar button. */
+function ButtonLoadingRing() {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M8.5 3.5L15.5 3.5L22 14.75L18.5 20.5L12 9.25L8.5 3.5Z" fill="#FBBC04" />
-      <path d="M2 14.75L8.5 3.5L12 9.25L5.5 20.5L2 14.75Z" fill="#0F9D58" />
-      <path d="M5.5 20.5L9 14.75H22L18.5 20.5H5.5Z" fill="#4285F4" />
+    <svg className="pointer-events-none absolute -inset-[3px] h-[calc(100%+6px)] w-[calc(100%+6px)] animate-spin text-[#4F5BD9]"
+      viewBox="0 0 42 42" fill="none" aria-hidden="true">
+      <circle cx="21" cy="21" r="19.5" stroke="currentColor" strokeOpacity="0.16" strokeWidth="2" />
+      <path d="M 21 1.5 A 19.5 19.5 0 0 1 40.5 21" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
     </svg>
   );
 }
+
+/* ── Connector brand SVG icons ──────────────────────────────────────────── */
 
 function OneDriveIcon() {
   return (
@@ -319,6 +332,19 @@ export interface ComposerToolbarMenusProps {
   isUploading?: boolean;
   /** Open dropdowns upward when anchored near the bottom of the screen (follow-up bar). */
   openUpward?: boolean;
+  /**
+   * Real Google Drive import (connect if needed → Google Picker → import). Must be invoked synchronously from the
+   * click so the sign-in popup is not blocked. When absent (connector not configured), Drive shows "Coming soon".
+   */
+  onAddFromDrive?: () => void;
+  /** True while a Drive sign-in, pick or import is running. */
+  driveBusy?: boolean;
+  /** Drive is connected: no "Connect" pill, show the account instead. */
+  driveConnected?: boolean;
+  driveAccount?: string | null;
+  /** Opens Settings → Connections. */
+  onManageConnections?: () => void;
+  connectorApps?: ComposerConnectorApp[];
 }
 
 export function ComposerToolbarMenus({
@@ -332,6 +358,12 @@ export function ComposerToolbarMenus({
   disabled = false,
   isUploading = false,
   openUpward = false,
+  onAddFromDrive,
+  driveBusy = false,
+  driveConnected = false,
+  driveAccount = null,
+  onManageConnections,
+  connectorApps = [],
 }: ComposerToolbarMenusProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [activeConnector, setActiveConnector] = useState<ConnectorApp | null>(null);
@@ -360,8 +392,12 @@ export function ComposerToolbarMenus({
     setOpenMenu((prev) => (prev === menu ? null : menu));
 
   const openConnector = (id: string) => {
-    const found = CONNECTOR_APPS.find((c) => c.id === id) ?? CONNECTOR_APPS[0]!;
     setOpenMenu(null);
+    if (id === "google-drive" && onAddFromDrive) {
+      onAddFromDrive();
+      return;
+    }
+    const found = CONNECTOR_APPS.find((c) => c.id === id) ?? CONNECTOR_APPS[0]!;
     setActiveConnector(found);
   };
 
@@ -372,19 +408,21 @@ export function ComposerToolbarMenus({
         <div className="relative">
           <button
             type="button"
-            disabled={disabled || isUploading}
+            disabled={disabled || isUploading || driveBusy}
             onClick={() => toggle("add")}
             className={`analyze-toolbar-btn${openMenu === "add" ? " is-open" : ""}`}
             aria-haspopup="menu"
             aria-expanded={openMenu === "add"}
-            aria-label="Add files, Vault items, or Drive documents"
-            title="Add files & sources"
+            aria-busy={driveBusy}
+            aria-label={driveBusy ? "Opening Google Drive" : "Add files, Vault items, or Drive documents"}
+            title={driveBusy ? "Opening Google Drive" : "Add files & sources"}
           >
             <AddPlusIcon open={openMenu === "add"} />
           </button>
+          {driveBusy && <ButtonLoadingRing />}
 
           {openMenu === "add" && (
-            <div className={`analyze-popover-menu ${menuDirectionClass}`} role="menu" aria-label="Add files and sources">
+            <div className={`analyze-popover-menu analyze-popover-menu--sources ${menuDirectionClass}`} role="menu" aria-label="Add files and sources">
               <div className="analyze-popover-header">
                 <span className="analyze-popover-title">Add files &amp; sources</span>
               </div>
@@ -433,6 +471,7 @@ export function ComposerToolbarMenus({
                 type="button"
                 role="menuitem"
                 className="analyze-popover-item"
+                disabled={driveBusy}
                 onClick={() => openConnector("google-drive")}
               >
                 <span className="analyze-popover-item-icon">
@@ -440,9 +479,13 @@ export function ComposerToolbarMenus({
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-[12.5px] font-semibold text-[#101828]">Add from Google Drive</span>
-                  <span className="block text-[11px] text-[#667085]">Connect Drive to pick files</span>
+                  <span className="block truncate text-[11px] text-[#667085]">
+                    {driveConnected
+                      ? driveAccount ? `Connected as ${driveAccount}` : "Pick Google Docs, PDFs or Word files"
+                      : "Connect Drive to pick files"}
+                  </span>
                 </span>
-                <span className="analyze-popover-badge">Connect</span>
+                {!driveConnected && <span className="analyze-popover-connect-pill">Connect</span>}
               </button>
 
               <button
@@ -458,7 +501,7 @@ export function ComposerToolbarMenus({
                   <span className="block text-[12.5px] font-semibold text-[#101828]">Add from OneDrive</span>
                   <span className="block text-[11px] text-[#667085]">SharePoint &amp; Microsoft 365</span>
                 </span>
-                <span className="analyze-popover-badge">Connect</span>
+                <span className="analyze-popover-connect-pill">Connect</span>
               </button>
             </div>
           )}
@@ -491,6 +534,28 @@ export function ComposerToolbarMenus({
               </div>
 
               <div className="space-y-0.5">
+                {connectorApps.map((app) => (
+                  <button
+                    key={app.id}
+                    type="button"
+                    role="menuitem"
+                    className="analyze-popover-item"
+                    disabled={app.connected}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      app.onConnect();
+                    }}
+                  >
+                    <span className="analyze-popover-item-icon"><ConnectorIcon connectorId={app.id} /></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[12.5px] font-semibold text-[#101828]">{app.name}</span>
+                      <span className="block truncate text-[11px] text-[#667085]">
+                        {app.connected ? "Connected · the assistant can use it" : app.description}
+                      </span>
+                    </span>
+                    <span className="analyze-popover-connect-pill">{app.connected ? "Connected" : "Connect"}</span>
+                  </button>
+                ))}
                 {CONNECTOR_APPS.map((app) => (
                   <button
                     key={app.id}
@@ -504,10 +569,30 @@ export function ComposerToolbarMenus({
                       <span className="block text-[12.5px] font-semibold text-[#101828]">{app.name}</span>
                       <span className="block truncate text-[11px] text-[#667085]">{app.subtitle}</span>
                     </span>
-                    <span className="analyze-popover-connect-pill">Connect</span>
+                    <span className="analyze-popover-connect-pill">
+                      {app.id === "google-drive" && driveConnected ? "Add files" : "Connect"}
+                    </span>
                   </button>
                 ))}
               </div>
+
+              {onManageConnections && (
+                <>
+                  <div className="my-1.5 h-px bg-[#F2F4F7]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="analyze-popover-footer-btn"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onManageConnections();
+                    }}
+                  >
+                    <span className="flex-1 text-left">Manage connections…</span>
+                    <ChevronRight className="h-3.5 w-3.5 opacity-60" />
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

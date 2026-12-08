@@ -1,4 +1,5 @@
 import { RedlineActions } from "./RedlineActions";
+import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
 import React, { useRef, useEffect, useState, useMemo, memo, useSyncExternalStore } from "react";
 import {
   Copy,
@@ -73,6 +74,14 @@ interface ReportViewProps {
   onToggleFollowUpPlaybook?: (doc: SelectedDocument) => void;
   onAttachFiles?: () => void;
   onOpenVault?: () => void;
+  onAddFromDrive?: () => void;
+  connectorApps?: import("./ComposerToolbarMenus").ComposerConnectorApp[];
+  /** Opens the Google Drive picker with a search filled in (from a "Pick from Google Drive" card). */
+  onPickFromDrive?: (query: string) => void;
+  driveStatus?: string;
+  driveConnected?: boolean;
+  driveAccount?: string | null;
+  onManageConnections?: () => void;
   isUploading?: boolean;
   pendingUploads?: PendingUpload[];
   isDragging?: boolean;
@@ -437,6 +446,8 @@ function renderUserMessageWithLinks(text: string): React.ReactNode {
 }
 
 interface ReportMessageListProps {
+  onPickFromDrive?: (query: string) => void;
+  driveBusy?: boolean;
   chatMessages: Message[];
   openQuestions: AnalysisOpenQuestion[];
   progressMessage?: string;
@@ -468,6 +479,8 @@ const ReportMessageList = memo(function ReportMessageList({
   onOpenCitation,
   onNextStep,
   nextStepsDisabled,
+  onPickFromDrive,
+  driveBusy = false,
 }: ReportMessageListProps) {
   const primaryReport = chatMessages.find(
     (m) => m.sender === "gemini" && !m.loading && !m.streaming && Boolean(m.text)
@@ -591,6 +604,9 @@ const ReportMessageList = memo(function ReportMessageList({
                 {!isStreamingMsg && (message.redlines?.length || message.auditTrail) ? (
                   <RedlineActions redlines={message.redlines ?? []} sessionId={message.sessionId} auditTrail={message.auditTrail} />
                 ) : null}
+                {!isStreamingMsg && message.drivePick && onPickFromDrive ? (
+                  <DrivePickCard query={message.drivePick.query} busy={driveBusy} onPick={onPickFromDrive} />
+                ) : null}
                 {isFirstAi && primaryReport && (
                   <div className="no-print mt-3 -ml-2.5 flex items-center gap-0.5">
                     {[
@@ -658,6 +674,13 @@ export default function ReportView({
   onToggleFollowUpPlaybook,
   onAttachFiles,
   onOpenVault,
+  onAddFromDrive,
+  connectorApps,
+  onPickFromDrive,
+  driveStatus,
+  driveConnected,
+  driveAccount,
+  onManageConnections,
   isUploading = false,
   pendingUploads = [],
   isDragging = false,
@@ -1071,6 +1094,8 @@ export default function ReportView({
                 onOpenCitation={onOpenCitation}
                 onNextStep={onSendFollowUp}
                 nextStepsDisabled={followUpBlocked}
+                onPickFromDrive={onPickFromDrive}
+                driveBusy={!!driveStatus}
               />
             </div>
 
@@ -1083,6 +1108,12 @@ export default function ReportView({
                 onAnalyze={handleSendFollowUp}
                 onAttachFiles={onAttachFiles ?? (() => {})}
                 onOpenVault={onOpenVault}
+                onAddFromDrive={onAddFromDrive}
+                connectorApps={connectorApps}
+                driveStatus={driveStatus}
+                driveConnected={driveConnected}
+                driveAccount={driveAccount}
+                onManageConnections={onManageConnections}
                 onOpenQuestions={() => setQuestionModalOpen(true)}
                 documents={followUpDocuments}
                 onRemoveDocument={onRemoveFollowUpDocument ?? (() => {})}
@@ -1269,5 +1300,24 @@ export default function ReportView({
         )}
       </div>
     </>
+  );
+}
+
+/** Shown when the agent could not find a file the user named: opens the Google Drive picker with that search. */
+function DrivePickCard({ query, busy, onPick }: { query: string; busy: boolean; onPick: (query: string) => void }) {
+  return (
+    <div className="no-print mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-[#E4E7EC] bg-[#F8FAFC] px-3.5 py-3">
+      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-[#EAECF0] bg-white">
+        <GoogleDriveIcon size={16} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="m-0 text-[12.5px] font-semibold text-[#101828]">Can't see “{query}” yet</p>
+        <p className="m-0 mt-0.5 text-[11.5px] text-[#667085]">Pick it once in Google Drive, then send your request again.</p>
+      </div>
+      <button type="button" disabled={busy} onClick={() => onPick(query)}
+        className="analyze-popover-connect-pill disabled:opacity-60">
+        Pick from Google Drive
+      </button>
+    </div>
   );
 }

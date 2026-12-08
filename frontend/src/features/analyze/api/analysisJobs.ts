@@ -38,6 +38,8 @@ export type AnalysisJobResult = Partial<ReviewContext> & {
   durationMs?: number;
   traceSummary?: string;
   redlines?: RedlineDelivery[];
+  /** A file the user named was not found in Google Drive: offer the Drive picker with this search. */
+  drivePick?: { query: string };
   auditTrail?: { entries: unknown[] } & Record<string, unknown>;
   coverage?: AnalysisCoverage;
   citations?: EvidenceCitation[];

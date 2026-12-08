@@ -17,4 +17,13 @@ export const logger = pino({
   base: {
     env: process.env.NODE_ENV,
   },
+  // Defence in depth: OAuth secrets must never reach the logs even if an object holding them is logged by mistake.
+  redact: {
+    paths: [
+      "accessToken", "refreshToken", "access_token", "refresh_token", "id_token", "client_secret", "code_verifier",
+      "*.accessToken", "*.refreshToken", "*.access_token", "*.refresh_token", "*.id_token", "*.client_secret", "*.code_verifier",
+      "req.headers.authorization", "headers.authorization",
+    ],
+    censor: "[redacted]",
+  },
 });

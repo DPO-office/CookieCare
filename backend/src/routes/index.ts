@@ -24,6 +24,7 @@ import aiEthicsRoutes from "./aiEthics.js";
 import aiToolsRoutes from "./aiTools.js";
 import knowledgeBaseRoutes from "./knowledgeBase.js";
 import skillRoutes from "./skills.js";
+import { connectorRoutes } from "../platform/connectors/http/routes.js";
 import { authenticateToken } from "../middleware/auth.js";
 import { getDocumentParserReadiness } from "../modules/analysis-legacy/capabilities/ingest/document-structure/index.js";
 
@@ -86,5 +87,6 @@ router.use("/ai-ethics", aiEthicsRoutes);
 router.use("/ai-tools", aiToolsRoutes);
 router.use("/knowledge-base", knowledgeBaseRoutes);
 router.use("/skills", skillRoutes);
+router.use("/connectors", connectorRoutes());
 
 export default router;

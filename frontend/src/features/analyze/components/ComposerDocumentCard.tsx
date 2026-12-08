@@ -1,6 +1,7 @@
 import { FileText, FileCode, Folder, X } from "lucide-react";
 import { SelectedDocument } from "../documentSelection";
 import type { PendingUpload } from "../types";
+import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
 
 function docIcon(type: SelectedDocument["type"]) {
   switch (type) {
@@ -38,7 +39,8 @@ export function ComposerDocumentCard({
   showPlaybookToggle = false,
 }: ComposerDocumentCardProps) {
   const Icon = docIcon(doc.type);
-  const subLabel = isPlaybook ? "Playbook" : fileBadgeLabel(doc.title, doc.type);
+  const fromDrive = doc.source === "google-drive";
+  const subLabel = isPlaybook ? "Playbook" : fromDrive ? `Google Drive · ${fileBadgeLabel(doc.title, doc.type)}` : fileBadgeLabel(doc.title, doc.type);
 
   return (
     <div
@@ -56,7 +58,7 @@ export function ComposerDocumentCard({
         }}
         aria-hidden="true"
       >
-        <Icon className="h-4 w-4" strokeWidth={1.85} />
+        {fromDrive && !isPlaybook ? <GoogleDriveIcon size={16} /> : <Icon className="h-4 w-4" strokeWidth={1.85} />}
       </span>
 
       <div className="min-w-0 flex-1 pr-0.5">

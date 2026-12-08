@@ -22,6 +22,8 @@ export interface PromptLibraryItem {
 export interface EphemeralFile {
   id: string;
   title: string;
+  /** Where it came from; "google-drive" shows a Drive badge on the chip. */
+  source?: "google-drive";
 }
 
 export function useAnalyzeData(authToken: string) {

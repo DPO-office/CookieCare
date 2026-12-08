@@ -5,6 +5,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import { config } from "./src/config/index.js";
 import { validateEnv } from "./src/config/validate.js";
+import { validateConnectorsEnv } from "./src/platform/connectors/config.js";
 import { initSentry, initSentryErrorHandler } from "./src/config/sentry.js";
 import apiRoutes from "./src/routes/index.js";
 import { corsMiddleware } from "./src/middleware/cors.js";
@@ -133,6 +134,7 @@ app.use(errorHandler);
 
 async function configureRuntime() {
   validateEnv();
+  validateConnectorsEnv({ warn: message => logger.warn(message), info: message => logger.info(message) });
 
   const kbEnabled = process.env.KB_INGESTION_ENABLED?.trim().toLowerCase();
   if (kbEnabled && kbEnabled !== "true" && kbEnabled !== "false") {

@@ -3,6 +3,8 @@ import { config } from "../src/config/index.js";
 import argon2 from "argon2";
 import type { PoolClient } from "pg";
 import { applyDatabaseMigrations, type DatabaseMigration } from "./databaseMigrations.js";
+import { applyConnectorsLeaseSchema, applyConnectorsSchema } from "../src/platform/connectors/store/schema.js";
+import { applyMcpSchema } from "../src/platform/connectors/mcp/server-store.js";
 
 function isConnectionFailure(err: any): boolean {
   return /^(08|57P0[123]$|ECONNRESET$|ECONNREFUSED$|ETIMEDOUT$|EPIPE$)/.test(String(err?.code ?? "")) ||
@@ -705,6 +707,9 @@ async function applyLegacySetup(client: Pick<PoolClient, "query">): Promise<void
 // Keep the legacy baseline stable. Add a new version for each future database change.
 const migrations: readonly DatabaseMigration[] = [
   { version: "001_legacy_setup", apply: applyLegacySetup },
+  { version: "002_connectors", apply: applyConnectorsSchema },
+  { version: "003_mcp_connectors", apply: applyMcpSchema },
+  { version: "004_connector_refresh_lease", apply: applyConnectorsLeaseSchema },
 ];
 
 async function setupDb(): Promise<void> {
