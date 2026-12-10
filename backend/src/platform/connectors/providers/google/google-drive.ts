@@ -32,10 +32,10 @@ const EXTENSIONS: Record<string, string> = {
 };
 
 /** Google refuses to export Docs larger than 10 MB; downloads of ordinary files are capped by the caller. */
-const DEFAULT_MAX_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_MAX_BYTES = 25 * 1024 * 1024;
 const META_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 90_000;
-const DRIVE_ID = /^[A-Za-z0-9_-]{8,256}$/;
+export const DRIVE_ID = /^[A-Za-z0-9_-]{8,256}$/;
 
 /** Types a search returns: what an import can read. Shortcuts and folders are left out. */
 const SEARCHABLE_TYPES = [GOOGLE_DOC, "application/pdf", DOCX, "application/msword", "text/plain", "text/markdown"];
@@ -262,7 +262,7 @@ export class GoogleDriveSink implements DocumentSink {
   }
 }
 
-async function translateDriveError(response: Response, signal: AbortSignal, fileName: string | null): Promise<ConnectorError> {
+export async function translateDriveError(response: Response, signal: AbortSignal, fileName: string | null): Promise<ConnectorError> {
   let reason = "";
   try {
     const body = await readJson<DriveErrorBody>(response, signal);

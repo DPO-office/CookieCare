@@ -22,6 +22,8 @@ export interface ConnectorSummary {
   capabilities: string[];
   /** False when this deployment has not configured the connector. */
   available: boolean;
+  /** What the app can see and do in this account, for the user (e.g. picked files only vs the whole Drive). */
+  accessNote: string | null;
 }
 
 /**
@@ -44,11 +46,11 @@ export class ConnectorRegistry {
   list(): ConnectorSummary[] {
     const builtIn = CONNECTOR_CATALOG.map(entry => {
       const definition = this.builtIn.get(entry.id);
-      return { ...entry, capabilities: [...(definition?.capabilities ?? [])], available: !!definition };
+      return { ...entry, capabilities: [...(definition?.capabilities ?? [])], available: !!definition, accessNote: definition?.accessNote ?? null };
     });
     const dynamic = [...this.dynamic.values()].map(definition => ({
       id: definition.id, name: definition.name, description: definition.description, kind: definition.kind,
-      auth: definition.auth, capabilities: [...definition.capabilities], available: true,
+      auth: definition.auth, capabilities: [...definition.capabilities], available: true, accessNote: definition.accessNote ?? null,
     }));
     return [...builtIn, ...dynamic];
   }

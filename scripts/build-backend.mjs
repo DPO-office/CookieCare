@@ -56,3 +56,12 @@ await build({
 });
 await copyMarkdown(path.join(backendRoot, "src/modules/drafting/packs"), path.join(distRoot, "packs"));
 await copyMarkdown(path.join(backendRoot, "src/modules/compare/knowledge"), path.join(distRoot, "knowledge"));
+// Files read at runtime that the bundle does not contain. Each loader also looks in these dist/ folders.
+await copyMarkdown(path.join(backendRoot, "src/mastra/analysis/skills"), path.join(distRoot, "analysis-skills"));
+await copyMarkdown(path.join(backendRoot, "src/modules/analysis-legacy/skills"), path.join(distRoot, "legacy-skills"));
+await copyMarkdown(path.join(backendRoot, "prompts"), path.join(distRoot, "prompts"));
+await mkdir(path.join(distRoot, "config"), { recursive: true });
+await cp(
+  path.join(backendRoot, "src/config/open-cookie-database.json"),
+  path.join(distRoot, "config/open-cookie-database.json"),
+);

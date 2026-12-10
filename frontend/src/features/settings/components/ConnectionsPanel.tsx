@@ -160,7 +160,7 @@ export default function ConnectionsPanel() {
       <SettingCard>
         <CardHeader icon={ShieldCheck} title="What the app can see" />
         <CardBody className="space-y-2 text-[12.5px] leading-relaxed text-gray-600">
-          <p>Google Drive: only the files you choose in the Google Drive picker. The app cannot browse or search the rest of your Drive.</p>
+          {(overview?.connectors ?? []).filter((c) => c.accessNote).map((c) => <p key={c.id}>{c.accessNote}</p>)}
           <p>Imported documents are copies taken when you import them, with a record of the exact version that was read.</p>
           <p>Other apps: only tools your administrator allowed (read-only), and only when your request needs them. Every use is logged.</p>
           <p>Disconnecting revokes the app's access and deletes the stored sign-in. Documents you already imported stay in your workspace.</p>

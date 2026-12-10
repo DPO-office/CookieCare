@@ -7,6 +7,7 @@ import { downloadRedline, fetchDocumentById, saveRedlineToDrive } from "../api/a
 import type { RedlineDelivery } from "../types";
 import { pickConnection, useConnections } from "../../connectors/useConnections";
 import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
+import { DriveWriteBack } from "./DriveWriteBack";
 
 /**
  * Deliverable card rendered under an answer with suggested changes and/or an audit trail:
@@ -65,12 +66,8 @@ export function RedlineActions({
     <div className="no-print mt-4 space-y-2">
       <div className="overflow-hidden rounded-2xl border border-[#EAECF0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)]">
         {redlines.map((r, index) => (
-          <div
-            key={r.docId}
-            className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 ${
-              index > 0 ? "border-t border-[#F2F4F7]" : ""
-            }`}
-          >
+          <div key={r.docId} className={`px-4 py-3 ${index > 0 ? "border-t border-[#F2F4F7]" : ""}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
             {/* Left: File identity & change count */}
             <div className="flex min-w-0 items-center gap-3">
               <span
@@ -201,6 +198,8 @@ export function RedlineActions({
                 )
               )}
             </div>
+          </div>
+          {sessionId && driveConnected && <DriveWriteBack sessionId={sessionId} redline={r} />}
           </div>
         ))}
 

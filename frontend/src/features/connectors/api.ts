@@ -19,6 +19,8 @@ export interface ConnectorSummary {
   capabilities: string[];
   /** False when the server has not been set up for this connector. */
   available: boolean;
+  /** What the app can see and do in this account, as the server is set up. */
+  accessNote?: string | null;
 }
 
 export interface Connection {

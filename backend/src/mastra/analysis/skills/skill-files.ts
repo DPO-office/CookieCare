@@ -11,6 +11,8 @@ export function skillsRoot(): string {
   const candidates = [
     process.env.ANALYSIS_SKILLS_DIR,
     fileURLToPath(new URL("./", import.meta.url)),
+    // Bundled server: the build copies this folder to dist/analysis-skills.
+    fileURLToPath(new URL("./analysis-skills/", import.meta.url)),
     join(process.cwd(), "src/mastra/analysis/skills"),
     join(process.cwd(), "backend/src/mastra/analysis/skills"),
   ].filter((d): d is string => !!d);

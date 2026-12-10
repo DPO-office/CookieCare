@@ -1,14 +1,17 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AnalysisSkillConfig } from "./types.js";
 
-/** Absolute path to the skills content root (skills/). */
-export const SKILLS_ROOT = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "..",
-  ".."
-);
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Absolute path to the skills content root (skills/). From source it is two levels up; in the bundled server
+ * (dist/server.js) the build copies it to dist/legacy-skills.
+ */
+export const SKILLS_ROOT = [path.join(here, "legacy-skills"), path.resolve(here, "..", "..")]
+  .find((dir) => existsSync(path.join(dir, "doc-types"))) ?? path.resolve(here, "..", "..");
 
 /** Resolve `{skillId}/SKILL.md` under the skills root. */
 export function skillMarkdownPath(skillId: string): string {

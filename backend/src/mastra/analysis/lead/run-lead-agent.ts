@@ -54,6 +54,7 @@ import {
   proposedRedlines,
   redlineNotes,
 } from "./phases/phase-2-delivery.js";
+import { connectorSkillNotes } from "../skills/connectors/index.js";
 
 export interface LeadDeps {
   store: AnalysisStore;
@@ -148,6 +149,8 @@ export interface LeadResult {
     phases: SkillPhase[]; stopReason: string | null };
   /** A named file was not found in Drive: the app offers the Drive picker with this search. */
   drivePick?: { query: string };
+  /** External write/create/edit/delete actions awaiting explicit user approval. */
+  pendingActions?: import("../tools/pending-actions.js").PendingExternalAction[];
 }
 
 /** A finished tool call as a step reports it: name, input and output, whichever shape the model layer uses. */
@@ -473,10 +476,11 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   if (deps.connectedApps && appList.length) ctx.apps = { apps: deps.connectedApps, list: appList, calls: 0, results: [] };
   const appTools = ctx.apps ? createAppTools(ctx as LeadContext & { apps: NonNullable<LeadContext["apps"]> }) : {};
   const appNotesList = [appsNote(appList)].filter((n): n is string => !!n);
+  const connectorSkills = connectorSkillNotes({ driveConnected: Boolean(ctx.drive), apps: appList });
   const agent = createLeadAgent(ctx, deps.leadModel, { specialistModel: deps.specialistModel, assessor: deps.assessor,
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
-    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes, ...driveNotes, ...appNotesList], { writer: !!deps.writerModel,
+    ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes, ...driveNotes, ...appNotesList, ...connectorSkills], { writer: !!deps.writerModel,
     sessionMemory: memory?.summary ?? null, extraTools: { ...(skillTool ? { run_skill: skillTool } : {}), ...driveTools, ...appTools } });
 
   const toolsCalled: string[] = [];
@@ -727,6 +731,7 @@ ${turnStatus(ctx)}` : ""}` };
   const enrichedCitations = attachCitedSectionPassages(text, citations, ctx.documents, ctx.settings?.playbookDocId);
   if (enrichedCitations.length) citations = enrichedCitations;
 
+  const pendingActions = ctx.pendingActions?.length ? ctx.pendingActions : undefined;
   const now = new Date().toISOString();
   await deps.store.appendMessage({
     id: newId("m"), sessionId: input.sessionId, role: "user", text: input.message, createdAt: now,
@@ -739,6 +744,7 @@ ${turnStatus(ctx)}` : ""}` };
       ...(citations?.length ? { citations } : {}),
       ...(uniqueRunIds.length ? { runIds: uniqueRunIds } : {}),
       ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}), ...(auditTrail ? { auditTrail } : {}),
+      ...(pendingActions ? { pendingActions } : {}),
     },
   });
   const turnTokens = estimateTokens(leadUserMessage) + estimateTokens(text);
@@ -760,5 +766,6 @@ ${turnStatus(ctx)}` : ""}` };
     traceSteps: finalSteps, durationMs, traceSummary, coverage, ...(skill ? { skill } : {}), ...(redlines.length ? { redlines } : {}),
     intake: analysisIntake(ctx.documents), ...(auditTrail ? { auditTrail } : {}), ...(citations?.length ? { citations } : {}),
     ...(ctx.drive?.pick ? { drivePick: ctx.drive.pick } : {}),
+    ...(pendingActions ? { pendingActions } : {}),
   };
 }

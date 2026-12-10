@@ -4,8 +4,32 @@
     {
       "name": "lora-dev",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
       "port": 3000
+    },
+    {
+      "name": "lora-static",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8765",
+        "--directory",
+        "design-samples/lora-ui/static"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "lora-save",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "design-samples/lora-ui/static/save_server.py",
+        "8766"
+      ],
+      "port": 8766
     }
   ]
 }

@@ -31,6 +31,7 @@ function snapshotToMessages(
         ...(t.auditTrail ? { auditTrail: t.auditTrail } : {}),
         ...(t.coverage ? { coverage: t.coverage } : {}),
         ...(t.citations?.length ? { citations: t.citations, sessionId } : {}),
+        ...(t.pendingActions?.length ? { pendingActions: t.pendingActions, sessionId } : {}),
       }));
     if (msgs.length > 0) return msgs;
   }

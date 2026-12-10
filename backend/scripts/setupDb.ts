@@ -5,6 +5,7 @@ import type { PoolClient } from "pg";
 import { applyDatabaseMigrations, type DatabaseMigration } from "./databaseMigrations.js";
 import { applyConnectorsLeaseSchema, applyConnectorsSchema } from "../src/platform/connectors/store/schema.js";
 import { applyMcpSchema } from "../src/platform/connectors/mcp/server-store.js";
+import { applyWriteBackSchema } from "../src/services/documents/write-back/store.js";
 
 function isConnectionFailure(err: any): boolean {
   return /^(08|57P0[123]$|ECONNRESET$|ECONNREFUSED$|ETIMEDOUT$|EPIPE$)/.test(String(err?.code ?? "")) ||
@@ -604,7 +605,7 @@ async function applyLegacySetup(client: Pick<PoolClient, "query">): Promise<void
       INSERT INTO users (id, email, name, password_hash, status, role, approved_at)
       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
       ON CONFLICT (email) DO NOTHING;
-    `, ["supreme_admin_id", seedAdminEmail, "Control Centre Admin", hashedSeedPassword, "APPROVED", "ADMIN"]);
+    `, ["supreme_admin_id", seedAdminEmail, "LORA Admin", hashedSeedPassword, "APPROVED", "ADMIN"]);
 
     // RLS Policy Setup
     const rlsTables = [
@@ -710,6 +711,7 @@ const migrations: readonly DatabaseMigration[] = [
   { version: "002_connectors", apply: applyConnectorsSchema },
   { version: "003_mcp_connectors", apply: applyMcpSchema },
   { version: "004_connector_refresh_lease", apply: applyConnectorsLeaseSchema },
+  { version: "005_document_write_backs", apply: applyWriteBackSchema },
 ];
 
 async function setupDb(): Promise<void> {

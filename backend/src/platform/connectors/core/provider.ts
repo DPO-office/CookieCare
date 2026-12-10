@@ -1,4 +1,5 @@
-import type { ConnectorId, DocumentSink, DocumentSource, TokenSet, ToolInfo, ToolSource } from "./types.js";
+import type { AgentDocumentEditor, ConnectorId, DocumentEditor, DocumentSink, DocumentSource, TokenSet, ToolInfo, ToolSource }
+  from "./types.js";
 
 /** The provider account a sign-in resolved to. */
 export interface OAuthAccount {
@@ -35,7 +36,7 @@ export interface OAuthProvider {
  */
 export type AccessTokenProvider = (options?: { rejected?: string }) => Promise<string>;
 
-export type ConnectorCapability = "document_source" | "document_sink" | "tools";
+export type ConnectorCapability = "document_source" | "document_sink" | "document_editor" | "tools";
 
 export interface ConnectorDefinition {
   id: ConnectorId;
@@ -46,10 +47,16 @@ export interface ConnectorDefinition {
   /** "oauth": each user signs in; "none": no sign-in, the connection only records that the user turned it on. */
   auth: "oauth" | "none";
   capabilities: readonly ConnectorCapability[];
+  /** Plain words for the user on what the app can see and do in this account. */
+  accessNote?: string;
   /** Required when auth is "oauth". */
   oauth?: OAuthProvider;
   documentSource?(token: AccessTokenProvider): DocumentSource;
   documentSink?(token: AccessTokenProvider): DocumentSink;
+  /** Edits existing files with the user's access. */
+  documentEditor?(token: AccessTokenProvider): DocumentEditor;
+  /** Edits native documents as the platform's own identity; null when that identity is not configured. */
+  agentEditor?: AgentDocumentEditor | null;
   /** The app's tools for one connection; `token` is null for apps without sign-in. */
   tools?(context: { connectionId: string; token: AccessTokenProvider | null }): AppTools;
   /**

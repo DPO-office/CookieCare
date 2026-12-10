@@ -28,8 +28,9 @@ import type { SafeFetch } from "../net/safe-fetch.js";
 
 export { ConnectorError, isConnectorError } from "./core/errors.js";
 export type { ConnectorErrorCode } from "./core/errors.js";
-export type { ActorContext, Connection, ConnectionStatus, ConnectorId, DocumentSink, DocumentSource, FetchedFile, FetchOptions,
-  RemoteFileMeta, ToolInfo, ToolResult, ToolSource, UploadFileInput } from "./core/types.js";
+export type { ActorContext, AgentDocumentEditor, Connection, ConnectionStatus, ConnectorId, DocumentEditor, DocumentSink, DocumentSource,
+  EditableFileState, FetchedFile, FetchOptions, NativeDocText, NativeTextEdit, RemoteFileMeta, ToolInfo, ToolResult, ToolSource,
+  UploadFileInput } from "./core/types.js";
 export type { ConnectorSummary } from "./core/registry.js";
 export { ConnectorGateway, ActorConnectors } from "./runtime/gateway.js";
 export type { ConnectedApp, PickerSession, StartConnectResult } from "./runtime/gateway.js";
@@ -63,7 +64,8 @@ export function createConnectorsRuntime(options: CreateConnectorsOptions): Conne
   const usable = !config.problems.length && !!config.secretBox;
 
   const definitions: ConnectorDefinition[] = [];
-  if (usable && config.google) definitions.push(googleDriveConnector(config.google, { fetch: fetchImpl, now: options.now }));
+  if (usable && config.google) definitions.push(googleDriveConnector(config.google,
+    { fetch: fetchImpl, now: options.now, agentKey: config.googleAgent }));
   const registry = new ConnectorRegistry(definitions);
 
   if (!usable) {

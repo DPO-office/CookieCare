@@ -47,6 +47,8 @@ export interface TraceMeta {
   /** What the answer rests on, built by code: documents read, searches, rules checked, quotes, side, not checked. */
   coverage?: import("../utils/coverage.js").Coverage;
   citations?: EvidenceCitation[];
+  /** External write/create/edit/delete actions awaiting explicit user approval before execution. */
+  pendingActions?: import("../tools/pending-actions.js").PendingExternalAction[];
 }
 
 export function makeTraceStep(

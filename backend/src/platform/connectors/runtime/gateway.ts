@@ -3,7 +3,8 @@ import type { TokenService } from "../auth/token-service.js";
 import { ConnectorError, isConnectorError } from "../core/errors.js";
 import type { AppTools, ConnectorDefinition } from "../core/provider.js";
 import type { ConnectorRegistry, ConnectorSummary } from "../core/registry.js";
-import type { ActorContext, Connection, ConnectorId, DocumentSink, DocumentSource, FetchOptions, OwnerRef, ToolInfo, ToolSource } from "../core/types.js";
+import type { ActorContext, AgentDocumentEditor, Connection, ConnectorId, DocumentEditor, DocumentSink, DocumentSource, FetchOptions, OwnerRef,
+  ToolInfo, ToolSource } from "../core/types.js";
 import { userOwner } from "../core/types.js";
 import type { ConnectorStore } from "../store/ports.js";
 
@@ -93,8 +94,21 @@ export class ActorConnectors {
     this.owner = userOwner(actor.userId);
   }
 
-  list(): Promise<Connection[]> {
-    return this.deps.store.listConnections(this.owner);
+  async list(): Promise<Connection[]> {
+    return (await this.deps.store.listConnections(this.owner)).map(connection => this.withScopeCheck(connection));
+  }
+
+  /**
+   * A connection made before the app asked for more access (e.g. Drive switched from picked files to the whole Drive)
+   * is shown as needing a reconnect, so the user is asked once instead of searches silently finding less.
+   */
+  private withScopeCheck(connection: Connection): Connection {
+    if (connection.status !== "active") return connection;
+    const definition = tryGet(this.deps.registry, connection.connectorId);
+    const missing = definition?.oauth?.requiredScopes.filter(scope => !connection.grantedScopes.includes(scope)) ?? [];
+    if (!missing.length) return connection;
+    return { ...connection, status: "reauth_required",
+      lastError: `Reconnect ${definition!.name} to give LORA the access it now needs.` };
   }
 
   /** One usable connection of this user; not_connected / reauth_required otherwise. */
@@ -177,6 +191,30 @@ export class ActorConnectors {
     const sink = definition.documentSink(async options =>
       (await tokens.getAccessToken(this.owner, connectionId, options)).accessToken);
     return this.auditedSink(connection, sink);
+  }
+
+  /** Changes existing files with the user's own access; every call audited. */
+  async documentEditor(connectionId: string): Promise<DocumentEditor> {
+    const { tokens, registry } = requireEnabled(this.deps);
+    const connection = await this.connection(connectionId);
+    const definition = registry.get(connection.connectorId);
+    if (!definition.capabilities.includes("document_editor") || !definition.documentEditor) {
+      throw new ConnectorError("invalid_request", `${definition.name} cannot edit documents.`);
+    }
+    const editor = definition.documentEditor(async options =>
+      (await tokens.getAccessToken(this.owner, connectionId, options)).accessToken);
+    return this.auditedEditor(connection, editor);
+  }
+
+  /**
+   * The platform's own editor identity for this connection's provider (Google Docs as LORA), or null when it is not
+   * configured. Calls are audited against the user's connection: LORA acts for this user.
+   */
+  async agentEditor(connectionId: string): Promise<AgentDocumentEditor | null> {
+    const { registry } = requireEnabled(this.deps);
+    const connection = await this.connection(connectionId);
+    const agent = registry.get(connection.connectorId).agentEditor;
+    return agent ? this.auditedAgent(connection, agent) : null;
   }
 
   /** A connected app's allowed tools, token-managed and audited. */
@@ -312,6 +350,57 @@ export class ActorConnectors {
     };
   }
 
+  /** Wraps every method of `target` so each call is audited as `${prefix}_${method}`. */
+  private audited<T extends object>(connection: Connection, prefix: string, target: T,
+    describe: (method: string, args: unknown[]) => { target: string | null; metadata?: Record<string, unknown>; bytes?: number | null }): T {
+    return new Proxy(target, {
+      get: (object, property, receiver) => {
+        const member = Reflect.get(object, property, receiver);
+        if (typeof member !== "function" || typeof property !== "string") return member;
+        return async (...args: unknown[]) => {
+          const started = Date.now();
+          const info = describe(property, args);
+          try {
+            const result = await member.apply(object, args);
+            await this.audit(connection, `${prefix}_${property}`, null, info.metadata ?? {}, started, info.target, info.bytes ?? null);
+            this.touch(connection);
+            return result;
+          } catch (error) {
+            await this.audit(connection, `${prefix}_${property}`, error, info.metadata ?? {}, started, info.target, info.bytes ?? null);
+            throw error;
+          }
+        };
+      },
+    });
+  }
+
+  private auditedEditor(connection: Connection, editor: DocumentEditor): DocumentEditor {
+    return this.audited(connection, "edit", editor, (method, args) => {
+      const ref = typeof args[0] === "string" ? args[0] : null;
+      if (method === "replaceContent") {
+        const input = args[1] as { bytes: Buffer; mimeType: string; expectedHeadRevisionId: string };
+        return { target: ref, bytes: input.bytes.length, metadata: { mimeType: input.mimeType, expectedHeadRevisionId: input.expectedHeadRevisionId } };
+      }
+      if (method === "keepRevision" || method === "readRevision") return { target: ref, metadata: { revisionId: args[1] } };
+      // The address shared with is the platform's own account, never a person's.
+      if (method === "grantWriter") return { target: ref, metadata: { grantee: args[1] } };
+      if (method === "removePermission") return { target: ref, metadata: { permissionId: args[1] } };
+      return { target: ref };
+    });
+  }
+
+  private auditedAgent(connection: Connection, agent: AgentDocumentEditor): AgentDocumentEditor {
+    const wrapped = this.audited(connection, "agent", agent, (method, args) => {
+      const ref = typeof args[0] === "string" ? args[0] : null;
+      if (method === "apply") {
+        const edits = args[1] as unknown[];
+        return { target: ref, metadata: { identity: agent.identityEmail, edits: edits.length, requiredRevisionId: args[2] } };
+      }
+      return { target: ref, metadata: { identity: agent.identityEmail } };
+    });
+    return wrapped;
+  }
+
   private touch(connection: Connection): void {
     this.deps.store.touch(this.owner, connection.id, new Date(this.deps.now?.() ?? Date.now()))
       .catch(error => this.deps.logger.warn({ connectionId: connection.id, code: errorCode(error) }, "[connectors] touch failed"));
@@ -319,7 +408,8 @@ export class ActorConnectors {
 
   private async requireConnection(connectionId: string, options: { allowReauth?: boolean; allowUnavailable?: boolean } = {}):
     Promise<Connection> {
-    const connection = await this.deps.store.getConnection(this.owner, connectionId);
+    const stored = await this.deps.store.getConnection(this.owner, connectionId);
+    const connection = stored ? this.withScopeCheck(stored) : null;
     if (!connection || connection.status === "revoked") {
       throw new ConnectorError("not_connected", "This connection does not exist or was disconnected.");
     }

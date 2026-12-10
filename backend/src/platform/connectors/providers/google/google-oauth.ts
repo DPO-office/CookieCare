@@ -8,11 +8,21 @@ export const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke";
 export const DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+export const DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive";
 
 /**
- * drive.file only: the app sees files the user picks in the Google Picker (or files the app creates), nothing else.
- * It is a non-sensitive scope, so Google does not require a restricted-scope security assessment.
+ * How much of a user's Drive the app may use:
+ * - "picked" (drive.file): only files the user picks in the Google Picker, or files the app created. Non-sensitive:
+ *   no Google security assessment needed.
+ * - "full" (drive): every file the user can open, found by name and editable. A RESTRICTED scope: fine for an
+ *   Internal Workspace app or a Testing-mode app with test users; a public app needs Google verification and a
+ *   yearly third-party security assessment first.
  */
+export type DriveAccess = "picked" | "full";
+
+export const driveScope = (access: DriveAccess) => access === "full" ? DRIVE_FULL_SCOPE : DRIVE_FILE_SCOPE;
+
+/** Kept for callers of the default ("picked") scope set. */
 export const GOOGLE_DRIVE_SCOPES = ["openid", "email", DRIVE_FILE_SCOPE] as const;
 
 const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
@@ -36,14 +46,20 @@ export interface GoogleOAuthOptions {
   redirectUri: string;
   fetch: FetchLike;
   now?: () => number;
+  /** Default "picked". */
+  access?: DriveAccess;
 }
 
 export class GoogleOAuth implements OAuthProvider {
-  readonly requiredScopes = [DRIVE_FILE_SCOPE] as const;
+  readonly requiredScopes: readonly string[];
+  private readonly scopes: readonly string[];
   private readonly now: () => number;
 
   constructor(private readonly options: GoogleOAuthOptions) {
     this.now = options.now ?? Date.now;
+    const scope = driveScope(options.access ?? "picked");
+    this.requiredScopes = [scope];
+    this.scopes = ["openid", "email", scope];
   }
 
   authorizationUrl(request: AuthorizationRequest): string {
@@ -51,7 +67,7 @@ export class GoogleOAuth implements OAuthProvider {
       client_id: this.options.clientId,
       redirect_uri: this.options.redirectUri,
       response_type: "code",
-      scope: GOOGLE_DRIVE_SCOPES.join(" "),
+      scope: this.scopes.join(" "),
       // offline + consent: Google issues a refresh token only on a consent screen, so ask for it every time.
       access_type: "offline",
       prompt: "consent",

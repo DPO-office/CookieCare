@@ -94,7 +94,7 @@ function runtime() {
   const store = new MemoryConnectorStore();
   const mcpStore = new MemoryMcpServerStore();
   const { gateway, mcpAdmin } = createConnectorsRuntime({
-    config: { secretBox: testBox(), appOrigin: "http://localhost:3000", google: null, mcpAllowPrivate: true, problems: [] },
+    config: { secretBox: testBox(), appOrigin: "http://localhost:3000", google: null, googleAgent: null, mcpAllowPrivate: true, problems: [] },
     store, mcpStore, logger: silentLogger,
   });
   return { store, mcpStore, gateway, admin: mcpAdmin! };
@@ -213,7 +213,7 @@ test("an OAuth app answering 401 to every token asks the user to reconnect", asy
 test("admin input is validated: https only (unless local development), no credentials, unique names", async () => {
   const store = new MemoryConnectorStore();
   const { mcpAdmin } = createConnectorsRuntime({
-    config: { secretBox: testBox(), appOrigin: "https://app.example.com", google: null, mcpAllowPrivate: false, problems: [] },
+    config: { secretBox: testBox(), appOrigin: "https://app.example.com", google: null, googleAgent: null, mcpAllowPrivate: false, problems: [] },
     store, mcpStore: new MemoryMcpServerStore(), logger: silentLogger,
   });
   const admin = mcpAdmin!;

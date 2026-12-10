@@ -21,6 +21,8 @@ export type ConnectorErrorCode =
   | "upstream_error"
   | "timeout"
   | "policy_denied"
+  /** The file changed after it was read; the write was refused so nobody's change is overwritten. */
+  | "conflict"
   | "invalid_request";
 
 const HTTP_STATUS: Record<ConnectorErrorCode, number> = {
@@ -41,6 +43,7 @@ const HTTP_STATUS: Record<ConnectorErrorCode, number> = {
   upstream_error: 502,
   timeout: 504,
   policy_denied: 403,
+  conflict: 409,
   invalid_request: 400,
 };
 

@@ -135,6 +135,8 @@ export class ScannerService {
       console.log("[ScannerService] process.cwd():", process.cwd());
 
       const candidates = [
+        // production image: the build copies the file to backend/dist/config/
+        path.resolve(__dir, "config/open-cookie-database.json"),
         // dev bundle: backend/server.js → __dir is backend/ itself
         path.resolve(__dir, "src/config/open-cookie-database.json"),
         // production build: backend/dist/server.js → go up one level to backend/
