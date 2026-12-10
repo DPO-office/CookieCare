@@ -29,8 +29,14 @@ function createStubPool(): pg.Pool {
 const rawConnectionString = (config.databaseUrl || "").trim();
 const isNeon = rawConnectionString.includes("neon.tech");
 const isPooler = rawConnectionString.includes("-pooler.");
+// Cloud SQL server certificates chain to Google's Cloud SQL CA, which Node does not trust by default.
+// DB_SSL_CA holds that CA (PEM: `gcloud sql instances describe <instance> --format="value(serverCaCert.cert)"`).
+// The chain is verified; the host name is not, since the app connects by private IP and the certificate
+// does not name that IP (libpq's verify-ca).
+const sslCa = process.env.DB_SSL_CA?.replace(/\\n/g, "\n").trim();
 const wantsSsl =
   isNeon ||
+  !!sslCa ||
   /[?&]sslmode=(require|verify-full|verify-ca|prefer)/i.test(rawConnectionString) ||
   /[?&]sslrejectunauthorized=/i.test(rawConnectionString);
 
@@ -58,7 +64,9 @@ export const pool = config.skipDb
   ? createStubPool()
   : new Pool({
       connectionString,
-      ssl: wantsSsl ? { rejectUnauthorized: config.nodeEnv === "production" } : undefined,
+      ssl: sslCa
+        ? { ca: sslCa, rejectUnauthorized: true, checkServerIdentity: () => undefined }
+        : wantsSsl ? { rejectUnauthorized: config.nodeEnv === "production" } : undefined,
       max: poolMax,
       idleTimeoutMillis:
         Number(process.env.DB_IDLE_TIMEOUT_MS) ||
