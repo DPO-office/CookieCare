@@ -6,7 +6,8 @@
  */
 
 import { apiUrl } from "../../../config";
-import type { AnalysisCoverage, AnalysisTraceStep, EvidenceCitation, RedlineDelivery, ReviewContext, ReviewSettings } from "../types";
+import type { AnalysisCoverage, AnalysisTraceStep, DriveWriteBackStatus, DriveWriteBackView, EvidenceCitation, PendingExternalAction, RedlineDelivery,
+  ReviewContext, ReviewSettings } from "../types";
 
 /**
  * Create a new folder in the document vault.
@@ -76,6 +77,7 @@ export interface AnalysisSessionSnapshot extends Partial<ReviewContext> {
       auditTrail?: { entries: unknown[] } & Record<string, unknown>;
       coverage?: AnalysisCoverage;
       citations?: EvidenceCitation[];
+      pendingActions?: PendingExternalAction[];
     }>;
   };
 }
@@ -170,6 +172,66 @@ export async function saveRedlineToDrive(
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Could not save to Google Drive (${res.status})`);
   return data.file;
+}
+
+const writeBackUrl = (sessionId: string, path: string) => apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/${path}`);
+
+async function writeBackCall<T>(authToken: string, url: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(url, { ...init, headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), Authorization: `Bearer ${authToken}` } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Google Drive request failed (${res.status})`);
+  return data as T;
+}
+
+/** Whether the original Drive file of an analysed document can take its suggested changes, and the last attempt. */
+export function fetchDriveWriteBack(authToken: string, sessionId: string, docId: string): Promise<DriveWriteBackStatus> {
+  return writeBackCall(authToken, writeBackUrl(sessionId, `redlines/${encodeURIComponent(docId)}/drive`));
+}
+
+/** The user's approval: LORA writes the suggested changes into the original file (or comments only). */
+export function applyDriveWriteBack(authToken: string, sessionId: string, docId: string, mode: "edit" | "comment"): Promise<DriveWriteBackView> {
+  return writeBackCall(authToken, writeBackUrl(sessionId, `redlines/${encodeURIComponent(docId)}/drive`),
+    { method: "POST", body: JSON.stringify({ mode }) });
+}
+
+export function undoDriveWriteBack(authToken: string, sessionId: string, writeBackId: string): Promise<DriveWriteBackView> {
+  return writeBackCall(authToken, writeBackUrl(sessionId, `write-backs/${encodeURIComponent(writeBackId)}/undo`), { method: "POST" });
+}
+
+/** Approves and executes a queued external write/create/edit/delete action. */
+export async function approveExternalAction(
+  authToken: string,
+  sessionId: string,
+  actionId: string,
+): Promise<PendingExternalAction> {
+  const res = await fetch(
+    apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/actions/${encodeURIComponent(actionId)}/approve`),
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${authToken}` },
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Approval failed (${res.status})`);
+  return data.action;
+}
+
+/** Cancels a queued external write/create/edit/delete action without executing it. */
+export async function rejectExternalAction(
+  authToken: string,
+  sessionId: string,
+  actionId: string,
+): Promise<PendingExternalAction> {
+  const res = await fetch(
+    apiUrl(`/api/analysis/session/${encodeURIComponent(sessionId)}/actions/${encodeURIComponent(actionId)}/reject`),
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${authToken}` },
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Could not cancel action (${res.status})`);
+  return data.action;
 }
 
 /** One document of the user's, in the shape the document screens use (for opening a working copy in the editor). */

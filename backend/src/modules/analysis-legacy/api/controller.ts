@@ -7,6 +7,17 @@ import { analysisSectionLookup, analysisSessionSnapshot, analysisSourcePassage }
 import { analysisServices } from "../../../mastra/analysis/app/services.js";
 import { applyRedlines, renderDocx, renderHtml, renderMarkdown } from "../../../mastra/analysis/utils/redline.js";
 import { connectors, isConnectorError } from "../../../platform/connectors/index.js";
+import { analysisWriteBack } from "../../../services/connectors/analysis-write-back.js";
+import { DocxEditError } from "../../../services/documents/write-back/docx-tracked.js";
+import { WriteBackBusyError } from "../../../services/documents/write-back/store.js";
+import { WriteBackError } from "../../../services/documents/write-back/write-back.js";
+import {
+  finishLockedAction,
+  getResolvedAction,
+  releaseActionLock,
+  tryLockAction,
+  type PendingExternalAction,
+} from "../../../mastra/analysis/tools/pending-actions.js";
 
 export const analyzePacController = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -381,9 +392,212 @@ export const saveRedlineToDriveController = async (req: Request, res: Response):
     });
   } catch (err: any) {
     if (isConnectorError(err)) {
-      res.status(err.httpStatus).json({ error: err.userMessage, code: err.code });
+      res.status(err.httpStatus).json({ error: err.message, code: err.code });
       return;
     }
     res.status(500).json({ error: err?.message || "Could not save to Google Drive." });
+  }
+};
+
+async function findSessionPendingAction(
+  sessionId: string,
+  userId: string,
+  actionId: string,
+): Promise<PendingExternalAction | null> {
+  const { store } = await analysisServices();
+  if (await store.sessionOwner(sessionId) !== userId) return null;
+  const messages = await store.listMessages(sessionId, 200);
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const found = messages[i]?.meta?.pendingActions?.find(a => a.id === actionId);
+    if (found) return getResolvedAction(found.id) ?? found;
+  }
+  return null;
+}
+
+/**
+ * POST /api/analysis/session/:sessionId/actions/:actionId/approve
+ * Executes a single queued external write/create/edit/delete action after explicit user approval.
+ */
+export const approveExternalActionController = async (req: Request, res: Response): Promise<void> => {
+  const sessionId = String(req.params.sessionId || "");
+  const actionId = String(req.params.actionId || "");
+  try {
+    const action = await findSessionPendingAction(sessionId, req.user!.id, actionId);
+    if (!action) { res.status(404).json({ error: "Pending action not found." }); return; }
+    if (action.status !== "pending") {
+      res.status(409).json({ error: `This action was already ${action.status}.`, action });
+      return;
+    }
+    if (!tryLockAction(actionId)) {
+      res.status(409).json({ error: "This action is already being processed." });
+      return;
+    }
+
+    try {
+      const gateway = await connectors();
+      if (!gateway.enabled) {
+        releaseActionLock(actionId);
+        res.status(503).json({ error: "Connections are not enabled on this server." });
+        return;
+      }
+      const actor = gateway.forActor({ userId: req.user!.id, module: "analysis", correlationId: sessionId });
+      let resultText = "";
+      let webUrl: string | null = null;
+
+      if (action.kind === "mcp") {
+        if (!action.connectionId) {
+          throw new Error("Missing connection id for this app action.");
+        }
+        const tools = await actor.tools(action.connectionId);
+        const result = await tools.call(action.toolName, action.args);
+        if (result.isError) {
+          const failed: PendingExternalAction = {
+            ...action,
+            status: "failed",
+            resolvedAt: new Date().toISOString(),
+            error: result.text || `${action.appName} reported an error.`,
+          };
+          finishLockedAction(failed);
+          res.status(502).json({ error: failed.error, action: failed });
+          return;
+        }
+        resultText = result.text || "Completed successfully.";
+      } else if (action.kind === "google-drive" && action.toolName === "save_to_google_docs") {
+        const connections = await actor.list();
+        const driveConn = connections
+          .filter(c => c.connectorId === "google-drive" && c.status === "active")
+          .sort((a, b) => (b.lastUsedAt ?? b.createdAt).getTime() - (a.lastUsedAt ?? a.createdAt).getTime())[0];
+        if (!driveConn) {
+          releaseActionLock(actionId);
+          res.status(409).json({ error: "Connect Google Drive in Settings first.", code: "not_connected" });
+          return;
+        }
+        const title = String(action.args.title ?? "Untitled Document").trim() || "Untitled Document";
+        const content = String(action.args.content ?? "");
+        const convertToGoogleDoc = action.args.convertToGoogleDoc !== false;
+        const sink = await actor.documentSink(driveConn.id);
+        const uploaded = await sink.upload({
+          name: convertToGoogleDoc ? title : `${title}.txt`,
+          mimeType: "text/plain; charset=utf-8",
+          bytes: Buffer.from(content, "utf8"),
+          convertToNative: convertToGoogleDoc,
+        });
+        resultText = `Saved "${uploaded.name}" to Google Drive.`;
+        webUrl = uploaded.webUrl;
+      } else {
+        throw new Error(`Unsupported external action: ${action.kind}/${action.toolName}`);
+      }
+
+      const completed: PendingExternalAction = {
+        ...action,
+        status: "executed",
+        resolvedAt: new Date().toISOString(),
+        resultText: resultText.slice(0, 2000),
+        ...(webUrl ? { webUrl } : {}),
+      };
+      finishLockedAction(completed);
+      res.json({ success: true, action: completed });
+    } catch (execErr: any) {
+      const msg = isConnectorError(execErr) ? execErr.message : (execErr?.message || "External action failed.");
+      const failed: PendingExternalAction = {
+        ...action,
+        status: "failed",
+        resolvedAt: new Date().toISOString(),
+        error: msg,
+      };
+      finishLockedAction(failed);
+      res.status(isConnectorError(execErr) ? execErr.httpStatus : 500).json({ error: msg, action: failed });
+    }
+  } catch (err: any) {
+    releaseActionLock(actionId);
+    res.status(500).json({ error: err?.message || "Could not approve action." });
+  }
+};
+
+/**
+ * POST /api/analysis/session/:sessionId/actions/:actionId/reject
+ * Cancels a queued external write/create/edit/delete action without executing it.
+ */
+export const rejectExternalActionController = async (req: Request, res: Response): Promise<void> => {
+  const sessionId = String(req.params.sessionId || "");
+  const actionId = String(req.params.actionId || "");
+  try {
+    const action = await findSessionPendingAction(sessionId, req.user!.id, actionId);
+    if (!action) { res.status(404).json({ error: "Pending action not found." }); return; }
+    if (action.status !== "pending") {
+      res.status(409).json({ error: `This action was already ${action.status}.`, action });
+      return;
+    }
+    if (!tryLockAction(actionId)) {
+      res.status(409).json({ error: "This action is already being processed." });
+      return;
+    }
+    const rejected: PendingExternalAction = {
+      ...action,
+      status: "rejected",
+      resolvedAt: new Date().toISOString(),
+    };
+    finishLockedAction(rejected);
+    res.json({ success: true, action: rejected });
+  } catch (err: any) {
+    releaseActionLock(actionId);
+    res.status(500).json({ error: err?.message || "Could not cancel action." });
+  }
+};
+
+/** Maps write-back failures to user-safe HTTP answers. */
+function sendWriteBackError(res: Response, err: any): void {
+  if (isConnectorError(err)) { res.status(err.httpStatus).json({ error: err.message, code: err.code }); return; }
+  if (err instanceof WriteBackError) { res.status(err.status).json({ error: err.message, code: err.code }); return; }
+  if (err instanceof WriteBackBusyError) { res.status(409).json({ error: err.message, code: "busy" }); return; }
+  if (err instanceof DocxEditError) { res.status(422).json({ error: err.message, code: "docx_unreadable" }); return; }
+  if (err?.status === 404) { res.status(404).json({ error: "Not found" }); return; }
+  res.status(500).json({ error: "Could not change the file in Google Drive." });
+}
+
+const writeBackActor = (req: Request) => ({ userId: req.user!.id, role: req.user!.role ?? "USER" });
+
+/**
+ * GET /api/analysis/session/:sessionId/redlines/:docId/drive
+ * Whether this document's suggested changes can be written into the original Drive file, and the last attempt.
+ */
+export const driveWriteBackStatusController = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) { res.status(404).json({ error: "Not found" }); return; }
+    res.json(await analysisWriteBack.status(writeBackActor(req), sessionId, String(req.params.docId || "")));
+  } catch (err: any) {
+    sendWriteBackError(res, err);
+  }
+};
+
+/**
+ * POST /api/analysis/session/:sessionId/redlines/:docId/drive  { mode: "edit" | "comment" }
+ * The user's explicit approval to write the suggested changes into the original file: Word → LORA tracked changes;
+ * Google Docs → edits and comments by LORA's account; "comment" → comments only.
+ */
+export const applyDriveWriteBackController = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    const mode = req.body?.mode === "comment" ? "comment" : req.body?.mode === "edit" ? "edit" : null;
+    if (!mode) { res.status(400).json({ error: "mode must be edit or comment" }); return; }
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) { res.status(404).json({ error: "Not found" }); return; }
+    res.json(await analysisWriteBack.apply(writeBackActor(req), sessionId, String(req.params.docId || ""), mode));
+  } catch (err: any) {
+    sendWriteBackError(res, err);
+  }
+};
+
+/** POST /api/analysis/session/:sessionId/write-backs/:id/undo */
+export const undoDriveWriteBackController = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    const { store } = await analysisServices();
+    if (await store.sessionOwner(sessionId) !== req.user!.id) { res.status(404).json({ error: "Not found" }); return; }
+    res.json(await analysisWriteBack.undo(writeBackActor(req), sessionId, String(req.params.id || "")));
+  } catch (err: any) {
+    sendWriteBackError(res, err);
   }
 };

@@ -262,6 +262,8 @@ export function useAnalysis(authToken: string) {
         ? { redlines: outcome.result.redlines, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}) } : {}),
       ...(outcome.kind === "success" && outcome.result?.auditTrail ? { auditTrail: outcome.result.auditTrail } : {}),
       ...(outcome.kind === "success" && outcome.result?.drivePick?.query ? { drivePick: outcome.result.drivePick } : {}),
+      ...(outcome.kind === "success" && outcome.result?.pendingActions?.length
+        ? { pendingActions: outcome.result.pendingActions, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}) } : {}),
       ...(outcome.result?.coverage ? { coverage: outcome.result.coverage } : {}),
       ...(outcome.result?.citations?.length ? { citations: outcome.result.citations, sessionId: outcome.result.sessionId } : {}),
     };

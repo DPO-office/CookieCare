@@ -43,10 +43,52 @@ export interface RedlineDelivery {
   workingCopy: { fileId: string; title: string } | null;
 }
 
+/** The last time LORA wrote a document's suggested changes into the original file in Google Drive. */
+export interface DriveWriteBackView {
+  id: string;
+  status: "applying" | "applied" | "failed" | "undoing" | "undone";
+  mode: "edit" | "comment";
+  fileName: string;
+  fileKind: "docx" | "google_doc";
+  appliedCount: number;
+  skipped: Array<{ clauseRef: string; reason: string }>;
+  error: string | null;
+  webUrl: string | null;
+  undoable: boolean;
+  updatedAt: string;
+}
+
+/** Whether a document's suggested changes can be written into its original Drive file. */
+export interface DriveWriteBackStatus {
+  available: boolean;
+  fileKind: "docx" | "google_doc" | null;
+  reason: "not_from_drive" | "unsupported_file" | "not_connected" | "agent_unavailable" | null;
+  latest: DriveWriteBackView | null;
+}
+
 export interface MessageAttachment {
   kind: "document" | "folder" | "skill";
   label: string;
   isPlaybook?: boolean;
+}
+
+export interface PendingExternalAction {
+  id: string;
+  sessionId: string;
+  kind: "mcp" | "google-drive";
+  connectionId: string | null;
+  appName: string;
+  toolName: string;
+  operation: "create" | "edit" | "delete" | "write";
+  destructive: boolean;
+  summary: string;
+  args: Record<string, unknown>;
+  status: "pending" | "executed" | "rejected" | "failed";
+  createdAt: string;
+  resolvedAt?: string;
+  resultText?: string;
+  webUrl?: string | null;
+  error?: string;
 }
 
 export interface Message {
@@ -68,6 +110,8 @@ export interface Message {
   citations?: EvidenceCitation[];
   /** The agent could not find a named file in Google Drive: show a "Pick from Google Drive" card with this search. */
   drivePick?: { query: string };
+  /** External write/create/edit/delete proposals awaiting explicit user approval. */
+  pendingActions?: PendingExternalAction[];
 }
 
 export interface AnalysisCoverage {

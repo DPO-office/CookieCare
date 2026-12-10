@@ -1,4 +1,5 @@
 import { RedlineActions } from "./RedlineActions";
+import { ExternalActionCards } from "./ExternalActionCards";
 import { GoogleDriveIcon } from "../../connectors/ConnectorIcons";
 import React, { useRef, useEffect, useState, useMemo, memo, useSyncExternalStore } from "react";
 import {
@@ -606,6 +607,9 @@ const ReportMessageList = memo(function ReportMessageList({
                 ) : null}
                 {!isStreamingMsg && message.drivePick && onPickFromDrive ? (
                   <DrivePickCard query={message.drivePick.query} busy={driveBusy} onPick={onPickFromDrive} />
+                ) : null}
+                {!isStreamingMsg && !!message.pendingActions?.length ? (
+                  <ExternalActionCards actions={message.pendingActions} sessionId={message.sessionId} />
                 ) : null}
                 {isFirstAi && primaryReport && (
                   <div className="no-print mt-3 -ml-2.5 flex items-center gap-0.5">

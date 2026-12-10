@@ -3,6 +3,7 @@ import { z } from "zod";
 import { makeTraceStep } from "../schemas/trace.js";
 import { buildDocument } from "../utils/build-document.js";
 import type { LeadContext } from "./lead-tools.js";
+import { queuePendingAction } from "./pending-actions.js";
 
 /**
  * The user's connected file store (Google Drive today), as the analysis agent may use it. Implemented outside the
@@ -119,7 +120,39 @@ export function createDriveTools(ctx: LeadContext & { drive: DriveTurn }) {
     },
   });
 
-  return { find_drive_files: findDriveFiles, add_drive_file: addDriveFile };
+  const saveToGoogleDocs = createTool({
+    id: "save_to_google_docs",
+    description:
+      "Propose creating a new Google Doc (or Word/Markdown file) in the user's connected Google Drive from drafted text or a report. " +
+      "Requires explicit user approval: this queues an approval card and does NOT write to Google Drive until the user approves.",
+    inputSchema: z.object({
+      title: z.string().min(1).max(160).describe("Title for the new Google Doc"),
+      content: z.string().min(1).max(120_000).describe("Full text or Markdown content to save"),
+      convertToGoogleDoc: z.boolean().default(true).describe("Convert into an editable Google Doc (default true)"),
+    }),
+    execute: async ({ title, content, convertToGoogleDoc }) => {
+      const queued = queuePendingAction(ctx, {
+        kind: "google-drive",
+        connectionId: null,
+        appName: "Google Docs",
+        toolName: "save_to_google_docs",
+        operation: "create",
+        destructive: false,
+        summary: `Create ${convertToGoogleDoc ? "Google Doc" : "file"}: "${title.trim()}"`,
+        args: { title: title.trim(), content, convertToGoogleDoc },
+      });
+      if (!queued.ok) return { error: queued.error };
+      return {
+        status: "awaiting_user_approval",
+        actionId: queued.action.id,
+        summary: queued.action.summary,
+        note: "Nothing has been written to Google Drive yet. An approval card is shown to the user. " +
+          "Do NOT call save_to_google_docs again; tell the user the document is ready to save once they click Approve.",
+      };
+    },
+  });
+
+  return { find_drive_files: findDriveFiles, add_drive_file: addDriveFile, save_to_google_docs: saveToGoogleDocs };
 }
 
 /** What the lead agent is told about Drive this message. */

@@ -82,3 +82,19 @@ export async function findImportedCopy(userId: string, userRole: string, source:
     return rows[0] ? { fileId: String(rows[0].id), title: String(rows[0].title) } : null;
   });
 }
+
+/** Where a stored document was imported from, or null for a direct upload. Only the owner's rows are visible (RLS). */
+export async function findDocumentSource(userId: string, userRole: string, fileId: string):
+  Promise<{ connector: string; connectionId: string; ref: string; revision: string | null; exportedFrom: string | null; title: string;
+    mimeType: string | null } | null> {
+  return withTransaction(userId, userRole, async client => {
+    const { rows } = await client.query(
+      `SELECT title, mime_type, source_connector, source_connection_id, source_ref, source_revision, source_exported_from
+       FROM files WHERE id = $1 AND creator_id = $2 LIMIT 1`, [fileId, userId]);
+    const row = rows[0];
+    if (!row?.source_connector || !row.source_connection_id || !row.source_ref) return null;
+    return { connector: String(row.source_connector), connectionId: String(row.source_connection_id), ref: String(row.source_ref),
+      revision: row.source_revision ?? null, exportedFrom: row.source_exported_from ?? null, title: String(row.title ?? ""),
+      mimeType: row.mime_type ?? null };
+  });
+}

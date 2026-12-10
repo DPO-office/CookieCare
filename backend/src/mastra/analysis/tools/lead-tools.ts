@@ -33,6 +33,8 @@ export interface LeadContext extends SessionContext {
   drive?: import("./drive-tools.js").DriveTurn;
   /** The user's connected apps (MCP) for this message (tools/app-tools.ts). */
   apps?: import("./app-tools.js").AppsTurn;
+  /** External write/create/edit/delete proposals held for explicit user approval (tools/pending-actions.ts). */
+  pendingActions?: import("./pending-actions.js").PendingExternalAction[];
 }
 
 /**

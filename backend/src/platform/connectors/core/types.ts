@@ -120,6 +120,65 @@ export interface DocumentSink {
   upload(input: UploadFileInput): Promise<RemoteFileMeta>;
 }
 
+/** A file's current state, as an edit must check it right before writing. */
+export interface EditableFileState {
+  meta: RemoteFileMeta;
+  /** The id of the current content revision (binary files), or null for provider-native documents. */
+  headRevisionId: string | null;
+  /** The user may change the file's content. */
+  canEdit: boolean;
+  /** The user may share the file (needed to let the platform's own editor identity in). */
+  canShare: boolean;
+}
+
+/**
+ * Changes existing files in a connected account with the user's own access. Every write names the revision it was
+ * computed from and is refused when the file moved on, so a write never silently overwrites someone else's change.
+ */
+export interface DocumentEditor {
+  current(ref: string, options?: { signal?: AbortSignal }): Promise<EditableFileState>;
+  /** Downloads the current content (binary files only), as read for an edit. */
+  download(ref: string, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<Buffer>;
+  /** Replaces the content with `bytes` as a new revision, refused unless the head revision is still `expectedHeadRevisionId`. */
+  replaceContent(ref: string, input: { bytes: Buffer; mimeType: string; expectedHeadRevisionId: string; signal?: AbortSignal }):
+    Promise<EditableFileState>;
+  /** Keeps a revision forever, so an earlier version can always be restored (binary files). */
+  keepRevision(ref: string, revisionId: string): Promise<void>;
+  readRevision(ref: string, revisionId: string, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<Buffer>;
+  /** Gives another account write access; `created` is false when it already had access (then never remove it). */
+  grantWriter(ref: string, email: string): Promise<{ permissionId: string; created: boolean }>;
+  removePermission(ref: string, permissionId: string): Promise<void>;
+}
+
+/** A provider-native document's visible text and where each character sits in the provider's own index space. */
+export interface NativeDocText {
+  /** Opaque revision id: a write must name it and is refused if the document changed since. */
+  revisionId: string;
+  /** Paragraph text joined by "\n" (each paragraph's own end-of-paragraph mark). */
+  text: string;
+  /** indexOf[i] = the provider index of text[i]. */
+  indexOf: number[];
+  title: string;
+}
+
+export type NativeTextEdit =
+  | { kind: "delete"; startIndex: number; endIndex: number }
+  | { kind: "insert"; index: number; text: string };
+
+/**
+ * Edits provider-native documents (Google Docs) as the platform's own named identity ("LORA"), so the provider's
+ * version history and comments show who made each change. It can only reach a document the user shared with it.
+ */
+export interface AgentDocumentEditor {
+  /** The identity's account email (what the user's access is shared with). */
+  readonly identityEmail: string;
+  read(ref: string, options?: { signal?: AbortSignal }): Promise<NativeDocText>;
+  /** Applies edits in the order given, atomically, only if the document is still at `requiredRevisionId`. */
+  apply(ref: string, edits: NativeTextEdit[], requiredRevisionId: string): Promise<{ revisionId: string }>;
+  comment(ref: string, text: string, quoted?: string): Promise<{ commentId: string }>;
+  deleteComment(ref: string, commentId: string): Promise<void>;
+}
+
 /** A tool a connected app offers (an MCP tool). Descriptions come from the app's provider: untrusted text. */
 export interface ToolInfo {
   name: string;

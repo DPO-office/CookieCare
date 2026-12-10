@@ -10,6 +10,7 @@ import type { ModelCall } from "../utils/assess.js";
 import { buildDocument } from "../utils/build-document.js";
 import { analysisIntake } from "../utils/intake.js";
 import { resolveSectionCitation } from "../utils/section-citations.js";
+import { applyResolvedOverlay } from "../tools/pending-actions.js";
 import type { LoadedSkill } from "../specialists/skill/run-skill.js";
 import type { DriveFiles, ReadUpload } from "../tools/drive-tools.js";
 import type { ConnectedApps } from "../tools/app-tools.js";
@@ -100,6 +101,8 @@ export interface AnalysisTurnResult {
   settings: SessionSettings;
   /** A file the user named was not found in Drive: the screen offers the Drive picker with this search. */
   drivePick?: { query: string };
+  /** External write/create/edit/delete actions awaiting explicit user approval. */
+  pendingActions?: TraceMeta["pendingActions"];
 }
 
 export interface AnalysisTurnHooks {
@@ -291,7 +294,8 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     ...(result.auditTrail ? { auditTrail: result.auditTrail } : {}),
     traceSteps: result.traceSteps, durationMs: result.durationMs, traceSummary: result.traceSummary, coverage: result.coverage,
     citations: result.citations, intake: result.intake, settings: await store.getSessionSettings(sessionId),
-    ...(result.drivePick ? { drivePick: result.drivePick } : {}) };
+    ...(result.drivePick ? { drivePick: result.drivePick } : {}),
+    ...(result.pendingActions?.length ? { pendingActions: result.pendingActions } : {}) };
 }
 
 function toFinding(e: LedgerEntry): AnalysisTurnResult["findings"][number] {
@@ -324,6 +328,7 @@ export async function analysisSessionSnapshot(store: AnalysisStore, userId: stri
           ...(m.meta.auditTrail ? { auditTrail: m.meta.auditTrail } : {}),
           ...(m.meta.coverage ? { coverage: m.meta.coverage } : {}),
           ...(m.meta.citations?.length ? { citations: m.meta.citations } : {}),
+          ...(m.meta.pendingActions?.length ? { pendingActions: applyResolvedOverlay(m.meta.pendingActions) } : {}),
         } : {}),
       })),
     },

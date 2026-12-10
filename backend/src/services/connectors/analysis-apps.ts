@@ -10,8 +10,17 @@ export function createConnectedApps(): ConnectedApps {
   return {
     async list(userId) {
       const apps = await (await actor(userId)).apps();
-      return apps.map(app => ({ connectionId: app.connectionId, name: app.name,
-        tools: app.tools.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })) }));
+      return apps.map(app => ({
+        connectionId: app.connectionId,
+        name: app.name,
+        tools: app.tools.map(tool => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          readOnly: tool.readOnly,
+          destructive: tool.destructive,
+        })),
+      }));
     },
     async call(userId, connectionId, tool, args, signal) {
       return (await (await actor(userId)).tools(connectionId)).call(tool, args, { signal });

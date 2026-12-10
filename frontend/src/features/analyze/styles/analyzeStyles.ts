@@ -8,15 +8,21 @@ export const ANALYZE_STYLES = `
   color: #1a1a1a;
 }
 
-.analyze-landing .pcl-composer {
+.analyze-landing .pcl-composer,
+.analyze-report-surface .pcl-composer {
   border-radius: 24px;
   border: none;
   background: #fff;
   box-shadow: 0 1px 2px rgba(16,24,40,0.04), 0 0 0 1px rgba(16,24,40,0.06);
   transition: box-shadow 180ms ease;
 }
-.analyze-landing .pcl-composer:focus-within {
-  box-shadow: 0 1px 2px rgba(16,24,40,0.04), 0 0 0 1px rgba(16,24,40,0.14);
+.analyze-landing .pcl-composer:focus-within,
+.analyze-report-surface .pcl-composer:focus-within {
+  box-shadow:
+    0 0 0 3px rgba(79, 91, 217, 0.14),
+    0 0 0 1px rgba(79, 91, 217, 0.32),
+    0 1px 2px rgba(16,24,40,0.04),
+    0 12px 32px rgba(15,23,42,0.08);
 }
 
 .analyze-landing .pcl-input {
