@@ -106,7 +106,8 @@ export async function getDocumentParserReadiness() {
   if (doclingServiceConfigured() || process.env.NODE_ENV === "production") {
     try {
       const { url, token } = doclingServiceSettings();
-      const response = await fetch(new URL("../healthz", url), {
+      // url is <service>/v1/convert, so this is <service>/v1/health (Cloud Run reserves /healthz).
+      const response = await fetch(new URL("health", url), {
         headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(3000),
       });
       const ready = response.ok;
