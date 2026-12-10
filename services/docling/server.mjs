@@ -27,7 +27,8 @@ export function createDoclingServer({ token, convert, chunkDocument, maxConcurre
   let active = 0;
   return http.createServer(async (req, res) => {
     if (!authenticated(req.headers.authorization, token)) return send(res, 401, { error: "unauthorized" });
-    if (req.method === "GET" && req.url === "/healthz") return send(res, 200, { status: "ok" });
+    // Cloud Run reserves /healthz and never forwards it to the container; /v1/health is the reachable one.
+    if (req.method === "GET" && (req.url === "/healthz" || req.url === "/v1/health")) return send(res, 200, { status: "ok" });
     const chunkRequest = req.url === "/v1/chunk";
     if (req.method !== "POST" || !["/v1/convert", "/v1/chunk"].includes(req.url)) return send(res, 404, { error: "not_found" });
     if (active >= maxConcurrent) return send(res, 503, { error: "busy" });
