@@ -26,6 +26,8 @@ export function createRedlineTools(ctx: LeadContext) {
       insertAfter: z.string().max(1_000).optional().describe("Pure insertion only: exact words in the clause the new text follows"),
       reason: z.string().min(1).max(600).describe("Why: the rule, position or gap this change addresses"),
       ledgerEntryIds: z.array(z.string()).max(10).optional().describe("Recorded results (from ledger_query) the change rests on"),
+      label: z.string().max(60).optional().describe("Optional status name the user's method gives this change, e.g. 'REDLINED_TO_FALLBACK'"),
+      internalNote: z.string().max(1_200).optional().describe("Optional internal rationale for the user's team; never put in the document"),
     }),
     execute: async input => {
       const doc = ctx.documents.find(d => d.id === input.docId);
@@ -37,7 +39,8 @@ export function createRedlineTools(ctx: LeadContext) {
       const checked = verifyProposal(doc, input, existing, known);
       if ("error" in checked) return { error: checked.error };
       const redline: Redline = { id: `R${existing.length + 1}-${randomUUID().slice(0, 6)}`, sessionId: ctx.sessionId, docId: doc.id, ...checked.change,
-        reason: input.reason.trim(), ledgerEntryIds: input.ledgerEntryIds ?? [], proposedBy: proposedBy(), createdAt: new Date().toISOString(), status: "proposed" };
+        reason: input.reason.trim(), ledgerEntryIds: input.ledgerEntryIds ?? [], proposedBy: proposedBy(), createdAt: new Date().toISOString(), status: "proposed",
+        ...(input.label?.trim() ? { label: input.label.trim() } : {}), ...(input.internalNote?.trim() ? { internalNote: input.internalNote.trim() } : {}) };
       await ctx.store.saveRedline(redline);
       (ctx.redlinesTouched ??= new Set()).add(doc.id);
       const inserted = redline.kind === "insert" ? ` ${redline.insertText}` : redline.insertText;
@@ -55,7 +58,8 @@ export function createRedlineTools(ctx: LeadContext) {
     execute: async ({ docId }) => {
       const all = (await ctx.store.listRedlines(ctx.sessionId, docId)).filter(r => r.status === "proposed");
       return { changes: all.map(r => ({ redlineId: r.id, docId: r.docId, clause: r.clauseRef, kind: r.kind, deleted: r.deleteText.slice(0, 300),
-        inserted: r.insertText.slice(0, 300), reason: r.reason })) };
+        inserted: r.insertText.slice(0, 300), reason: r.reason, ...(r.label ? { label: r.label } : {}),
+        ...(r.internalNote ? { internalNote: r.internalNote.slice(0, 300) } : {}) })) };
     },
   });
 

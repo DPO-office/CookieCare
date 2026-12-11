@@ -13,6 +13,7 @@ import { resolveSectionCitation } from "../utils/section-citations.js";
 import { applyResolvedOverlay } from "../tools/pending-actions.js";
 import type { LoadedSkill } from "../specialists/skill/run-skill.js";
 import type { DriveFiles, ReadUpload } from "../tools/drive-tools.js";
+import { isWordFile, readTrackedChanges } from "../utils/tracked-changes.js";
 import type { ConnectedApps } from "../tools/app-tools.js";
 
 /**
@@ -43,6 +44,8 @@ export interface StoredFile {
   buffer: Buffer | null;
   /** Text saved instead of a file (drafts, pasted text). */
   text: string | null;
+  /** Where the original can be opened (a Google Drive link for an imported file), when known. */
+  sourceUrl?: string | null;
 }
 
 export interface AnalysisTurnServices {
@@ -181,8 +184,11 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
     const file = await services.loadFile(owner, fileId);
     if (!file) return null;
     const extracted = file.buffer && file.mimeType ? await services.extract(file.buffer, file.mimeType) : { text: file.text ?? "" };
+    // Word files: the other side's tracked changes and comments, read separately (never fails: no list on any problem).
+    const trackedChanges = isWordFile(file.mimeType, file.title) ? await readTrackedChanges(file.buffer) : [];
     return { name: file.title || fileId, mimeType: file.mimeType, text: extracted.text,
-      ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}) };
+      ...(extracted.pageBreaks ? { pageBreaks: extracted.pageBreaks } : {}), ...(extracted.links ? { links: extracted.links } : {}),
+      ...(trackedChanges.length ? { trackedChanges } : {}), ...(file.sourceUrl ? { sourceUrl: file.sourceUrl } : {}) };
   };
   const progress = hooks.progress ?? (() => {});
   const abortSignal = hooks.abortSignal;
@@ -215,6 +221,8 @@ export async function runAnalysisTurn(services: AnalysisTurnServices, userId: st
       const doc = buildDocument({ id: fileId, sessionId, name: upload.name, order: ++order, text: upload.text,
         ...(upload.pageBreaks ? { pageBreaks: upload.pageBreaks } : {}), ...(upload.links ? { links: upload.links } : {}) });
       doc.sourceMimeType = upload.mimeType;
+      if (upload.trackedChanges?.length) doc.trackedChanges = upload.trackedChanges;
+      if (upload.sourceUrl) doc.sourceUrl = upload.sourceUrl;
       await store.saveDocument(doc);
       known.add(fileId);
       names.set(fileId, doc.name);

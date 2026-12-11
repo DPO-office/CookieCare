@@ -148,7 +148,8 @@ function renderFactsPacket(input: PacketInput, condensePassing: boolean): FactsP
     ...input.documents.flatMap(d => d.warnings.map(w => `${d.name}: ${w}`)),
     ...input.links.filter(l => l.status === "failed").map(l => `A linked page could not be read (${l.url})${l.reason ? `: ${l.reason}` : ""}`),
   ];
-  const docLines = input.documents.filter(d => !d.derivedFrom).map(d => `- ${d.name}${d.profile ? ` (${d.profile.documentType})` : ""}`);
+  const docLines = input.documents.filter(d => !d.derivedFrom).map(d => `- ${d.name}${d.profile ? ` (${d.profile.documentType})` : ""}` +
+    (d.sourceUrl ? ` — link (use for clickable references to it and its sections): ${d.sourceUrl}` : ""));
   if (input.documents.some(d => d.derivedFrom)) docLines.push("- (what-if copies of a document also exist in this conversation)");
   const earlier = input.history.slice(-4).map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.text.slice(0, 600)}`);
 

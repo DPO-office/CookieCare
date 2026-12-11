@@ -70,7 +70,24 @@ async function loadFile(userId: string, fileId: string): Promise<StoredFile | nu
   if (!row) return null;
   const text = row.content ? (row.is_encrypted ? decryptData(row.content) : String(row.content)) : null;
   return { title: row.title ?? fileId, mimeType: row.mime_type ?? null,
-    buffer: row.original_file ? Buffer.from(String(row.original_file), "base64") : null, text };
+    buffer: row.original_file ? Buffer.from(String(row.original_file), "base64") : null, text,
+    sourceUrl: await loadSourceUrl(userId, fileId) };
+}
+
+/**
+ * The link where the user can open a file imported from a connector (Google Drive), for clickable citations. Read on its
+ * own and never fatal: a database without the connector columns (or any other problem) just means no link.
+ */
+async function loadSourceUrl(userId: string, fileId: string): Promise<string | null> {
+  try {
+    const url = await withTransaction(userId, "USER", async client => {
+      const { rows } = await client.query("SELECT source_url FROM files WHERE id = $1 LIMIT 1", [fileId]);
+      return rows[0]?.source_url ?? null;
+    });
+    return typeof url === "string" && /^https:\/\/[^\s]+$/i.test(url.trim()) ? url.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -65,6 +65,8 @@ export function createDocumentTools(ctx: SessionContext, options: {
       reading: d.readingMode === "windowed" ? "long: read by passages" : "read in full",
       ...(d.derivedFrom ? { whatIfOf: `${d.derivedFrom.docId} (section ${d.derivedFrom.sectionRef} replaced)` } : {}),
       ...(d.fetched ? { fetchedFrom: d.fetched.url, fetchedAt: d.fetched.fetchedAt } : {}),
+      ...(d.sourceUrl ? { openAt: d.sourceUrl } : {}),
+      ...(d.trackedChanges?.length ? { trackedChanges: `${d.trackedChanges.length} tracked change(s)/comment(s) by the other side: list_tracked_changes` } : {}),
       links: (d.links ?? []).length, warnings: d.warnings })) }),
   });
 

@@ -44,9 +44,19 @@ const TOOL_MAP = `Tool map (what to use when the skill asks for):
 - a scratchpad, an audit file or any intermediate "artifact" → save_note / read_note
 - another skill this one uses → use_skill (only the skills listed under "Skills this skill uses")
 - a what-if version of a clause → create_hypothetical
+- any date, deadline, notice or opt-out date, duration, percentage, uptime/downtime, interest rate or sum (what a skill would
+  run a script for) → calculate; never work these out yourself
+- the changes the other side made in a Word file (their tracked insertions, deletions and comments), e.g. when the skill
+  limits the review to what the other side changed → list_tracked_changes (documents_list shows which files have them)
+- extracted items for the skill's tables, logs, matrices or JSON (obligations, terms, deadlines, cells, "None specified"
+  entries) and escalations, warnings or omissions that need no change → record_extraction, with the exact quote; they
+  reach the answer and the download as recorded
+- a clickable link to a document or its sections → the document's link from documents_list, when it has one
 - drafting changes to the document (a redline, markup, tracked changes, a revised clause) → propose_redline, one change at
-  a time, copying the words to delete exactly from the clause; list_redlines / withdraw_redline to review them. Never
-  rewrite the whole document: the marked-up document is built from these changes automatically
+  a time, copying the words to delete exactly from the clause; reason = the comment for the other side, label = the
+  skill's own status name for the change (if it has one), internalNote = the internal rationale (never put in the
+  document). list_redlines / withdraw_redline to review them. Never rewrite the whole document: the marked-up document is
+  built from these changes automatically
 - producing the marked-up document, exporting it, rendering it as HTML or Word, or saving it to Google Drive / Google Docs → done
   automatically from the proposed changes (a working copy with the changes to accept, Word/HTML downloads, and Save to Google Docs when Drive is connected); do not try to
   do it yourself and do not mark it not done
