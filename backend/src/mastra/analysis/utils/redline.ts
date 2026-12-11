@@ -44,6 +44,10 @@ export interface Redline {
   proposedBy: string;
   createdAt: string;
   status: "proposed" | "withdrawn";
+  /** Optional: the status name a picked skill gives the change (e.g. "REDLINED_TO_FALLBACK"). */
+  label?: string;
+  /** Optional: internal rationale for the user's team; never written into the document. */
+  internalNote?: string;
 }
 
 export interface RedlineProposal {
@@ -461,7 +465,8 @@ export async function renderDocx(title: string, segments: Segment[], author = "L
     const cid = ++nextCommentId;
     activeComment = { redlineId: key, id: cid };
     runs.push(new CommentRangeStart(cid));
-    const heading = [s.clauseRef ? `Clause ${s.clauseRef}` : null, s.redlineId ? `[${s.redlineId}]` : null].filter(Boolean).join(" ");
+    // The reader sees the clause, never the system's change id.
+    const heading = s.clauseRef ? `Clause ${s.clauseRef}` : "";
     comments.push({
       id: cid,
       author,

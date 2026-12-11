@@ -5,8 +5,8 @@ import { SKILL_PACKAGE_LIMITS } from "./types.js";
 
 export interface UploadedSkillFile { path: string; content: string | Buffer }
 
-const MAX_ZIP_UNCOMPRESSED_BYTES = 2 * 1024 * 1024;
-const MAX_ZIP_ENTRIES = 120;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 15 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 250;
 
 export interface ParsedSkillPackage {
   name: string;

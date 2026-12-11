@@ -19,7 +19,7 @@ import { doAssessorCall } from "../mastra/analysis/agents/model/index.js";
 const router = Router();
 router.use(authenticateToken);
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 40 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 100 } });
 const actor = (req: Request): SkillActor => ({ userId: req.user!.id, isAdmin: req.user!.role === "ADMIN" });
 /** The review screen shows files, but the original upload's raw bytes are never sent back for unsupported files. */
 const view = (v: SkillVersion) => ({ ...v, files: v.files.map(f => ({ ...f, content: f.role === "unsupported" ? "" : f.content })) });
@@ -37,7 +37,7 @@ router.get("/", handle(async (req, res) => {
   res.json({ skills: await (await skillService()).list(actor(req)) });
 }));
 
-router.post("/", upload.array("files", 40), handle(async (req, res) => {
+router.post("/", upload.array("files", 100), handle(async (req, res) => {
   const files = (req.files as Express.Multer.File[] | undefined) ?? [];
   if (!files.length) { res.status(400).json({ error: "No files uploaded" }); return; }
   // Browsers drop folder paths from file names; the client sends them alongside, in the same order.

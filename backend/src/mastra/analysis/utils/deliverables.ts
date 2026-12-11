@@ -4,6 +4,7 @@ import type { PresentationSkill } from "../skills/presentation/index.js";
 import type { OutcomeLabels } from "../skills/user/rulebook.js";
 import type { SkillVersion } from "../skills/user/types.js";
 import type { Redline } from "./redline.js";
+import type { ExtractedItem } from "../specialists/skill/run-skill.js";
 
 /**
  * Deliverables a skill asks for that code can build exactly from what was recorded: the audit trail (every result,
@@ -23,9 +24,12 @@ export interface AuditTrailEntry {
   status: LedgerEntry["status"];
   reasoning: string;
   quotes: { document: string; text: string }[];
-  changes: { id: string; clause: string; delete: string; insert: string; reason: string }[];
+  changes: AuditTrailChange[];
   secondCheck: "agree" | "disagree" | "skipped";
 }
+
+/** One proposed change as the audit trail lists it. label and internalNote only when the skill gave them. */
+export interface AuditTrailChange { id: string; clause: string; delete: string; insert: string; reason: string; label?: string; internalNote?: string }
 
 export interface AuditTrail {
   generatedAt: string;
@@ -33,7 +37,9 @@ export interface AuditTrail {
   summary: { totalFindings: number; totalChanges: number; escalations: number; bySeverity: Record<AuditTrailEntry["severity"], number> };
   entries: AuditTrailEntry[];
   /** Proposed changes not tied to a recorded ledger entry (e.g. drafting-only edits), kept so counts always reconcile. */
-  unlinkedChanges: { id: string; clause: string; delete: string; insert: string; reason: string }[];
+  unlinkedChanges: AuditTrailChange[];
+  /** Items the skill run extracted (obligations, terms, matrix cells, escalations), quotes checked by code. */
+  extractions?: ExtractedItem[];
 }
 
 const SEVERITY = (e: LedgerEntry): AuditTrailEntry["severity"] =>
@@ -43,8 +49,11 @@ const SEVERITY = (e: LedgerEntry): AuditTrailEntry["severity"] =>
   : e.verdict === "not_applicable" ? "info" : "low";
 const ORDER = ["critical", "high", "medium", "low", "info"] as const;
 
+const changeOf = (r: Redline): AuditTrailChange => ({ id: r.id, clause: r.clauseRef, delete: r.deleteText, insert: r.insertText, reason: r.reason,
+  ...(r.label ? { label: r.label } : {}), ...(r.internalNote ? { internalNote: r.internalNote } : {}) });
+
 export function buildAuditTrail(ledger: LedgerEntry[], redlines: Redline[], documents: AnalysisDocument[],
-  options: { skill?: { name: string; version: number }; outcomes?: OutcomeLabels | null } = {}): AuditTrail {
+  options: { skill?: { name: string; version: number }; outcomes?: OutcomeLabels | null; extractions?: ExtractedItem[] } = {}): AuditTrail {
   const name = (docId: string) => documents.find(d => d.id === docId)?.name ?? docId;
   const live = ledger.filter(e => e.status !== "superseded");
   const proposed = redlines.filter(r => r.status === "proposed");
@@ -53,7 +62,7 @@ export function buildAuditTrail(ledger: LedgerEntry[], redlines: Redline[], docu
     const severity = SEVERITY(e);
     const changes = proposed.filter(r => r.ledgerEntryIds.includes(e.id)).map(r => {
       linkedIds.add(r.id);
-      return { id: r.id, clause: r.clauseRef, delete: r.deleteText, insert: r.insertText, reason: r.reason };
+      return changeOf(r);
     });
     return {
       severity,
@@ -70,7 +79,7 @@ export function buildAuditTrail(ledger: LedgerEntry[], redlines: Redline[], docu
   const ranked = entries.map((e, i) => ({ rank: i + 1, ...e }));
   const unlinkedChanges = proposed
     .filter(r => !linkedIds.has(r.id))
-    .map(r => ({ id: r.id, clause: r.clauseRef, delete: r.deleteText, insert: r.insertText, reason: r.reason }));
+    .map(changeOf);
   const bySeverity: Record<AuditTrailEntry["severity"], number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const e of ranked) bySeverity[e.severity]++;
   return {
@@ -84,14 +93,17 @@ export function buildAuditTrail(ledger: LedgerEntry[], redlines: Redline[], docu
     },
     entries: ranked,
     unlinkedChanges,
+    ...(options.extractions?.length ? { extractions: options.extractions } : {}),
   };
 }
 
 /** The sources actually used, as a short list for the end of the answer (no internal file names or ids). */
 export function sourcesSection(input: { checked: AnalysisDocument[]; rulebooks: AnalysisDocument[]; ledger: LedgerEntry[]; links: LinkedDocument[] }): string {
   const lines: string[] = [];
-  for (const d of input.checked) lines.push(`- ${d.name} (the document reviewed)`);
-  for (const d of input.rulebooks) lines.push(`- ${d.name}`);
+  // A document the user can open (e.g. its Google Drive link) is listed as a clickable link.
+  const named = (d: AnalysisDocument) => d.sourceUrl ? `[${d.name.replace(/[[\]]/g, "")}](${d.sourceUrl})` : d.name;
+  for (const d of input.checked) lines.push(`- ${named(d)} (the document reviewed)`);
+  for (const d of input.rulebooks) lines.push(`- ${named(d)}`);
   const laws = new Map<string, Set<string>>();
   for (const e of input.ledger.filter(x => x.status !== "superseded" && (x.ruleSource === "law" || x.ruleSource === "unverified_law")))
     laws.set(e.regimeId, (laws.get(e.regimeId) ?? new Set()).add(e.citationLabel));

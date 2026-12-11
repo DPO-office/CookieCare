@@ -80,10 +80,10 @@ export interface SkillSummary {
 /** Limits on one package and on a whole chain (a chain counts as one skill, so splitting a big skill gains nothing). */
 export const SKILL_PACKAGE_LIMITS = {
   /** Instructions + references, in characters, for one package AND for a whole chain. */
-  maxChars: 300_000,
-  maxSkillMdChars: 50_000,
-  maxReferenceChars: 100_000,
-  maxFiles: 40,
+  maxChars: 1_000_000,
+  maxSkillMdChars: 200_000,
+  maxReferenceChars: 500_000,
+  maxFiles: 100,
   maxChainDepth: 3,
   maxChainSkills: 5,
 } as const;

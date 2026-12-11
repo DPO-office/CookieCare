@@ -14,6 +14,9 @@ import type { LeadContext } from "../../tools/lead-tools.js";
 import { createLeadTools } from "../../tools/lead-tools.js";
 import { createSessionTools } from "../../tools/session-tools.js";
 import { createRedlineTools } from "../../tools/redline-tools.js";
+import { createCalcTools, createTrackedChangeTools } from "../../tools/calc-tools.js";
+import { checkQuote } from "../../utils/quote.js";
+import { sectionLabel } from "../../utils/render.js";
 import { createStepGuard } from "../../utils/step-guard.js";
 import type { ModelCall } from "../../utils/assess.js";
 import { summarizeSkillCheckpoint } from "../../utils/compaction.js";
@@ -28,6 +31,22 @@ export interface LoadedSkill { root: SkillVersion; used: SkillVersion[] }
 
 export interface SkillPhase { skill: string; name: string; status: "started" | "done" | "not_done"; note: string | null }
 
+/** One item a skill extracted (an obligation, a term, a matrix cell, an escalation), with its quote checked by code. */
+export interface ExtractedItem {
+  category: string;
+  item: string;
+  value: string;
+  party: string | null;
+  due: string | null;
+  section: string | null;
+  label: string | null;
+  document: string | null;
+  /** The document's exact words when the quote was found; null when none was given or it was not found. */
+  quote: string | null;
+  quoteChecked: boolean;
+  skill: string;
+}
+
 /** Shared by every skill in one chain: one budget, one set of notes, one progress record. */
 export interface SkillRunState {
   stepsLeft: number;
@@ -36,6 +55,8 @@ export interface SkillRunState {
   notes: Map<string, string>;
   /** Skills that actually ran, in order (the root first). */
   ran: { skillId: string; version: number; name: string; depth: number }[];
+  /** Items recorded with record_extraction, for the answer's tables and the download. */
+  extractions?: ExtractedItem[];
 }
 
 export interface SkillRunDeps {
@@ -56,10 +77,26 @@ export interface SkillRunResult { text: string; stopReason: string }
 
 const MAX_NOTES = 30;
 const MAX_NOTE_CHARS = 50_000;
-/** Defaults for one whole chain; env overrides for live tuning. */
-export function newSkillRunState(): SkillRunState {
-  return { stepsLeft: Number(process.env.ANALYSIS_SKILL_MAX_STEPS ?? 40), inputTokensLeft: Number(process.env.ANALYSIS_SKILL_INPUT_TOKENS ?? 1_500_000),
-    phases: [], notes: new Map(), ran: [] };
+const MAX_EXTRACTIONS = 600;
+/** Extra budget per document beyond the first (a skill comparing or consolidating several documents reads each one). */
+const STEPS_PER_EXTRA_DOCUMENT = 12;
+const TOKENS_PER_EXTRA_DOCUMENT = 500_000;
+const MAX_SCALED_STEPS = 120;
+const MAX_SCALED_TOKENS = 4_000_000;
+
+/** Defaults for one whole chain; env overrides for live tuning. Scales with the number of documents, within caps. */
+export function newSkillRunState(documentCount = 1): SkillRunState {
+  const baseSteps = Number(process.env.ANALYSIS_SKILL_MAX_STEPS ?? 40);
+  const baseTokens = Number(process.env.ANALYSIS_SKILL_INPUT_TOKENS ?? 1_500_000);
+  const extra = Math.max(0, Math.min(11, Math.floor(Number.isFinite(documentCount) ? documentCount : 1) - 1));
+  return { stepsLeft: extra ? Math.max(baseSteps, Math.min(MAX_SCALED_STEPS, baseSteps + extra * STEPS_PER_EXTRA_DOCUMENT)) : baseSteps,
+    inputTokensLeft: extra ? Math.max(baseTokens, Math.min(MAX_SCALED_TOKENS, baseTokens + extra * TOKENS_PER_EXTRA_DOCUMENT)) : baseTokens,
+    phases: [], notes: new Map(), ran: [], extractions: [] };
+}
+
+/** Documents a skill works on: uploads and imports, not the system's own rule documents or what-if copies. */
+export function workDocumentCount(documents: { id: string; derivedFrom?: unknown }[]): number {
+  return documents.filter(d => !/^(?:skillrules-|standard-|standardgen-)/.test(d.id) && !d.derivedFrom).length;
 }
 
 /** The texts a skill_rule criterion may quote: every instruction and reference file of every skill in the chain. */
@@ -137,12 +174,67 @@ export async function runSkill(deps: SkillRunDeps, skill: SkillVersion, task: st
     },
   });
 
+  const recordExtraction = createTool({
+    id: "record_extraction",
+    description: "Record items you extract for the skill's tables, logs or JSON (an obligation, a deadline, a payment or SLA term, a party, " +
+      "an amount, a matrix cell, a 'None specified' entry, or an escalation or warning that needs no change). They reach the answer and " +
+      "the download exactly as recorded. Up to 40 items per call. For an item taken from a document give the quote (exact words): code " +
+      "checks it. Put dates and figures from calculate, not your own arithmetic.",
+    inputSchema: z.object({ items: z.array(z.object({
+      docId: z.string().optional().describe("The document the item is from"),
+      category: z.string().min(1).max(80).describe("The skill's heading for it, e.g. 'Financial Terms', 'Obligation Log', 'Escalation'"),
+      item: z.string().min(1).max(300).describe("What it is, e.g. 'Net payment days', 'Deliver SOC 2 report'"),
+      value: z.string().max(1_500).describe("The extracted value or description; 'None specified' when the document is silent"),
+      party: z.string().max(120).optional().describe("Responsible party"),
+      due: z.string().max(200).optional().describe("Due date or trigger"),
+      section: z.string().max(80).optional().describe("Clause or section, e.g. '8.4' or 'Exhibit B'"),
+      quote: z.string().max(1_500).optional().describe("Exact words from the document that support it"),
+      label: z.string().max(60).optional().describe("The skill's own status, risk or cell label, e.g. 'High', 'ESCALATED_OMISSION', 'Yes'"),
+    })).min(1).max(40) }),
+    execute: async ({ items }) => {
+      const list = (state.extractions ??= []);
+      const notFound: string[] = [];
+      let recorded = 0;
+      for (const it of items) {
+        if (list.length >= MAX_EXTRACTIONS) break;
+        const candidates = it.docId ? ctx.documents.filter(d => d.id === it.docId) : ctx.documents.filter(d => !d.derivedFrom);
+        let quote: string | null = null;
+        let section = it.section?.trim() || null;
+        let document = candidates.length === 1 ? candidates[0]!.name : null;
+        if (it.quote?.trim()) {
+          for (const doc of candidates) {
+            let hit: ReturnType<typeof checkQuote> | null = null;
+            try { hit = checkQuote(doc, { blockId: "", text: it.quote }); } catch { hit = null; }
+            if (!hit || hit.status === "missing") continue;
+            quote = hit.quote.text;
+            document = doc.name;
+            if (!section) {
+              const block = doc.blocks.find(b => b.start <= hit!.quote.start && hit!.quote.start < b.end);
+              const sec = block ? doc.sections.find(s => s.id === block.sectionId) : null;
+              section = sec ? sectionLabel(sec) : null;
+            }
+            break;
+          }
+          if (!quote) notFound.push(`${it.item}: "${it.quote.slice(0, 60)}"`);
+        }
+        list.push({ category: it.category.trim(), item: it.item.trim(), value: it.value.trim() || "None specified",
+          party: it.party?.trim() || null, due: it.due?.trim() || null, section, label: it.label?.trim() || null, document,
+          quote, quoteChecked: !!quote, skill: skill.name });
+        recorded++;
+      }
+      return { recorded, total: list.length,
+        ...(recorded < items.length ? { note: `Only ${MAX_EXTRACTIONS} items can be kept; the rest were not recorded.` } : {}),
+        ...(notFound.length ? { quotesNotFound: notFound.slice(0, 10),
+          warning: "These quotes are not in the documents: the items were kept without a quote. Record them again with the exact words if needed." } : {}) };
+    },
+  });
+
   const shared = createLeadTools(ctx, { ...deps.compliance, skills: skillTexts(deps.loaded) });
   const tools = {
     ...createDocumentTools(ctx), ...createKnowledgeTools(ctx, { compact: true }), ...createSessionTools(ctx),
     run_compliance_check: shared.run_compliance_check, continue_compliance_check: shared.continue_compliance_check,
-    ...createRedlineTools(ctx),
-    phase, save_note: saveNote, read_note: readNote, ...(pinned.length ? { use_skill: useSkill } : {}),
+    ...createRedlineTools(ctx), ...createCalcTools(), ...createTrackedChangeTools(ctx),
+    phase, save_note: saveNote, read_note: readNote, record_extraction: recordExtraction, ...(pinned.length ? { use_skill: useSkill } : {}),
   };
   // Mastra adds skill, skill_search and skill_read for the skill. The instructions are already in the prompt, so the
   // runner gets search (find the rule it needs in a long reference file) and read (those lines only), not activation.
@@ -160,7 +252,9 @@ export async function runSkill(deps: SkillRunDeps, skill: SkillVersion, task: st
         const isPb = d.id === selectedPbId || Boolean(d.profile?.isPlaybook);
         const type = d.profile?.documentType ? `type: ${d.profile.documentType}` : "type: unprofiled";
         const role = isPb ? "COMPANY PLAYBOOK (use as playbookDocId / rule source, NOT as the agreement under review)" : "agreement/document under review";
-        return `- ${d.id}: ${d.name} (${type}; role: ${role})`;
+        const tracked = d.trackedChanges?.length ? `; ${d.trackedChanges.length} tracked change(s)/comment(s) by the other side: list_tracked_changes` : "";
+        const link = d.sourceUrl ? `; link for clickable references: ${d.sourceUrl}` : "";
+        return `- ${d.id}: ${d.name} (${type}; role: ${role}${tracked}${link})`;
       }).join("\n")}`
     : "";
   let promptContent = `${task}${docContext}\n\nFollow the skill "${skill.name}" for this.`;

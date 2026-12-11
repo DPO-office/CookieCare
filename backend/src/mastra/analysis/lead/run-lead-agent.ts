@@ -35,7 +35,9 @@ import { estimateTokens, workingContextBudget } from "../utils/tokens.js";
 import { buildAuditTrail, skillForWriter, sourcesSection } from "../utils/deliverables.js";
 import type { AuditTrail } from "../utils/deliverables.js";
 import { outcomeLabels } from "../skills/user/rulebook.js";
-import { createRunSkillTool, newSkillRunState } from "../specialists/skill/run-skill.js";
+import { createRunSkillTool, newSkillRunState, workDocumentCount } from "../specialists/skill/run-skill.js";
+import type { ExtractedItem } from "../specialists/skill/run-skill.js";
+import { createCalcTools, createTrackedChangeTools } from "../tools/calc-tools.js";
 import type { LoadedSkill, SkillPhase } from "../specialists/skill/run-skill.js";
 import type { AnswerProblem, AnswerSources, DocumentSearch } from "../utils/validate-answer.js";
 import { buildCoverage, coverageText, fullyReadDocuments } from "../utils/coverage.js";
@@ -422,7 +424,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
   });
 
   // A skill the user picked: the lead hands the work to the skill runner (run_skill) instead of doing it itself.
-  if (input.skill) ctx.skillTurn = { loaded: input.skill, state: newSkillRunState(), stopReason: null, ran: false };
+  if (input.skill) ctx.skillTurn = { loaded: input.skill, state: newSkillRunState(workDocumentCount(ctx.documents)), stopReason: null, ran: false };
   const skillTool = ctx.skillTurn ? createRunSkillTool({ ctx, model: deps.skillModel ?? deps.leadModel, loaded: ctx.skillTurn.loaded,
     compactor: compactorCall, workingTokens: workingContextBudget(deps.skillModel ?? deps.leadModel),
     compliance: { specialistModel: deps.specialistModel, assessor: deps.assessor, onTrace: emitTrace,
@@ -481,7 +483,7 @@ export async function runLeadAgent(deps: LeadDeps, input: { actorId: string; ses
     onTrace: emitTrace,
     ...(deps.fetchReference ? { fetchReference: deps.fetchReference } : {}), ...(deps.onAgentStep ? { onAgentStep: deps.onAgentStep } : {}),
     ...(deps.abortSignal ? { abortSignal: deps.abortSignal } : {}) }, runs, [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...skillNotes, ...driveNotes, ...appNotesList, ...connectorSkills], { writer: !!deps.writerModel,
-    sessionMemory: memory?.summary ?? null, extraTools: { ...(skillTool ? { run_skill: skillTool } : {}), ...driveTools, ...appTools } });
+    sessionMemory: memory?.summary ?? null, extraTools: { ...(skillTool ? { run_skill: skillTool } : {}), ...driveTools, ...appTools, ...createCalcTools(), ...createTrackedChangeTools(ctx) } });
 
   const toolsCalled: string[] = [];
   const turnFacts: TurnFacts = { quotes: [], lawTexts: [], runsRead: new Set(), entriesRead: new Set(), searches: [], reads: [] };
@@ -607,7 +609,7 @@ ${turnStatus(ctx)}` : ""}` };
       const writeOnce = async (allowSendBack: boolean) => {
         const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
         const answerLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
-        const packet = buildFactsPacket({ userMessage: leadUserMessage, history: history.slice(-4), appNotes: [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...redlineNotes(changes, ctx, answerLedger), ...(input.skill ? [
+        const packet = buildFactsPacket({ userMessage: leadUserMessage, history: history.slice(-4), appNotes: [...appNotes, ...[settingsNote(ctx.settings)].filter((n): n is string => !!n), ...redlineNotes(changes, ctx, answerLedger), ...extractionNotes(ctx.skillTurn?.state.extractions), ...(input.skill ? [
           `The user picked the skill "${input.skill.root.name}": the deliverables and format it asks for (described in the analyst's notes and the picked skill files) are the format the user chose.`] : [])],
           documents: ctx.documents,
           analystNotes: text, verifiedQuotes: turnFacts.quotes, lawTexts: turnFacts.lawTexts, links, notDone: await notDoneFor(ctx),
@@ -690,8 +692,10 @@ ${turnStatus(ctx)}` : ""}` };
     const turnLedger = await ledgerForAnswer(deps.store, input.sessionId, ctx.runsTouched, turnFacts);
     const changes = await proposedRedlines(deps.store, input.sessionId, ctx.redlinesTouched);
     const root = ctx.skillTurn.loaded.root;
-    if (turnLedger.length || changes.length)
-      auditTrail = buildAuditTrail(turnLedger, changes, ctx.documents, { skill: { name: root.name, version: root.version }, outcomes: outcomeLabels(root) });
+    const extractions = ctx.skillTurn.state.extractions ?? [];
+    if (turnLedger.length || changes.length || extractions.length)
+      auditTrail = buildAuditTrail(turnLedger, changes, ctx.documents, { skill: { name: root.name, version: root.version }, outcomes: outcomeLabels(root),
+        ...(extractions.length ? { extractions } : {}) });
     const runs = (await Promise.all([...new Set(ctx.runsTouched)].map(id => deps.store.getRun(input.sessionId, id)))).filter(Boolean);
     const subjectIds = new Set([...runs.flatMap(r => r!.brief.documents.filter(d => d.role === "subject").map(d => d.docId)), ...changes.map(c => c.docId)]);
     const rulebookIds = new Set(runs.flatMap(r => [r!.brief.playbookDocId, ...r!.brief.documents.filter(d => d.role === "playbook").map(d => d.docId)]).filter(Boolean));
@@ -768,4 +772,23 @@ ${turnStatus(ctx)}` : ""}` };
     ...(ctx.drive?.pick ? { drivePick: ctx.drive.pick } : {}),
     ...(pendingActions ? { pendingActions } : {}),
   };
+}
+
+/** The skill run's extracted items for the writer, compactly, so tables and JSON use exactly what was recorded. */
+const MAX_EXTRACTION_NOTE_CHARS = 40_000;
+export function extractionNotes(items: ExtractedItem[] | undefined): string[] {
+  if (!items?.length) return [];
+  const lines: string[] = [];
+  let size = 0;
+  for (const [i, x] of items.entries()) {
+    const line = `${i + 1}. [${x.category}] ${x.item}: ${x.value}` +
+      [x.party ? `party: ${x.party}` : "", x.due ? `due: ${x.due}` : "", x.section ? `section: ${x.section}` : "",
+        x.label ? `label: ${x.label}` : "", x.document ? `document: ${x.document}` : "",
+        x.quote ? `quote (checked): "${x.quote.slice(0, 300)}"` : ""].filter(Boolean).map(p => ` | ${p}`).join("");
+    if (size + line.length > MAX_EXTRACTION_NOTE_CHARS) { lines.push(`(${items.length - i} more items are in the download)`); break; }
+    lines.push(line);
+    size += line.length;
+  }
+  return [`The skill run recorded ${items.length} extracted item(s). Build the skill's tables, logs and JSON from these exactly ` +
+    "(values, dates and figures as recorded; show a quote only where it is marked checked):\n" + lines.join("\n")];
 }

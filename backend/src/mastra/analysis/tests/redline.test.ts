@@ -177,9 +177,11 @@ test("renderDocx embeds real Word drafting comments once per redline and enables
   assert.equal((documentXml.match(/<w:commentRangeStart\b/g) ?? []).length, 2, "one comment per redline (replace wraps del + ins together)");
   assert.equal((documentXml.match(/<w:commentRangeEnd\b/g) ?? []).length, 2);
   assert.equal((documentXml.match(/<w:commentReference\b/g) ?? []).length, 2);
-  assert.match(commentsXml, /Clause 2\.1 \[R1-aaa111\]:/);
+  assert.match(commentsXml, /Clause 2\.1:/);
+  assert.doesNotMatch(commentsXml, /R1-aaa111/, "the system's change id never reaches the reader");
   assert.match(commentsXml, /Cap liability to trailing fees/);
-  assert.match(commentsXml, /Clause 1\.1 \[R2-bbb222\]:/);
+  assert.match(commentsXml, /Clause 1\.1:/);
+  assert.doesNotMatch(commentsXml, /R2-bbb222/);
   assert.match(commentsXml, /Require written notice/);
 });
 

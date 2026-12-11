@@ -26,7 +26,8 @@ export interface DriveMatch {
 
 /** An uploaded file's text, read the same way as a file attached to the message. */
 export type ReadUpload = (userId: string, fileId: string) => Promise<{ name: string; mimeType: string | null; text: string;
-  pageBreaks?: number[]; links?: { url: string; page: number; anchorText: string }[] } | null>;
+  pageBreaks?: number[]; links?: { url: string; page: number; anchorText: string }[];
+  trackedChanges?: import("../utils/tracked-changes.js").TrackedChange[]; sourceUrl?: string | null } | null>;
 
 /** Drive state for one message. */
 export interface DriveTurn {
@@ -104,6 +105,8 @@ export function createDriveTools(ctx: LeadContext & { drive: DriveTurn }) {
           order: Math.max(0, ...ctx.documents.map(d => d.order)) + 1, text: upload.text,
           ...(upload.pageBreaks ? { pageBreaks: upload.pageBreaks } : {}), ...(upload.links ? { links: upload.links } : {}) });
         doc.sourceMimeType = upload.mimeType;
+        if (upload.trackedChanges?.length) doc.trackedChanges = upload.trackedChanges;
+        if (upload.sourceUrl) doc.sourceUrl = upload.sourceUrl;
         await ctx.store.saveDocument(doc);
         ctx.documents.push(doc);
         drive.added.push(doc.id);

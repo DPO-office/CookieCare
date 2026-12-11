@@ -33,7 +33,8 @@ export function RedlineActions({
   const [error, setError] = useState("");
   const [savedDriveLinks, setSavedDriveLinks] = useState<Record<string, { name: string; webUrl: string | null }>>({});
 
-  const hasAudit = Boolean(auditTrail && auditTrail.entries.length > 0);
+  const extractedCount = Array.isArray(auditTrail?.extractions) ? auditTrail.extractions.length : 0;
+  const hasAudit = Boolean(auditTrail && (auditTrail.entries.length > 0 || extractedCount > 0));
   if (redlines.length === 0 && !hasAudit) return null;
 
   const run = async (key: string, fn: () => Promise<void>) => {
@@ -214,6 +215,7 @@ export function RedlineActions({
               <span>
                 <strong className="font-semibold text-[#344054]">Audit trail</strong> ·{" "}
                 {auditTrail.entries.length} recorded result{auditTrail.entries.length === 1 ? "" : "s"}
+                {extractedCount > 0 ? ` · ${extractedCount} extracted item${extractedCount === 1 ? "" : "s"}` : ""}
               </span>
             </div>
             <button

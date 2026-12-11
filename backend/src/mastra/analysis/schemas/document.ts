@@ -116,6 +116,10 @@ export interface AnalysisDocument {
   links?: DocumentLink[];
   /** Set when this document is a snapshot of a linked page, not an upload. */
   fetched?: FetchedSource | null;
+  /** Word files: the other side's tracked insertions, deletions and comments (the text reads with them applied). */
+  trackedChanges?: import("../utils/tracked-changes.js").TrackedChange[];
+  /** Where the user can open the original (e.g. the Google Drive link of an imported file), for clickable citations. */
+  sourceUrl?: string | null;
 }
 
 export const DocumentIdSchema = IdSchema;
